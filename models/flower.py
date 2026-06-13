@@ -1,0 +1,434 @@
+"""FlowER: flow matching for electron redistribution (Joung et al., Nature 2025).
+
+Bug fix vs original: gradient checkpointing is applied to each RelAttentionLayer
+in FlowEREncoder.forward().  Without it the (B, H, N, dh, N) relative-attention
+intermediate exhausted 39 GB of GPU memory at batch_size=32 with 6 layers.
+"""
+
+from __future__ import annotations
+
+import math
+
+import numpy as np
+import torch
+import torch.utils.checkpoint as ckpt
+from torch import nn
+
+from chem import (
+    ELEM_LIST,
+    MATRIX_PAD,
+    atom_types_from_smiles,
+    be_matrix_from_smiles,
+    canonical_match_smiles,
+    mol_from_mapped_smiles,
+    pad_stack,
+    pad_stack_matrix,
+    product_from_be_matrix,
+)
+from data import MechStep
+from models.base import BaseMechModel, StepResult, make_step_result
+
+
+def timestep_embedding(timesteps: torch.Tensor, dim: int, max_period: int = 10000) -> torch.Tensor:
+    """Sinusoidal embedding of (possibly fractional) diffusion timesteps.
+
+    Parameters
+    ----------
+    timesteps : torch.Tensor
+        1-D tensor of timesteps, one per batch element.
+    dim : int
+        Output embedding dimension.
+    max_period : int
+        Controls the minimum frequency.
+
+    Returns
+    -------
+    torch.Tensor
+        ``(len(timesteps), dim)`` embedding.
+    """
+    half = dim // 2
+    freqs = torch.exp(
+        -math.log(max_period) * torch.arange(0, half, dtype=torch.float32, device=timesteps.device) / half
+    )
+    args = timesteps[:, None].float() * freqs[None]
+    emb = torch.cat([torch.cos(args), torch.sin(args)], dim=-1)
+    if dim % 2:
+        emb = torch.cat([emb, torch.zeros_like(emb[:, :1])], dim=-1)
+    return emb
+
+
+def _zero_center(matrix: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+    """Subtract the masked mean so valid entries of ``matrix`` sum to zero."""
+    counts = mask.sum(dim=(1, 2), keepdim=True).clamp_min(1.0)
+    mean = (matrix * mask).sum(dim=(1, 2), keepdim=True) / counts
+    return (matrix - mean) * mask
+
+
+class RBFExpansion(nn.Module):
+    """Expand each BE-matrix entry over a bank of radial basis functions.
+
+    Parameters
+    ----------
+    low, high : float
+        Range of RBF centres.
+    gap : float
+        Spacing between centres; also the Gaussian width.
+    """
+
+    def __init__(self, low: float, high: float, gap: float):
+        super().__init__()
+        centers = torch.linspace(low, high, int(math.ceil((high - low) / gap)))
+        self.register_buffer("centers", centers)
+        self.gap = gap
+        self.dim = len(centers)
+
+    def forward(self, matrix: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        """Return the ``(B, N, N, dim)`` RBF expansion of ``matrix``."""
+        rbf = torch.exp(-((matrix.unsqueeze(-1) - self.centers) ** 2) / self.gap)
+        return rbf.masked_fill(mask.unsqueeze(-1), 0.0)
+
+
+class RelAttentionLayer(nn.Module):
+    """Self-attention layer with additive relative-position embeddings.
+
+    Parameters
+    ----------
+    dim : int
+        Model dimension.
+    heads : int
+        Number of attention heads.
+    d_ff : int
+        Feed-forward hidden size.
+    dropout : float
+        Dropout probability.
+    """
+
+    def __init__(self, dim: int, heads: int, d_ff: int, dropout: float):
+        super().__init__()
+        self.heads = heads
+        self.dim_per_head = dim // heads
+        self.q = nn.Linear(dim, dim)
+        self.k = nn.Linear(dim, dim)
+        self.v = nn.Linear(dim, dim)
+        self.u = nn.Parameter(torch.randn(dim))
+        self.w = nn.Parameter(torch.randn(dim))
+        self.out = nn.Linear(dim, dim)
+        self.norm1 = nn.LayerNorm(dim, eps=1e-6)
+        self.norm2 = nn.LayerNorm(dim, eps=1e-6)
+        self.ff = nn.Sequential(nn.Linear(dim, d_ff), nn.GELU(), nn.Dropout(dropout), nn.Linear(d_ff, dim))
+        self.dropout = nn.Dropout(dropout)
+
+    def forward(self, x: torch.Tensor, pad_mask: torch.Tensor, rel: torch.Tensor) -> torch.Tensor:
+        """Apply pre-norm relative self-attention and feed-forward to ``x``.
+
+        Parameters
+        ----------
+        x : torch.Tensor
+            ``(B, N, dim)`` node features.
+        pad_mask : torch.Tensor
+            ``(B, 1, N)`` boolean mask, ``True`` where keys are padding.
+        rel : torch.Tensor
+            ``(B, N, N, dim)`` relative-position embedding.
+        """
+        b, n, d = x.shape
+        h, dh = self.heads, self.dim_per_head
+        normed = self.norm1(x)
+
+        def shape(t: torch.Tensor) -> torch.Tensor:
+            return t.view(b, n, h, dh).transpose(1, 2)
+
+        q, k, v = shape(self.q(normed)), shape(self.k(normed)), shape(self.v(normed))
+        q = q / math.sqrt(dh)
+        u = self.u.view(1, h, 1, dh)
+        ac = torch.matmul(q + u, k.transpose(2, 3))
+        rel_h = rel.view(b, n, n, h, dh).permute(0, 3, 1, 4, 2)
+        w = self.w.view(1, h, 1, dh)
+        bd = torch.matmul((q + w).unsqueeze(-2), rel_h).squeeze(-2)
+        scores = (ac + bd).masked_fill(pad_mask.unsqueeze(1), -1e9)
+        attn = torch.softmax(scores, dim=-1)
+        context = torch.matmul(attn, v).transpose(1, 2).contiguous().view(b, n, d)
+        x = x + self.dropout(self.out(context))
+        return x + self.ff(self.norm2(x))
+
+
+class FlowEREncoder(nn.Module):
+    """Graph transformer mapping a transient BE state to a ΔBE prediction.
+
+    Parameters
+    ----------
+    dim, layers, heads, d_ff, dropout : int / float
+        Transformer hyperparameters.
+    rbf_low, rbf_high, rbf_gap : float
+        Radial-basis expansion parameters.
+    """
+
+    def __init__(self, dim, layers, heads, d_ff, dropout, rbf_low, rbf_high, rbf_gap):
+        super().__init__()
+        self.dim = dim
+        self.atom_embedding = nn.Embedding(len(ELEM_LIST), dim, padding_idx=0)
+        self.rbf = RBFExpansion(rbf_low, rbf_high, rbf_gap)
+        self.time_dim = dim - self.rbf.dim
+        self.time_embed = nn.Sequential(
+            nn.Linear(self.time_dim, self.time_dim), nn.SiLU(), nn.Linear(self.time_dim, self.time_dim)
+        )
+        self.rbf_proj = nn.Sequential(nn.Linear(self.rbf.dim, self.rbf.dim), nn.GELU())
+        self.layers = nn.ModuleList(
+            [RelAttentionLayer(dim, heads, d_ff, dropout) for _ in range(layers)]
+        )
+        self.norm = nn.LayerNorm(dim, eps=1e-6)
+        self.q_off, self.k_off = nn.Linear(dim, dim), nn.Linear(dim, dim)
+        self.q_diag, self.k_diag, self.v_diag = nn.Linear(dim, dim), nn.Linear(dim, dim), nn.Linear(dim, dim)
+        self.diag_out = nn.Linear(dim, 1)
+        self.rel_out = nn.Linear(dim, 1)
+
+    def forward(self, atom_ids, lengths, matrix, timestep):
+        """Predict the zero-summed, symmetric ΔBE for a transient state.
+
+        Parameters
+        ----------
+        atom_ids : torch.Tensor
+            ``(B, N)`` element ids.
+        lengths : torch.Tensor
+            ``(B,)`` true atom counts.
+        matrix : torch.Tensor
+            ``(B, N, N)`` transient BE matrix.
+        timestep : torch.Tensor
+            ``(B,)`` flow-matching time in ``[0, 1]``.
+
+        Returns
+        -------
+        torch.Tensor
+            ``(B, N, N)`` predicted ΔBE (symmetric, zero-summed).
+        """
+        b, n = atom_ids.shape
+        node_mask = torch.arange(n, device=lengths.device)[None, :] < lengths[:, None]
+        pad_mask = ~node_mask.unsqueeze(1)
+        matrix_mask = ~(node_mask.unsqueeze(1) & node_mask.unsqueeze(2))
+
+        time = self.time_embed(timestep_embedding(timestep, self.time_dim))
+        time = time.view(b, 1, 1, self.time_dim).expand(b, n, n, self.time_dim)
+        rbf = self.rbf_proj(self.rbf(matrix, matrix_mask))
+        rel = torch.cat([rbf, time], dim=-1)
+
+        x = self.atom_embedding(atom_ids) * math.sqrt(self.dim)
+        for layer in self.layers:
+            # Gradient checkpointing: recompute activations during backward
+            # instead of storing them, halving peak memory at the cost of
+            # one extra forward pass per layer.
+            if self.training:
+                x = ckpt.checkpoint(layer, x, pad_mask, rel, use_reentrant=False)
+            else:
+                x = layer(x, pad_mask, rel)
+        x = self.norm(x)
+
+        diag_scores = torch.matmul(self.q_diag(x), self.k_diag(x).transpose(1, 2)) / math.sqrt(self.dim)
+        diag_scores = diag_scores.masked_fill(matrix_mask, -1e9)
+        diag_context = torch.matmul(torch.softmax(diag_scores, dim=-1), self.v_diag(x))
+        diag = self.diag_out(diag_context).squeeze(-1)
+
+        off = torch.matmul(self.q_off(x), self.k_off(x).transpose(1, 2)) / math.sqrt(self.dim)
+        off = off + self.rel_out(rel).squeeze(-1)
+        out = torch.diagonal_scatter(off, diag, dim1=-2, dim2=-1)
+        out = out.masked_fill(matrix_mask, 0.0)
+        out = _zero_center(out, (~matrix_mask).float())
+        return out + out.transpose(1, 2)
+
+
+class FlowER(BaseMechModel):
+    """Conditional flow-matching model over BE matrices.
+
+    Parameters
+    ----------
+    emb_dim : int
+        Transformer model dimension.
+    enc_num_layers : int
+        Number of encoder layers.
+    enc_heads : int
+        Number of attention heads.
+    enc_filter_size : int
+        Feed-forward hidden size.
+    dropout : float
+        Dropout probability.
+    sigma : float
+        Noise standard deviation.
+    rbf_low, rbf_high, rbf_gap : float
+        RBF expansion parameters.
+    ode_steps : int
+        Euler integration steps during inference.
+    """
+
+    def __init__(
+        self,
+        emb_dim: int = 256,
+        enc_num_layers: int = 6,
+        enc_heads: int = 16,
+        enc_filter_size: int = 1024,
+        dropout: float = 0.0,
+        sigma: float = 0.15,
+        rbf_low: float = 0.0,
+        rbf_high: float = 8.0,
+        rbf_gap: float = 0.1,
+        ode_steps: int = 10,
+        **kwargs,
+    ):
+        super().__init__(**kwargs)
+        self.sigma = sigma
+        self.ode_steps = ode_steps
+        self.encoder = FlowEREncoder(
+            emb_dim, enc_num_layers, enc_heads, enc_filter_size, dropout, rbf_low, rbf_high, rbf_gap
+        )
+
+    @property
+    def model_name(self) -> str:
+        return "flower"
+
+    def collate(self, steps: list[MechStep]) -> dict:
+        """Featurize steps into BE-matrix tensors.
+
+        Parameters
+        ----------
+        steps : list of MechStep
+            Batch of elementary steps.
+
+        Returns
+        -------
+        dict
+            Batch with ``atom_ids``, ``src``, ``tgt``, ``lengths``, ``steps``.
+        """
+        atom_ids, src, tgt, lengths = [], [], [], []
+        for step in steps:
+            matrix = be_matrix_from_smiles(step.reactant)
+            atom_ids.append(atom_types_from_smiles(step.reactant))
+            src.append(matrix)
+            tgt.append(be_matrix_from_smiles(step.product) if not step.is_terminal else matrix)
+            lengths.append(len(matrix))
+        return {
+            "atom_ids": torch.as_tensor(pad_stack([a[:, None] for a in atom_ids])[:, :, 0], dtype=torch.long),
+            "src": torch.as_tensor(pad_stack_matrix(src, MATRIX_PAD), dtype=torch.float),
+            "tgt": torch.as_tensor(pad_stack_matrix(tgt, MATRIX_PAD), dtype=torch.float),
+            "lengths": torch.as_tensor(lengths, dtype=torch.long),
+            "steps": steps,
+        }
+
+    def _noise(self, mask: torch.Tensor) -> torch.Tensor:
+        """Draw zero-centred, symmetric Gaussian noise on the valid sub-matrix."""
+        noise = torch.randn_like(mask) * mask
+        noise = _zero_center(noise, mask)
+        return 0.5 * (noise + noise.transpose(1, 2))
+
+    def training_loss(self, batch: dict) -> torch.Tensor:
+        """Flow-matching MSE loss on the conditional vector field.
+
+        Parameters
+        ----------
+        batch : dict
+            Collated on-device batch.
+
+        Returns
+        -------
+        torch.Tensor
+            Scalar MSE loss.
+        """
+        x0, x1, lengths = batch["src"], batch["tgt"], batch["lengths"]
+        b, n, _ = x0.shape
+        node_mask = torch.arange(n, device=lengths.device)[None, :] < lengths[:, None]
+        mask = (node_mask.unsqueeze(1) & node_mask.unsqueeze(2)).float()
+        x0 = x0.masked_fill(mask == 0, 0.0)
+        x1 = x1.masked_fill(mask == 0, 0.0)
+        t = torch.rand(b, device=x0.device)
+        xt = t.view(b, 1, 1) * x1 + (1 - t).view(b, 1, 1) * x0 + self._noise(mask) * self.sigma
+        vt = self.encoder(batch["atom_ids"], lengths, xt, t)
+        target = x1 - x0
+        return (((vt - target) * mask) ** 2).sum() / mask.sum()
+
+    @torch.no_grad()
+    def _sample_products(self, batch: dict, num_samples: int) -> list[list[tuple[str, float]]]:
+        """Integrate the flow and reconstruct one mapped product per sample.
+
+        Parameters
+        ----------
+        batch : dict
+            Collated on-device batch.
+        num_samples : int
+            Number of independent noise samples.
+
+        Returns
+        -------
+        list of list of (str, float)
+            Per step, ``num_samples`` ``(mapped_smiles_or_empty, 1.0)`` candidates.
+        """
+        steps = batch["steps"]
+        reps = num_samples
+        atom_ids = batch["atom_ids"].repeat(reps, 1)
+        lengths = batch["lengths"].repeat(reps)
+        b, n, _ = batch["src"].shape
+        node_mask = torch.arange(n, device=lengths.device)[None, :] < lengths[:, None]
+        mask = (node_mask.unsqueeze(1) & node_mask.unsqueeze(2)).float()
+        x = batch["src"].repeat(reps, 1, 1).masked_fill(mask == 0, 0.0)
+        x = x + self._noise(mask) * self.sigma
+        dt = 1.0 / self.ode_steps
+        for i in range(self.ode_steps):
+            t = torch.full((x.shape[0],), i * dt, device=x.device)
+            x = x + self.encoder(atom_ids, lengths, x, t) * dt
+
+        candidates: list[list[tuple[str, float]]] = [[] for _ in steps]
+        x = x.cpu().numpy()
+        reactant_mols = [mol_from_mapped_smiles(s.reactant) for s in steps]
+        for r in range(reps):
+            for s_idx in range(len(steps)):
+                size = int(batch["lengths"][s_idx])
+                matrix = x[r * b + s_idx, :size, :size]
+                smiles, valid = product_from_be_matrix(reactant_mols[s_idx], matrix)
+                candidates[s_idx].append((smiles if valid else "", 1.0))
+        return candidates
+
+    @torch.no_grad()
+    def predict(self, batch: dict, num_samples: int) -> list[StepResult]:
+        """Generate ranked product predictions by ODE-integrated flow sampling.
+
+        Parameters
+        ----------
+        batch : dict
+            Collated on-device batch.
+        num_samples : int
+            Number of independent noise samples.
+
+        Returns
+        -------
+        list of StepResult
+            One result per step.
+        """
+        candidates = self._sample_products(batch, num_samples)
+        canonical = [[(canonical_match_smiles(s) if s else "", sc) for s, sc in c] for c in candidates]
+        return [make_step_result(c, num_samples, aggregate="sum") for c in canonical]
+
+    @torch.no_grad()
+    def predict_mapped(self, batch: dict, num_samples: int) -> list[list[tuple[str, float]]]:
+        """Like predict but returns atom-mapped products for recursive pathway generation.
+
+        Parameters
+        ----------
+        batch : dict
+            Collated on-device batch.
+        num_samples : int
+            Number of independent noise samples.
+
+        Returns
+        -------
+        list of list of (str, float)
+            Per step, ranked ``(mapped_smiles, score)`` candidates.
+        """
+        results: list[list[tuple[str, float]]] = []
+        for candidate in self._sample_products(batch, num_samples):
+            counts: dict[str, list] = {}
+            for mapped, score in candidate:
+                key = canonical_match_smiles(mapped) if mapped else ""
+                if not key:
+                    continue
+                if key in counts:
+                    counts[key][0] += score
+                else:
+                    counts[key] = [score, mapped]
+            ranked = sorted(counts.values(), key=lambda v: v[0], reverse=True)
+            results.append([(mapped, score) for score, mapped in ranked])
+        return results

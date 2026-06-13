@@ -1,0 +1,9 @@
+_target_: models.electro.Electro
+
+defaults:
+  - /model/common@_here_
+  - _self_
+
+dim: 256
+ggnn_layers: 4
+max_path: 10

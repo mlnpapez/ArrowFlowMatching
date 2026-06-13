@@ -1,0 +1,16 @@
+_target_: models.flower.FlowER
+
+defaults:
+  - /model/common@_here_
+  - _self_
+
+emb_dim: 256
+enc_num_layers: 12
+enc_heads: 32
+enc_filter_size: 2048
+dropout: 0.0
+sigma: 0.15
+rbf_low: 0.0
+rbf_high: 12.0
+rbf_gap: 0.1
+ode_steps: 10

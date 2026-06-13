@@ -1,0 +1,11 @@
+_target_: models.reactron.Reactron
+
+defaults:
+  - /model/common@_here_
+  - _self_
+
+dim: 128
+mp_iters: 3
+attn_layers: 3
+heads: 4
+aux_weight: 0.5

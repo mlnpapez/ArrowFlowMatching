@@ -1,0 +1,10 @@
+# Shared optimizer and training hyper-parameters included by every model config.
+lr: 3.0e-4
+warmup_steps: 4000
+weight_decay: 1.0e-4
+eps: 1.0e-8
+beta1: 0.9
+beta2: 0.98
+num_eval_samples: 10
+monitor: val_loss
+patience: 10

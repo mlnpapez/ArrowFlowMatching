@@ -1,0 +1,11 @@
+_target_: models.mecht5.MechT5
+
+defaults:
+  - /model/common@_here_
+  - _self_
+
+d_model: 512
+d_ff: 1024
+num_heads: 6
+num_layers: 4
+max_new_tokens: 128

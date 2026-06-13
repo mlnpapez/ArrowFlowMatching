@@ -1,0 +1,15 @@
+_target_: models.graph2smiles.Graph2SMILES
+
+defaults:
+  - /model/common@_here_
+  - _self_
+
+vocab_size: 1024
+dim: 256
+heads: 8
+enc_layers: 6
+dec_layers: 4
+d_ff: 2048
+dropout: 0.1
+max_len: 4096
+explicit_h: false

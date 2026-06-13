@@ -1,0 +1,25 @@
+defaults:
+  - _self_
+  - model: flower
+
+# Model name is the Hydra config-group choice (e.g. ``flower``).
+model_name: ${hydra:runtime.choices.model}
+
+seed: 0
+max_epochs: 1
+batch_size: 16
+eval_batch_size: 16
+num_workers: 16
+gradient_clip_val: 1.0
+accumulate_grad_batches: 1
+
+data:
+  root: data/flower_new_dataset
+
+outputs_dir: outputs
+
+hydra:
+  run:
+    dir: ${outputs_dir}/runs/${model_name}/hydra
+  job:
+    chdir: false

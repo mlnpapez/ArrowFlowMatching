@@ -1,0 +1,12 @@
+data/
+outputs/
+*.pt
+*.ckpt
+
+__pycache__/
+*.py[cod]
+*.egg-info/
+.ipynb_checkpoints/
+
+.github
+.vscode
