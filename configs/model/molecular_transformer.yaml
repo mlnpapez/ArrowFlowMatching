@@ -1,4 +1,6 @@
 _target_: models.molecular_transformer.MolecularTransformer
+collate_fn:
+  _target_: models.utils.CollateMolecularTransformer
 
 defaults:
   - /model/common@_here_

@@ -24,6 +24,7 @@ import models  # noqa: F401  registers all model classes
 
 from data import MechDataModule
 from utils import default_callbacks, ignore_warnings, set_seed
+from pathlib import Path
 
 ignore_warnings()
 
@@ -54,8 +55,7 @@ def main(cfg: DictConfig) -> None:
         model.build_vocab(dm.train_ds.steps)
         ckpt_path = None
 
-    from pathlib import Path
-    ckpt_dir = Path(cfg.outputs_dir) / cfg.model_name / "checkpoints"
+    ckpt_dir = Path(cfg.outputs_dir) / "runs" / cfg.model_name / "checkpoints"
     callbacks = default_callbacks(
         monitor=cfg.model.get("monitor", "val_loss"),
         patience=cfg.model.get("patience", 10),

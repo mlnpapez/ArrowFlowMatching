@@ -67,24 +67,6 @@ def default_callbacks(monitor: str, patience: int, ckpt_dir: Path) -> list:
     ]
 
 
-def move_batch(batch: dict, device: torch.device) -> dict:
-    """Move every tensor in ``batch`` to ``device``; leave non-tensors untouched.
-
-    Parameters
-    ----------
-    batch : dict
-        Collated batch from the model.
-    device : torch.device
-        Target device.
-
-    Returns
-    -------
-    dict
-        The same dict with all tensors moved to ``device``.
-    """
-    return {k: v.to(device) if isinstance(v, torch.Tensor) else v for k, v in batch.items()}
-
-
 # ---------------------------------------------------------------------------
 # Evaluation metrics
 # ---------------------------------------------------------------------------

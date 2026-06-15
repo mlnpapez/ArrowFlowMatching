@@ -1,4 +1,6 @@
 _target_: models.flower.FlowER
+collate_fn:
+  _target_: models.utils.CollateFlower
 
 defaults:
   - /model/common@_here_

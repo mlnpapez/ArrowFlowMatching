@@ -1,8 +1,10 @@
 """Base class for all mechanistic models, built on PyTorch Lightning.
 
-Every model exposes the same four-method contract (``collate``, ``training_loss``,
-``predict``, ``build_vocab``) and inherits Lightning's training loop, early
-stopping, checkpointing, mixed precision, and distributed strategy for free.
+Every model exposes a two-method contract (``training_loss``, ``predict``) and
+inherits Lightning's training loop, early stopping, checkpointing, mixed
+precision, and distributed strategy for free.  Collation (featurisation into
+tensors) is handled by stateless ``Collate*`` callable objects configured
+entirely via Hydra YAML and instantiated into the DataModule.
 """
 
 from __future__ import annotations
@@ -10,14 +12,13 @@ from __future__ import annotations
 import abc
 import math
 from dataclasses import dataclass
-from typing import Callable
 
 import lightning.pytorch as pl
 import torch
 from torch import nn
 
-from data import MechStep
-from utils import StepEval, compute_metrics, move_batch
+from chem import canonical_match_smiles
+from utils import StepEval, compute_metrics
 
 #: A ranked list of ``(product_smiles, score)`` candidates for one step.
 Prediction = list[tuple[str, float]]
@@ -138,7 +139,7 @@ class BaseMechModel(pl.LightningModule, abc.ABC):
         """Subclasses set this to their registry key."""
         return "base"
 
-    def build_vocab(self, steps: list[MechStep]) -> None:
+    def build_vocab(self, steps: list[tuple[str, str, str]]) -> None:
         """Optionally build a token vocabulary from training data.
 
         Sequence and language models override this; matrix/graph models leave
@@ -146,7 +147,7 @@ class BaseMechModel(pl.LightningModule, abc.ABC):
 
         Parameters
         ----------
-        steps : list of MechStep
+        steps : list of (reactant, product, seq_idx)
             Training steps to scan.
         """
 
@@ -180,21 +181,6 @@ class BaseMechModel(pl.LightningModule, abc.ABC):
         """
         if "extra_state" in checkpoint:
             self.load_extra_state(checkpoint["extra_state"])
-
-    @abc.abstractmethod
-    def collate(self, steps: list[MechStep]) -> dict:
-        """Turn a list of MechStep objects into a batch of tensors.
-
-        Parameters
-        ----------
-        steps : list of MechStep
-            A batch of elementary steps.
-
-        Returns
-        -------
-        dict
-            Tensor batch ready for ``training_loss`` or ``predict``.
-        """
 
     @abc.abstractmethod
     def training_loss(self, batch: dict) -> torch.Tensor:
@@ -232,13 +218,13 @@ class BaseMechModel(pl.LightningModule, abc.ABC):
     # Lightning hooks
     # ------------------------------------------------------------------
 
-    def training_step(self, batch: list[MechStep], batch_idx: int) -> torch.Tensor:
-        """Collate and compute training loss.
+    def training_step(self, batch: dict, batch_idx: int) -> torch.Tensor:
+        """Compute training loss on a pre-collated batch.
 
         Parameters
         ----------
-        batch : list of MechStep
-            Raw step list from the DataLoader (collate_fn=list).
+        batch : dict
+            Collated, on-device batch from the DataLoader.
         batch_idx : int
             Batch index (unused).
 
@@ -247,46 +233,44 @@ class BaseMechModel(pl.LightningModule, abc.ABC):
         torch.Tensor
             Scalar training loss.
         """
-        collated = move_batch(self.collate(batch), self.device)
-        return self.training_loss(collated)
+        return self.training_loss(batch)
 
-    def validation_step(self, batch: list[MechStep], batch_idx: int) -> None:
+    def validation_step(self, batch: dict, batch_idx: int) -> None:
         """Log validation loss for early stopping.
 
         Parameters
         ----------
-        batch : list of MechStep
-            Raw step list.
+        batch : dict
+            Collated, on-device batch.
         batch_idx : int
             Batch index (unused).
         """
-        collated = move_batch(self.collate(batch), self.device)
-        loss = self.training_loss(collated)
-        self.log("val_loss", loss, prog_bar=True, sync_dist=True, on_epoch=True, on_step=False, batch_size=len(batch))
+        loss = self.training_loss(batch)
+        self.log("val_loss", loss, prog_bar=True, sync_dist=True, on_epoch=True, on_step=False, batch_size=len(batch["reactants"]))
 
     def on_test_epoch_start(self) -> None:
         """Initialize per-test-epoch accumulators."""
         self._test_evals: list[StepEval] = []
 
-    def test_step(self, batch: list[MechStep], batch_idx: int) -> None:
+    def test_step(self, batch: dict, batch_idx: int) -> None:
         """Run predict and accumulate StepEval records for the full test split.
 
         Parameters
         ----------
-        batch : list of MechStep
-            Raw step list.
+        batch : dict
+            Collated, on-device batch.
         batch_idx : int
             Batch index (unused).
         """
-        from chem import canonical_match_smiles
-        collated = move_batch(self.collate(batch), self.device)
-        results = self.predict(collated, self.hparams.num_eval_samples)
-        for step, result in zip(batch, results):
+        results = self.predict(batch, self.hparams.num_eval_samples)
+        for reactant, product, seq_idx, result in zip(
+            batch["reactants"], batch["products"], batch["seq_idxs"], results
+        ):
             self._test_evals.append(
                 StepEval(
-                    seq_idx=step.seq_idx,
-                    reactant=step.reactant,
-                    gt_product=canonical_match_smiles(step.product),
+                    seq_idx=seq_idx,
+                    reactant=reactant,
+                    gt_product=canonical_match_smiles(product),
                     ranked=[smi for smi, _ in result.ranked],
                     n_total=result.n_total,
                     n_valid=result.n_valid,

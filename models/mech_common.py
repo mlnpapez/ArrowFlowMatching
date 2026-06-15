@@ -21,8 +21,8 @@ from chem import (
     parse_moves,
     product_from_be_matrix,
 )
-from data import MechStep
 from models.base import BaseMechModel, StepResult, make_step_result
+from models.utils import _pad
 
 _VOCAB_SAMPLE = 20000  #: Number of steps scanned to build the char vocab.
 
@@ -112,19 +112,14 @@ class MechLM(BaseMechModel):
     def _init_hf(self, vocab_size: int) -> None:
         """Create ``self.model`` (a HuggingFace model) for the given vocab size."""
 
-    def build_vocab(self, steps: list[MechStep]) -> None:
-        """Build the character vocabulary from training data.
-
-        Parameters
-        ----------
-        steps : list of MechStep
-            Training steps to scan.
-        """
+    def build_vocab(self, steps: list[tuple[str, str, str]]) -> None:
         sample = steps[:_VOCAB_SAMPLE]
         texts = []
-        for step in sample:
-            texts.append(step.reactant)
-            texts.append(encode_moves(self._changes(step)))
+        for reactant, product, _ in sample:
+            texts.append(reactant)
+            rbe = be_matrix_from_smiles(reactant)
+            pbe = be_matrix_from_smiles(reactant if reactant == product else product)
+            texts.append(encode_moves(extract_changes(rbe, pbe)))
         self.vocab = CharVocab.from_texts(texts)
         self._init_hf(len(self.vocab))
 
@@ -142,69 +137,31 @@ class MechLM(BaseMechModel):
         self.vocab = CharVocab(state["vocab_itos"][4:])
         self._init_hf(len(self.vocab))
 
-    @staticmethod
-    def _changes(step: MechStep):
-        """Electron movements of a step (empty for terminal steps)."""
-        if step.is_terminal:
-            return extract_changes(be_matrix_from_smiles(step.reactant), be_matrix_from_smiles(step.reactant))
-        return extract_changes(be_matrix_from_smiles(step.reactant), be_matrix_from_smiles(step.product))
-
-    def _pad(self, sequences: list[list[int]]) -> torch.Tensor:
-        """Right-pad id sequences to a ``(B, L_max)`` long tensor."""
-        length = max(len(s) for s in sequences)
-        return torch.tensor(
-            [s + [self.vocab.pad_id] * (length - len(s)) for s in sequences], dtype=torch.long
-        )
-
-    def collate(self, steps: list[MechStep]) -> dict:
-        """Featurize steps into input/label id tensors.
-
-        Parameters
-        ----------
-        steps : list of MechStep
-            Batch of elementary steps.
-
-        Returns
-        -------
-        dict
-            Batch with ``input_ids`` and ``labels``.
-        """
-        sources = [self.vocab.encode(s.reactant) for s in steps]
-        targets = [self.vocab.encode(encode_moves(self._changes(s))) for s in steps]
+    def training_loss(self, batch: dict) -> torch.Tensor:
+        sources = [self.vocab.encode(r) for r in batch["reactants"]]
+        targets = [self.vocab.encode(ms) for ms in batch["move_strings"]]
         if self.is_decoder_only:
             seqs = [
                 [self.vocab.bos_id, *src, self.vocab.sep_id, *tgt, self.vocab.eos_id]
                 for src, tgt in zip(sources, targets)
             ]
             prompt_lens = [len(src) + 2 for src in sources]
-            input_ids = self._pad(seqs)
+            input_ids = _pad(seqs, self.vocab.pad_id).to(self.device)
             labels = input_ids.clone()
             for k, plen in enumerate(prompt_lens):
                 labels[k, :plen] = -100
             labels[input_ids == self.vocab.pad_id] = -100
-            return {"input_ids": input_ids, "labels": labels, "prompt_lens": prompt_lens, "steps": steps}
-        input_ids = self._pad([[*src, self.vocab.eos_id] for src in sources])
-        label_seqs = [[*tgt, self.vocab.eos_id] for tgt in targets]
-        labels = self._pad(label_seqs)
-        labels[labels == self.vocab.pad_id] = -100
-        return {"input_ids": input_ids, "labels": labels, "steps": steps}
-
-    def training_loss(self, batch: dict) -> torch.Tensor:
-        """Cross-entropy via the HuggingFace model's built-in loss.
-
-        Parameters
-        ----------
-        batch : dict
-            Collated on-device batch.
-
-        Returns
-        -------
-        torch.Tensor
-            Scalar cross-entropy loss.
-        """
-        attention_mask = (batch["input_ids"] != self.vocab.pad_id).long()
+        else:
+            input_ids = _pad(
+                [[*src, self.vocab.eos_id] for src in sources], self.vocab.pad_id
+            ).to(self.device)
+            labels = _pad(
+                [[*tgt, self.vocab.eos_id] for tgt in targets], self.vocab.pad_id
+            ).to(self.device)
+            labels[labels == self.vocab.pad_id] = -100
+        attention_mask = (input_ids != self.vocab.pad_id).long()
         return self.model(
-            input_ids=batch["input_ids"], attention_mask=attention_mask, labels=batch["labels"]
+            input_ids=input_ids, attention_mask=attention_mask, labels=labels
         ).loss
 
     @torch.no_grad()
@@ -223,8 +180,8 @@ class MechLM(BaseMechModel):
         list of StepResult
             One result per step.
         """
-        steps = batch["steps"]
-        input_ids, attention_mask, prompt_width = self._generation_inputs(steps)
+        reactants = batch["reactants"]
+        input_ids, attention_mask, prompt_width = self._generation_inputs(reactants)
         generated = self.model.generate(
             input_ids=input_ids,
             attention_mask=attention_mask,
@@ -234,11 +191,11 @@ class MechLM(BaseMechModel):
             pad_token_id=self.vocab.pad_id,
             eos_token_id=self.vocab.eos_id,
         )
-        generated = generated.view(len(steps), num_samples, -1)
+        generated = generated.view(len(reactants), num_samples, -1)
         results: list[StepResult] = []
-        for bi, step in enumerate(steps):
-            reactant_mol = mol_from_mapped_smiles(step.reactant)
-            reactant_be = be_matrix_from_smiles(step.reactant)
+        for bi, reactant in enumerate(reactants):
+            reactant_mol = mol_from_mapped_smiles(reactant)
+            reactant_be = be_matrix_from_smiles(reactant)
             size = reactant_be.shape[0]
             candidates: list[tuple[str, float]] = []
             for k in range(num_samples):
@@ -252,32 +209,27 @@ class MechLM(BaseMechModel):
             results.append(make_step_result(candidates, num_samples, aggregate="max"))
         return results
 
-    def _generation_inputs(self, steps: list[MechStep]) -> tuple[torch.Tensor, torch.Tensor, int]:
-        """Build generation-time inputs.
-
-        Parameters
-        ----------
-        steps : list of MechStep
-            Steps to generate for.
-
-        Returns
-        -------
-        tuple of (torch.Tensor, torch.Tensor, int)
-            ``(input_ids, attention_mask, prompt_width)``
-        """
-        sources = [self.vocab.encode(s.reactant) for s in steps]
+    def _generation_inputs(
+        self, reactants: list[str]
+    ) -> tuple[torch.Tensor, torch.Tensor, int]:
+        sources = [self.vocab.encode(r) for r in reactants]
         device = next(self.model.parameters()).device
         if self.is_decoder_only:
             prompts = [[self.vocab.bos_id, *src, self.vocab.sep_id] for src in sources]
             width = max(len(p) for p in prompts)
             input_ids = torch.tensor(
-                [[self.vocab.pad_id] * (width - len(p)) + p for p in prompts], dtype=torch.long, device=device
+                [[self.vocab.pad_id] * (width - len(p)) + p for p in prompts],
+                dtype=torch.long,
+                device=device,
             )
             attention_mask = (input_ids != self.vocab.pad_id).long()
             return input_ids, attention_mask, width
         width_src = max(len(src) for src in sources)
         input_ids = torch.tensor(
-            [[*src, self.vocab.eos_id] + [self.vocab.pad_id] * (width_src - len(src)) for src in sources],
+            [
+                [*src, self.vocab.eos_id] + [self.vocab.pad_id] * (width_src - len(src))
+                for src in sources
+            ],
             dtype=torch.long,
             device=device,
         )

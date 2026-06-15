@@ -20,14 +20,9 @@ from chem import (
     apply_changes,
     be_matrix_from_smiles,
     canonical_match_smiles,
-    featurize,
-    graph_distance,
     mol_from_mapped_smiles,
-    pad_stack,
-    pad_stack_matrix,
     product_from_be_matrix,
 )
-from data import MechStep
 from models.base import BaseMechModel, StepResult, make_step_result
 
 _DELTA_RANGE = 2  #: Bond-order changes span [-2, +2] -> 5 classes.
@@ -109,50 +104,6 @@ class Reactron(BaseMechModel):
     def model_name(self) -> str:
         return "reactron"
 
-    def collate(self, steps: list[MechStep]) -> dict:
-        """Featurize steps into graph tensors with BE-matrix change targets.
-
-        Parameters
-        ----------
-        steps : list of MechStep
-            Batch of elementary steps.
-
-        Returns
-        -------
-        dict
-            Batch with graph arrays and target change tensors.
-        """
-        atom_index, atom_scalars, bond_order, dist, lengths = [], [], [], [], []
-        bond_delta, lone_delta, source, sink = [], [], [], []
-        for step in steps:
-            ai, asc, bo = featurize(step.reactant)
-            atom_index.append(ai)
-            atom_scalars.append(asc)
-            bond_order.append(bo)
-            dist.append(graph_distance(bo))
-            lengths.append(len(ai))
-            rbe = be_matrix_from_smiles(step.reactant)
-            pbe = be_matrix_from_smiles(step.product) if not step.is_terminal else rbe
-            delta = pbe - rbe
-            bd = np.rint(delta + delta.T).astype(np.int64)
-            ld = np.rint(np.diagonal(delta) / 2.0).astype(np.int64)
-            bond_delta.append(np.clip(bd, -_DELTA_RANGE, _DELTA_RANGE) + _DELTA_RANGE)
-            lone_delta.append(np.clip(ld, -_DELTA_RANGE, _DELTA_RANGE) + _DELTA_RANGE)
-            source.append(((bd < 0).any(axis=1) | (ld < 0)).astype(np.float32))
-            sink.append(((bd > 0).any(axis=1) | (ld > 0)).astype(np.float32))
-        return {
-            "atom_index": torch.as_tensor(pad_stack([a[:, None] for a in atom_index])[:, :, 0], dtype=torch.long),
-            "atom_scalars": torch.as_tensor(pad_stack(atom_scalars), dtype=torch.float),
-            "bond_order": torch.as_tensor(pad_stack_matrix(bond_order), dtype=torch.float),
-            "dist": torch.as_tensor(pad_stack_matrix(dist), dtype=torch.long),
-            "lengths": torch.as_tensor(lengths, dtype=torch.long),
-            "bond_delta": torch.as_tensor(pad_stack_matrix(bond_delta, _DELTA_RANGE), dtype=torch.long),
-            "lone_delta": torch.as_tensor(pad_stack([d[:, None] for d in lone_delta], _DELTA_RANGE)[:, :, 0], dtype=torch.long),
-            "source": torch.as_tensor(pad_stack([s[:, None] for s in source])[:, :, 0], dtype=torch.float),
-            "sink": torch.as_tensor(pad_stack([s[:, None] for s in sink])[:, :, 0], dtype=torch.float),
-            "steps": steps,
-        }
-
     def _forward(self, batch: dict) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Encode the batch and return head outputs + node mask.
 
@@ -229,14 +180,13 @@ class Reactron(BaseMechModel):
             One result per step.
         """
         bond_logits, lone_logits, _, _, node_mask = self._forward(batch)
-        steps = batch["steps"]
         bond_prob = torch.softmax(bond_logits, dim=-1).cpu().numpy()
         lone_prob = torch.softmax(lone_logits, dim=-1).cpu().numpy()
-        reactant_mols = [mol_from_mapped_smiles(s.reactant) for s in steps]
-        reactant_be = [be_matrix_from_smiles(s.reactant) for s in steps]
+        reactant_mols = [mol_from_mapped_smiles(r) for r in batch["reactants"]]
+        reactant_be = [be_matrix_from_smiles(r) for r in batch["reactants"]]
         rng = np.random.default_rng(0)
         results: list[StepResult] = []
-        for bi in range(len(steps)):
+        for bi in range(len(batch["reactants"])):
             size = int(batch["lengths"][bi])
             candidates: list[tuple[str, float]] = []
             for _ in range(num_samples):

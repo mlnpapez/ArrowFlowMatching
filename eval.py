@@ -62,7 +62,7 @@ def main(cfg: DictConfig) -> None:
     metrics = model._test_metrics
     metrics["model"] = cfg.model_name
 
-    out_dir = Path(cfg.outputs_dir) / cfg.model_name
+    out_dir = Path(cfg.outputs_dir) / "runs" / cfg.model_name
     out_dir.mkdir(parents=True, exist_ok=True)
     out_path = out_dir / "metrics.json"
     with open(out_path, "w") as f:

@@ -17,7 +17,7 @@ MODELS = [
     "mechllama",
 ]
 
-PARTITION = "amdgpu"
+PARTITION = "amdgpufast"
 CPUS = 16
 MEM = "64000"
 

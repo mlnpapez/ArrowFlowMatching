@@ -1,4 +1,6 @@
 _target_: models.mecht5.MechT5
+collate_fn:
+  _target_: models.utils.CollateMechLM
 
 defaults:
   - /model/common@_here_

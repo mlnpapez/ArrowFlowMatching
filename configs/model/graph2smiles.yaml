@@ -1,4 +1,7 @@
 _target_: models.graph2smiles.Graph2SMILES
+collate_fn:
+  _target_: models.utils.CollateGraph2SMILES
+  explicit_h: false
 
 defaults:
   - /model/common@_here_

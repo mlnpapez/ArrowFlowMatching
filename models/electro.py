@@ -20,16 +20,10 @@ from chem import (
     apply_changes,
     be_matrix_from_smiles,
     canonical_match_smiles,
-    electron_path,
-    extract_changes,
-    featurize,
     mol_from_mapped_smiles,
-    pad_stack,
-    pad_stack_matrix,
     path_to_changes,
     product_from_be_matrix,
 )
-from data import MechStep
 from models.base import BaseMechModel, StepResult, make_step_result
 
 STOP = -1  #: Sentinel appended to every target path to mark termination.
@@ -91,51 +85,6 @@ class Electro(BaseMechModel):
     @property
     def model_name(self) -> str:
         return "electro"
-
-    def collate(self, steps: list[MechStep]) -> dict:
-        """Featurize steps into graph tensors with electron path targets.
-
-        Parameters
-        ----------
-        steps : list of MechStep
-            Batch of elementary steps.
-
-        Returns
-        -------
-        dict
-            Batch with graph arrays and target paths.
-        """
-        atom_index, atom_scalars, bond_order, lengths, paths = [], [], [], [], []
-        for step in steps:
-            ai, asc, bo = featurize(step.reactant)
-            atom_index.append(ai)
-            atom_scalars.append(asc)
-            bond_order.append(bo)
-            lengths.append(len(ai))
-            if step.is_terminal:
-                paths.append([STOP])
-            else:
-                changes = self._changes(step)
-                path = electron_path(changes)
-                paths.append((path + [STOP]) if path is not None else [STOP])
-        max_path = max(len(p) for p in paths)
-        path_arr = np.full((len(paths), max_path), STOP, dtype=np.int64)
-        for k, p in enumerate(paths):
-            path_arr[k, : len(p)] = p
-        return {
-            "atom_index": torch.as_tensor(pad_stack([a[:, None] for a in atom_index])[:, :, 0], dtype=torch.long),
-            "atom_scalars": torch.as_tensor(pad_stack(atom_scalars), dtype=torch.float),
-            "bond_order": torch.as_tensor(pad_stack_matrix(bond_order), dtype=torch.float),
-            "lengths": torch.as_tensor(lengths, dtype=torch.long),
-            "path": torch.as_tensor(path_arr, dtype=torch.long),
-            "path_len": torch.as_tensor([len(p) for p in paths], dtype=torch.long),
-            "steps": steps,
-        }
-
-    @staticmethod
-    def _changes(step: MechStep) -> Changes:
-        """Extract the BE-matrix changes of a non-terminal step."""
-        return extract_changes(be_matrix_from_smiles(step.reactant), be_matrix_from_smiles(step.product))
 
     def _node_embeddings(self, batch: dict) -> tuple[torch.Tensor, torch.Tensor]:
         """Encode graphs and return ``(node_embeddings, node_mask)``."""
@@ -259,8 +208,8 @@ class Electro(BaseMechModel):
             if finished.all():
                 break
 
-        reactant_mols = [mol_from_mapped_smiles(s.reactant) for s in batch["steps"]]
-        reactant_be = [be_matrix_from_smiles(s.reactant) for s in batch["steps"]]
+        reactant_mols = [mol_from_mapped_smiles(r) for r in batch["reactants"]]
+        reactant_be = [be_matrix_from_smiles(r) for r in batch["reactants"]]
         results: list[StepResult] = []
         for bi in range(b):
             candidates: list[tuple[str, float]] = []

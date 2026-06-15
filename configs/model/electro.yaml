@@ -1,4 +1,6 @@
 _target_: models.electro.Electro
+collate_fn:
+  _target_: models.utils.CollateElectro
 
 defaults:
   - /model/common@_here_

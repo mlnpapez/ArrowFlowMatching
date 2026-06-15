@@ -1,4 +1,6 @@
 _target_: models.mechllama.MechLlama
+collate_fn:
+  _target_: models.utils.CollateMechLM
 
 defaults:
   - /model/common@_here_

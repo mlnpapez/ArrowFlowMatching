@@ -12,26 +12,10 @@ from __future__ import annotations
 import torch
 from torch import nn
 
-from chem import (
-    ELEM_LIST,
-    NUM_ATOM_SCALARS,
-    SmilesVocab,
-    canonical_match_smiles,
-    featurize_mol,
-    graph_mol,
-    pad_stack,
-    pad_stack_matrix,
-    represent,
-)
-from data import MechStep
+from chem import ELEM_LIST, NUM_ATOM_SCALARS, SmilesVocab, canonical_match_smiles, represent
 from models.base import BaseMechModel, StepResult, make_step_result
 from models.layers import SmilesDecoder, beam_search
-
-
-def _pad_ids(sequences: list[list[int]], pad_id: int) -> torch.Tensor:
-    """Right-pad id sequences into a ``(B, L_max)`` long tensor."""
-    length = max(len(s) for s in sequences)
-    return torch.tensor([s + [pad_id] * (length - len(s)) for s in sequences], dtype=torch.long)
+from models.utils import _pad
 
 
 class GraphEncoder(nn.Module):
@@ -109,18 +93,11 @@ class Graph2SMILES(BaseMechModel):
     def model_name(self) -> str:
         return "graph2smiles_h" if self.explicit_h else "graph2smiles"
 
-    def build_vocab(self, steps: list[MechStep]) -> None:
-        """Build the SMILES token vocabulary from training data.
-
-        Parameters
-        ----------
-        steps : list of MechStep
-            Training steps to scan.
-        """
+    def build_vocab(self, steps: list[tuple[str, str, str]]) -> None:
         texts = []
-        for step in steps:
-            texts.append(represent(step.reactant, self.explicit_h))
-            texts.append(represent(step.product, self.explicit_h))
+        for reactant, product, _ in steps:
+            texts.append(represent(reactant, self.explicit_h))
+            texts.append(represent(product, self.explicit_h))
         self.vocab = SmilesVocab.from_smiles_iter(t for t in texts if t)
 
     def extra_state(self) -> dict:
@@ -128,34 +105,6 @@ class Graph2SMILES(BaseMechModel):
 
     def load_extra_state(self, state: dict) -> None:
         self.vocab = SmilesVocab(state["vocab_itos"][4:])
-
-    def collate(self, steps: list[MechStep]) -> dict:
-        """Featurize steps into graph + target SMILES tensors.
-
-        Parameters
-        ----------
-        steps : list of MechStep
-            Batch of elementary steps.
-
-        Returns
-        -------
-        dict
-            Batch with graph arrays and target token id sequences.
-        """
-        graphs = [featurize_mol(graph_mol(s.reactant, self.explicit_h)) for s in steps]
-        atom_index = [g[0] for g in graphs]
-        atom_scalars = [g[1] for g in graphs]
-        bond_order = [g[2] for g in graphs]
-        lengths = [len(a) for a in atom_index]
-        tgt = [self.vocab.encode(represent(s.product, self.explicit_h)) for s in steps]
-        return {
-            "atom_index": torch.as_tensor(pad_stack([a[:, None] for a in atom_index])[:, :, 0], dtype=torch.long),
-            "atom_scalars": torch.as_tensor(pad_stack(atom_scalars), dtype=torch.float),
-            "bond_order": torch.as_tensor(pad_stack_matrix(bond_order), dtype=torch.float),
-            "lengths": torch.as_tensor(lengths, dtype=torch.long),
-            "tgt": _pad_ids(tgt, self.vocab.pad_id),
-            "steps": steps,
-        }
 
     def _encode(self, batch: dict) -> tuple[torch.Tensor, torch.Tensor]:
         """Encode the graph batch into ``(memory, memory_pad_mask)``."""
@@ -166,20 +115,11 @@ class Graph2SMILES(BaseMechModel):
         return memory, ~node_mask
 
     def training_loss(self, batch: dict) -> torch.Tensor:
-        """NLL loss over teacher-forced target SMILES.
-
-        Parameters
-        ----------
-        batch : dict
-            Collated on-device batch.
-
-        Returns
-        -------
-        torch.Tensor
-            Scalar NLL loss.
-        """
         memory, pad_mask = self._encode(batch)
-        tgt = batch["tgt"]
+        tgt = _pad(
+            [self.vocab.encode(represent(p, self.explicit_h)) for p in batch["products"]],
+            self.vocab.pad_id,
+        ).to(self.device)
         logp = self.decoder(tgt[:, :-1], memory, pad_mask, tgt[:, :-1] == self.vocab.pad_id)
         return nn.functional.nll_loss(
             logp.reshape(-1, logp.size(-1)), tgt[:, 1:].reshape(-1), ignore_index=self.vocab.pad_id

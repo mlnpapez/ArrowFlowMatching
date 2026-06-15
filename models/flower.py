@@ -16,16 +16,10 @@ from torch import nn
 
 from chem import (
     ELEM_LIST,
-    MATRIX_PAD,
-    atom_types_from_smiles,
-    be_matrix_from_smiles,
     canonical_match_smiles,
     mol_from_mapped_smiles,
-    pad_stack,
-    pad_stack_matrix,
     product_from_be_matrix,
 )
-from data import MechStep
 from models.base import BaseMechModel, StepResult, make_step_result
 
 
@@ -282,34 +276,6 @@ class FlowER(BaseMechModel):
     def model_name(self) -> str:
         return "flower"
 
-    def collate(self, steps: list[MechStep]) -> dict:
-        """Featurize steps into BE-matrix tensors.
-
-        Parameters
-        ----------
-        steps : list of MechStep
-            Batch of elementary steps.
-
-        Returns
-        -------
-        dict
-            Batch with ``atom_ids``, ``src``, ``tgt``, ``lengths``, ``steps``.
-        """
-        atom_ids, src, tgt, lengths = [], [], [], []
-        for step in steps:
-            matrix = be_matrix_from_smiles(step.reactant)
-            atom_ids.append(atom_types_from_smiles(step.reactant))
-            src.append(matrix)
-            tgt.append(be_matrix_from_smiles(step.product) if not step.is_terminal else matrix)
-            lengths.append(len(matrix))
-        return {
-            "atom_ids": torch.as_tensor(pad_stack([a[:, None] for a in atom_ids])[:, :, 0], dtype=torch.long),
-            "src": torch.as_tensor(pad_stack_matrix(src, MATRIX_PAD), dtype=torch.float),
-            "tgt": torch.as_tensor(pad_stack_matrix(tgt, MATRIX_PAD), dtype=torch.float),
-            "lengths": torch.as_tensor(lengths, dtype=torch.long),
-            "steps": steps,
-        }
-
     def _noise(self, mask: torch.Tensor) -> torch.Tensor:
         """Draw zero-centred, symmetric Gaussian noise on the valid sub-matrix."""
         noise = torch.randn_like(mask) * mask
@@ -357,7 +323,7 @@ class FlowER(BaseMechModel):
         list of list of (str, float)
             Per step, ``num_samples`` ``(mapped_smiles_or_empty, 1.0)`` candidates.
         """
-        steps = batch["steps"]
+        reactants = batch["reactants"]
         reps = num_samples
         atom_ids = batch["atom_ids"].repeat(reps, 1)
         lengths = batch["lengths"].repeat(reps)
@@ -371,11 +337,11 @@ class FlowER(BaseMechModel):
             t = torch.full((x.shape[0],), i * dt, device=x.device)
             x = x + self.encoder(atom_ids, lengths, x, t) * dt
 
-        candidates: list[list[tuple[str, float]]] = [[] for _ in steps]
+        candidates: list[list[tuple[str, float]]] = [[] for _ in reactants]
         x = x.cpu().numpy()
-        reactant_mols = [mol_from_mapped_smiles(s.reactant) for s in steps]
+        reactant_mols = [mol_from_mapped_smiles(r) for r in reactants]
         for r in range(reps):
-            for s_idx in range(len(steps)):
+            for s_idx in range(len(reactants)):
                 size = int(batch["lengths"][s_idx])
                 matrix = x[r * b + s_idx, :size, :size]
                 smiles, valid = product_from_be_matrix(reactant_mols[s_idx], matrix)
@@ -425,10 +391,7 @@ class FlowER(BaseMechModel):
                 key = canonical_match_smiles(mapped) if mapped else ""
                 if not key:
                     continue
-                if key in counts:
-                    counts[key][0] += score
-                else:
-                    counts[key] = [score, mapped]
+                counts[key] = [counts[key][0] + score, mapped] if key in counts else [score, mapped]
             ranked = sorted(counts.values(), key=lambda v: v[0], reverse=True)
             results.append([(mapped, score) for score, mapped in ranked])
         return results

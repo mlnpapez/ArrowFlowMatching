@@ -1,9 +1,9 @@
 """Dataset, bucketed sampler, and LightningDataModule for mechanistic steps.
 
-All data-layer objects live here, consolidating data utilities into a single
-``data.py``.  The ``MechStep`` dataclass, ``MechStepDataset``,
-``BucketBatchSampler``, and ``MechDataModule`` form a complete, self-contained
-data pipeline.
+Each dataset item is a plain ``(reactant, product, seq_idx)`` string tuple.
+Model-specific collation (featurisation into tensors) is handled by the
+functions in ``models/utils.py`` and is configured per-model via the Hydra
+``.yaml`` files, keeping all data-class boilerplate out of the pipeline.
 """
 
 from __future__ import annotations
@@ -11,80 +11,27 @@ from __future__ import annotations
 import os
 import random
 
+import hydra
 import numpy as np
 import lightning.pytorch as pl
 from omegaconf import DictConfig
 from torch.utils.data import DataLoader, Dataset, Sampler
 
 from chem import tokenize_smiles
+from models.utils import _loader_kwargs
 
 
-# ---------------------------------------------------------------------------
-# Elementary step
-# ---------------------------------------------------------------------------
-
-from dataclasses import dataclass
-
-
-@dataclass
-class MechStep:
-    """A single elementary reaction step.
-
-    Attributes
-    ----------
-    reactant : str
-        Atom-mapped SMILES of the reacting species before the step.
-    product : str
-        Atom-mapped SMILES after the step (equal to ``reactant`` when the step
-        terminates a pathway).
-    seq_idx : str
-        Identifier shared by all steps of the same mechanistic pathway.
-    """
-
-    reactant: str
-    product: str
-    seq_idx: str
-
-    @property
-    def is_terminal(self) -> bool:
-        """Whether this step terminates its pathway (reactant equals product)."""
-        return self.reactant == self.product
-
-
-def _parse_line(line: str) -> MechStep:
-    """Parse one dataset line into a MechStep.
-
-    Parameters
-    ----------
-    line : str
-        Raw line ``reactant>>product|...|sequence_idx``.
-
-    Returns
-    -------
-    MechStep
-        The parsed step.
-    """
+def _parse_line(line: str) -> tuple[str, str, str]:
     fields = line.strip().split("|")
     reactant, product = fields[0].split(">>")
-    return MechStep(reactant=reactant, product=product, seq_idx=fields[-1])
+    return reactant, product, fields[-1]
 
 
-def read_steps(path: str, limit: int | None = None) -> list[MechStep]:
-    """Read a dataset file into a list of MechStep objects.
-
-    Parameters
-    ----------
-    path : str
-        Path to a ``{train,val,test}.txt`` file.
-    limit : int, optional
-        If given, read at most this many steps.
-
-    Returns
-    -------
-    list of MechStep
-        Parsed steps in file order.
-    """
-    steps: list[MechStep] = []
+def read_steps(
+    path: str, limit: int | None = None
+) -> list[tuple[str, str, str]]:
+    """Read a dataset file into a list of ``(reactant, product, seq_idx)`` tuples."""
+    steps: list[tuple[str, str, str]] = []
     with open(path) as f:
         for line in f:
             if limit is not None and len(steps) >= limit:
@@ -100,22 +47,18 @@ def read_steps(path: str, limit: int | None = None) -> list[MechStep]:
 # ---------------------------------------------------------------------------
 
 class MechStepDataset(Dataset):
-    """A dataset of elementary mechanistic steps.
+    """Dataset of elementary mechanistic steps stored as plain string tuples."""
 
-    Parameters
-    ----------
-    steps : list of MechStep
-        The elementary steps that make up this split.
-    """
-
-    def __init__(self, steps: list[MechStep]):
+    def __init__(self, steps: list[tuple[str, str, str]]):
         self.steps = steps
-        self.lengths = np.array([len(tokenize_smiles(s.reactant)) for s in steps], dtype=np.int64)
+        self.lengths = np.array(
+            [len(tokenize_smiles(r)) for r, _, _ in steps], dtype=np.int64
+        )
 
     def __len__(self) -> int:
         return len(self.steps)
 
-    def __getitem__(self, idx: int) -> MechStep:
+    def __getitem__(self, idx: int) -> tuple[str, str, str]:
         return self.steps[idx]
 
 
@@ -125,24 +68,7 @@ def load_split(
     subsample: int | None = None,
     seed: int = 0,
 ) -> MechStepDataset:
-    """Load a dataset split, optionally truncated or subsampled.
-
-    Parameters
-    ----------
-    path : str
-        Path to the split's ``.txt`` file.
-    limit : int, optional
-        Read at most this many lines.
-    subsample : int, optional
-        After loading, keep a uniform random subset of this size.
-    seed : int
-        Seed for the subsampling RNG.
-
-    Returns
-    -------
-    MechStepDataset
-        The loaded (and optionally reduced) dataset.
-    """
+    """Load a dataset split, optionally truncated or subsampled."""
     steps = read_steps(path, limit=limit)
     if subsample is not None and subsample < len(steps):
         rng = random.Random(seed)
@@ -155,23 +81,7 @@ def load_split(
 # ---------------------------------------------------------------------------
 
 class BucketBatchSampler(Sampler):
-    """Yield batches of similar-length steps to minimize padding.
-
-    Parameters
-    ----------
-    lengths : np.ndarray
-        Per-step reactant token lengths.
-    batch_size : int
-        Number of steps per batch.
-    shuffle : bool
-        Shuffle batch order each epoch.
-    seed : int
-        Base RNG seed.
-    rank : int
-        Distributed rank.
-    num_replicas : int
-        Total number of distributed workers.
-    """
+    """Yield batches of similar-length steps to minimise padding waste."""
 
     def __init__(
         self,
@@ -191,17 +101,18 @@ class BucketBatchSampler(Sampler):
         self._epoch = 0
 
     def set_epoch(self, epoch: int) -> None:
-        """Set the epoch for deterministic shuffling."""
         self._epoch = epoch
 
     def __iter__(self):
         rng = random.Random(self.seed + self._epoch)
         order = np.argsort(self.lengths).tolist()
-        batches = [order[i: i + self.batch_size] for i in range(0, len(order), self.batch_size)]
+        batches = [
+            order[i : i + self.batch_size]
+            for i in range(0, len(order), self.batch_size)
+        ]
         if self.shuffle:
             rng.shuffle(batches)
-        shard = batches[self.rank::self.num_replicas]
-        for batch in shard:
+        for batch in batches[self.rank :: self.num_replicas]:
             yield batch
 
     def __len__(self) -> int:
@@ -213,12 +124,15 @@ class BucketBatchSampler(Sampler):
 # ---------------------------------------------------------------------------
 
 class MechDataModule(pl.LightningDataModule):
-    """LightningDataModule wrapping the FlowER mechanistic steps dataset.
+    """LightningDataModule for mechanistic steps.
+
+    The ``collate_fn`` is a stateless ``Collate*`` callable instantiated by
+    Hydra from ``cfg.model.collate_fn``.
 
     Parameters
     ----------
     cfg : DictConfig
-        Hydra configuration with ``data`` and ``train`` sub-configs.
+        Hydra configuration.
     """
 
     def __init__(self, cfg: DictConfig):
@@ -227,15 +141,9 @@ class MechDataModule(pl.LightningDataModule):
         self.train_ds: MechStepDataset | None = None
         self.val_ds: MechStepDataset | None = None
         self.test_ds: MechStepDataset | None = None
+        self.collate_fn = hydra.utils.instantiate(cfg.model.collate_fn)
 
     def setup(self, stage: str) -> None:
-        """Load the requested splits from disk.
-
-        Parameters
-        ----------
-        stage : str
-            ``"fit"`` loads train and val; ``"test"`` loads test.
-        """
         root = self.cfg.data.root
         if stage == "fit":
             self.train_ds = load_split(
@@ -252,7 +160,6 @@ class MechDataModule(pl.LightningDataModule):
             )
 
     def train_dataloader(self) -> DataLoader:
-        """Return the training DataLoader with bucketed batching."""
         sampler = BucketBatchSampler(
             self.train_ds.lengths,
             self.cfg.batch_size,
@@ -262,29 +169,24 @@ class MechDataModule(pl.LightningDataModule):
         return DataLoader(
             self.train_ds,
             batch_sampler=sampler,
-            collate_fn=list,
-            num_workers=self.cfg.num_workers,
-            persistent_workers=self.cfg.num_workers > 0,
+            collate_fn=self.collate_fn,
+            **_loader_kwargs(self.cfg.num_workers),
         )
 
     def val_dataloader(self) -> DataLoader:
-        """Return the validation DataLoader."""
         return DataLoader(
             self.val_ds,
             batch_size=self.cfg.batch_size,
             shuffle=False,
-            collate_fn=list,
-            num_workers=self.cfg.num_workers,
-            persistent_workers=self.cfg.num_workers > 0,
+            collate_fn=self.collate_fn,
+            **_loader_kwargs(self.cfg.num_workers),
         )
 
     def test_dataloader(self) -> DataLoader:
-        """Return the test DataLoader."""
         return DataLoader(
             self.test_ds,
             batch_size=self.cfg.eval_batch_size,
             shuffle=False,
-            collate_fn=list,
-            num_workers=self.cfg.num_workers,
-            persistent_workers=self.cfg.num_workers > 0,
+            collate_fn=self.collate_fn,
+            **_loader_kwargs(self.cfg.num_workers),
         )

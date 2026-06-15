@@ -5,16 +5,10 @@ from __future__ import annotations
 import torch
 from torch import nn
 
-from chem import SmilesVocab, canonical_match_smiles, represent, tokenize_smiles
-from data import MechStep
+from chem import SmilesVocab, canonical_match_smiles, represent
 from models.base import BaseMechModel, StepResult, make_step_result
 from models.layers import SmilesDecoder, TokenEmbedding, beam_search
-
-
-def _pad(sequences: list[list[int]], pad_id: int) -> torch.Tensor:
-    """Right-pad id sequences into a ``(B, L_max)`` long tensor."""
-    length = max(len(s) for s in sequences)
-    return torch.tensor([s + [pad_id] * (length - len(s)) for s in sequences], dtype=torch.long)
+from models.utils import _pad
 
 
 class MolecularTransformer(BaseMechModel):
@@ -56,18 +50,11 @@ class MolecularTransformer(BaseMechModel):
     def model_name(self) -> str:
         return "molecular_transformer"
 
-    def build_vocab(self, steps: list[MechStep]) -> None:
-        """Build the SMILES token vocabulary from training data.
-
-        Parameters
-        ----------
-        steps : list of MechStep
-            Training steps to scan.
-        """
+    def build_vocab(self, steps: list[tuple[str, str, str]]) -> None:
         texts = []
-        for step in steps:
-            texts.append(represent(step.reactant))
-            texts.append(represent(step.product))
+        for reactant, product, _ in steps:
+            texts.append(represent(reactant))
+            texts.append(represent(product))
         self.vocab = SmilesVocab.from_smiles_iter(t for t in texts if t)
 
     def extra_state(self) -> dict:
@@ -76,24 +63,6 @@ class MolecularTransformer(BaseMechModel):
     def load_extra_state(self, state: dict) -> None:
         self.vocab = SmilesVocab(state["vocab_itos"][4:])
 
-    def collate(self, steps: list[MechStep]) -> dict:
-        """Featurize steps into source and target SMILES token id tensors.
-
-        Parameters
-        ----------
-        steps : list of MechStep
-            Batch of elementary steps.
-
-        Returns
-        -------
-        dict
-            Batch with ``src`` and ``tgt`` token id tensors.
-        """
-        pad = self.vocab.pad_id
-        src = [self.vocab.encode(represent(s.reactant), add_bos_eos=False) or [pad] for s in steps]
-        tgt = [self.vocab.encode(represent(s.product)) for s in steps]
-        return {"src": _pad(src, pad), "tgt": _pad(tgt, pad), "steps": steps}
-
     def _encode(self, src: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Run the encoder, returning ``(memory, memory_pad_mask)``."""
         pad_mask = src == self.vocab.pad_id
@@ -101,42 +70,23 @@ class MolecularTransformer(BaseMechModel):
         return memory, pad_mask
 
     def training_loss(self, batch: dict) -> torch.Tensor:
-        """NLL loss over teacher-forced target SMILES.
-
-        Parameters
-        ----------
-        batch : dict
-            Collated on-device batch.
-
-        Returns
-        -------
-        torch.Tensor
-            Scalar NLL loss.
-        """
-        src, tgt = batch["src"], batch["tgt"]
+        pad = self.vocab.pad_id
+        src = _pad(
+            [self.vocab.encode(represent(r), add_bos_eos=False) or [pad] for r in batch["reactants"]], pad
+        ).to(self.device)
+        tgt = _pad([self.vocab.encode(represent(p)) for p in batch["products"]], pad).to(self.device)
         memory, pad_mask = self._encode(src)
-        logp = self.decoder(tgt[:, :-1], memory, pad_mask, tgt[:, :-1] == self.vocab.pad_id)
+        logp = self.decoder(tgt[:, :-1], memory, pad_mask, tgt[:, :-1] == pad)
         return nn.functional.nll_loss(
-            logp.reshape(-1, logp.size(-1)), tgt[:, 1:].reshape(-1), ignore_index=self.vocab.pad_id
+            logp.reshape(-1, logp.size(-1)), tgt[:, 1:].reshape(-1), ignore_index=pad
         )
 
     @torch.no_grad()
     def predict(self, batch: dict, num_samples: int) -> list[StepResult]:
-        """Beam-search SMILES decoding.
-
-        Parameters
-        ----------
-        batch : dict
-            Collated on-device batch.
-        num_samples : int
-            Beam width.
-
-        Returns
-        -------
-        list of StepResult
-            One result per step.
-        """
-        src = batch["src"]
+        pad = self.vocab.pad_id
+        src = _pad(
+            [self.vocab.encode(represent(r), add_bos_eos=False) or [pad] for r in batch["reactants"]], pad
+        ).to(self.device)
         memory, pad_mask = self._encode(src)
         beam = num_samples
         memory_exp = memory.repeat_interleave(beam, dim=0)

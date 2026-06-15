@@ -1,4 +1,6 @@
 _target_: models.reactron.Reactron
+collate_fn:
+  _target_: models.utils.CollateReactron
 
 defaults:
   - /model/common@_here_
