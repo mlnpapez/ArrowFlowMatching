@@ -8,6 +8,8 @@ is the secondary failure mode of a CUDA OOM that corrupts the cuBLAS handle.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+
 import numpy as np
 import torch
 import torch.utils.checkpoint as ckpt
@@ -186,22 +188,29 @@ class Reactron(BaseMechModel):
         lone_prob = torch.softmax(lone_logits, dim=-1).cpu().numpy()
         reactant_mols = batch["reactant_mols"]
         reactant_be = batch["reactant_be"]
-        results: list[StepResult] = []
-        for bi in range(len(batch["reactants"])):
-            size = int(batch["lengths"][bi])
+        b = len(batch["reactants"])
+        sizes = batch["lengths"].tolist()
+        seeds = self._rng.integers(2**31, size=b)
+        rngs = [np.random.default_rng(int(s)) for s in seeds]
+
+        def _predict_one(bi: int) -> StepResult:
+            size = sizes[bi]
+            rng = rngs[bi]
             candidates: list[tuple[str, float]] = []
             for _ in range(num_samples):
-                changes = self._sample_changes(bond_prob[bi], lone_prob[bi], size, self._rng)
+                changes = self._sample_changes(bond_prob[bi], lone_prob[bi], size, rng)
                 product = apply_changes(reactant_be[bi], changes)
                 smi, valid = product_from_be_matrix(reactant_mols[bi], product)
                 key = canonical_match_smiles(smi) if valid else ""
                 candidates.append((key, 1.0))
-            results.append(make_step_result(candidates, num_samples, aggregate="sum"))
-        return results
+            return make_step_result(candidates, num_samples, aggregate="sum")
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            return list(pool.map(_predict_one, range(b)))
 
     @staticmethod
-    def _sample_changes(bond_prob: np.ndarray, lone_prob: np.ndarray, size: int, rng) -> Changes:
-        """Sample a discrete electron redistribution from the head distributions.
+    def _sample_changes(bond_prob: np.ndarray, lone_prob: np.ndarray, size: int, rng: np.random.Generator) -> Changes:
+        """Sample a discrete electron redistribution via vectorised inverse-CDF.
 
         Parameters
         ----------
@@ -212,22 +221,26 @@ class Reactron(BaseMechModel):
         size : int
             Number of atoms in this molecule.
         rng : np.random.Generator
-            RNG instance.
+            Per-sample RNG (caller guarantees no cross-thread sharing).
 
         Returns
         -------
         Changes
             Sampled discrete electron redistribution.
         """
-        bonds: list[tuple[int, int, int]] = []
-        for i in range(size):
-            for j in range(i + 1, size):
-                d = int(rng.choice(len(bond_prob[i, j]), p=bond_prob[i, j])) - _DELTA_RANGE
-                if d != 0:
-                    bonds.append((i, j, d))
-        lone: list[tuple[int, int]] = []
-        for i in range(size):
-            d = int(rng.choice(len(lone_prob[i]), p=lone_prob[i])) - _DELTA_RANGE
-            if d != 0:
-                lone.append((i, d))
+        # Bond changes: draw one categorical sample per (i, j) pair in one call.
+        flat = bond_prob[:size, :size].reshape(size * size, -1)
+        cdf = flat.cumsum(-1)
+        u = rng.random(size * size)
+        bond_idx = np.argmax(u[:, None] < cdf, axis=-1).reshape(size, size) - _DELTA_RANGE
+        ii, jj = np.triu_indices(size, k=1)
+        d = bond_idx[ii, jj]
+        nz = d != 0
+        bonds = list(zip(ii[nz].tolist(), jj[nz].tolist(), d[nz].tolist()))
+
+        # Lone-pair changes: same inverse-CDF trick over atoms.
+        cdf_l = lone_prob[:size].cumsum(-1)
+        u_l = rng.random(size)
+        lone_delta = np.argmax(u_l[:, None] < cdf_l, axis=-1) - _DELTA_RANGE
+        lone = [(int(i), int(d)) for i, d in enumerate(lone_delta) if d != 0]
         return Changes(bonds=bonds, lone=lone)

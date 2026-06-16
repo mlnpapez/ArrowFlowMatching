@@ -9,6 +9,8 @@ start / move / continue factorization of the paper.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+
 import numpy as np
 import torch
 from torch import nn
@@ -25,6 +27,15 @@ from chem import (
 from models.base import BaseMechModel, StepResult, make_step_result
 
 STOP = -1  #: Sentinel appended to every target path to mark termination.
+
+
+def _decode_beam(args: tuple) -> tuple[str, float]:
+    """Convert one beam's path to a canonical product SMILES."""
+    mol, be, path, score = args
+    changes = path_to_changes(path) if path else Changes()
+    product = apply_changes(be, changes)
+    smi, valid = product_from_be_matrix(mol, product)
+    return (canonical_match_smiles(smi) if valid else ""), score
 
 
 class GGNN(nn.Module):
@@ -208,15 +219,14 @@ class Electro(BaseMechModel):
 
         reactant_mols = batch["reactant_mols"]
         reactant_be = batch["reactant_be"]
-        results: list[StepResult] = []
-        for bi in range(b):
-            candidates: list[tuple[str, float]] = []
-            for k in range(beam):
-                path = seqs[bi][k]
-                changes = path_to_changes(path) if path else Changes()
-                product = apply_changes(reactant_be[bi], changes)
-                smi, valid = product_from_be_matrix(reactant_mols[bi], product)
-                key = canonical_match_smiles(smi) if valid else ""
-                candidates.append((key, float(scores[bi, k])))
-            results.append(make_step_result(candidates, beam, aggregate="max"))
-        return results
+        tasks = [
+            (reactant_mols[bi], reactant_be[bi], seqs[bi][k], float(scores[bi, k]))
+            for bi in range(b)
+            for k in range(beam)
+        ]
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            flat = list(pool.map(_decode_beam, tasks))
+        return [
+            make_step_result(flat[bi * beam : (bi + 1) * beam], beam, aggregate="max")
+            for bi in range(b)
+        ]

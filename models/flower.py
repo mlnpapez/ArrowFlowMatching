@@ -278,7 +278,12 @@ class FlowER(BaseMechModel):
         self.encoder = FlowEREncoder(
             emb_dim, enc_num_layers, enc_heads, enc_filter_size, dropout, rbf_low, rbf_high, rbf_gap
         )
-        self.encoder = torch.compile(self.encoder, mode="reduce-overhead")
+        # cudagraph_skip_dynamic_graphs prevents CUDA graph state corruption
+        # when BucketBatchSampler produces batches with varying molecule sizes.
+        self.encoder = torch.compile(
+            self.encoder, mode="reduce-overhead",
+            options={"triton.cudagraph_skip_dynamic_graphs": True},
+        )
 
     @property
     def model_name(self) -> str:

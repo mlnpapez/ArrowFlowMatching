@@ -25,6 +25,8 @@ from models.base import BaseMechModel, StepResult, make_step_result
 from models.utils import _pad
 
 _VOCAB_SAMPLE = 20000  #: Number of steps scanned to build the char vocab.
+_MAX_SEQ_LEN = 512    #: Hard cap on encoder/decoder input length; prevents O(L²) OOM from outlier batches.
+_EVAL_CHUNK = 16      #: Reactants per generate() call; limits beam×batch KV-cache memory.
 
 
 class CharVocab:
@@ -146,7 +148,7 @@ class MechLM(BaseMechModel):
                 for src, tgt in zip(sources, targets)
             ]
             prompt_lens = [len(src) + 2 for src in sources]
-            input_ids = _pad(seqs, self.vocab.pad_id).to(self.device)
+            input_ids = _pad(seqs, self.vocab.pad_id).to(self.device)[:, :_MAX_SEQ_LEN]
             labels = input_ids.clone()
             for k, plen in enumerate(prompt_lens):
                 labels[k, :plen] = -100
@@ -154,10 +156,10 @@ class MechLM(BaseMechModel):
         else:
             input_ids = _pad(
                 [[*src, self.vocab.eos_id] for src in sources], self.vocab.pad_id
-            ).to(self.device)
+            ).to(self.device)[:, :_MAX_SEQ_LEN]
             labels = _pad(
                 [[*tgt, self.vocab.eos_id] for tgt in targets], self.vocab.pad_id
-            ).to(self.device)
+            ).to(self.device)[:, :_MAX_SEQ_LEN]
             labels[labels == self.vocab.pad_id] = -100
         attention_mask = (input_ids != self.vocab.pad_id).long()
         return self.model(
@@ -181,32 +183,34 @@ class MechLM(BaseMechModel):
             One result per step.
         """
         reactants = batch["reactants"]
-        input_ids, attention_mask, prompt_width = self._generation_inputs(reactants)
-        generated = self.model.generate(
-            input_ids=input_ids,
-            attention_mask=attention_mask,
-            num_beams=num_samples,
-            num_return_sequences=num_samples,
-            max_new_tokens=self.max_new_tokens,
-            pad_token_id=self.vocab.pad_id,
-            eos_token_id=self.vocab.eos_id,
-        )
-        generated = generated.view(len(reactants), num_samples, -1)
         results: list[StepResult] = []
-        for bi, reactant in enumerate(reactants):
-            reactant_mol = mol_from_mapped_smiles(reactant)
-            reactant_be = be_matrix_from_smiles(reactant)
-            size = reactant_be.shape[0]
-            candidates: list[tuple[str, float]] = []
-            for k in range(num_samples):
-                ids = generated[bi, k].tolist()[prompt_width:]
-                changes = parse_moves(self.vocab.decode(ids))
-                changes.bonds = [(i, j, d) for i, j, d in changes.bonds if i < size and j < size]
-                changes.lone = [(i, d) for i, d in changes.lone if i < size]
-                smi, valid = product_from_be_matrix(reactant_mol, apply_changes(reactant_be, changes))
-                key = canonical_match_smiles(smi) if valid else ""
-                candidates.append((key, float(num_samples - k)))
-            results.append(make_step_result(candidates, num_samples, aggregate="max"))
+        for start in range(0, len(reactants), _EVAL_CHUNK):
+            chunk = reactants[start : start + _EVAL_CHUNK]
+            input_ids, attention_mask, prompt_width = self._generation_inputs(chunk)
+            generated = self.model.generate(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                num_beams=num_samples,
+                num_return_sequences=num_samples,
+                max_new_tokens=self.max_new_tokens,
+                pad_token_id=self.vocab.pad_id,
+                eos_token_id=self.vocab.eos_id,
+            )
+            generated = generated.view(len(chunk), num_samples, -1)
+            for bi, reactant in enumerate(chunk):
+                reactant_mol = mol_from_mapped_smiles(reactant)
+                reactant_be = be_matrix_from_smiles(reactant)
+                size = reactant_be.shape[0]
+                candidates: list[tuple[str, float]] = []
+                for k in range(num_samples):
+                    ids = generated[bi, k].tolist()[prompt_width:]
+                    changes = parse_moves(self.vocab.decode(ids))
+                    changes.bonds = [(i, j, d) for i, j, d in changes.bonds if i < size and j < size]
+                    changes.lone = [(i, d) for i, d in changes.lone if i < size]
+                    smi, valid = product_from_be_matrix(reactant_mol, apply_changes(reactant_be, changes))
+                    key = canonical_match_smiles(smi) if valid else ""
+                    candidates.append((key, float(num_samples - k)))
+                results.append(make_step_result(candidates, num_samples, aggregate="max"))
         return results
 
     def _generation_inputs(

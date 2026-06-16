@@ -135,8 +135,9 @@ class SmilesDecoder(nn.Module):
         memory: torch.Tensor,
         memory_pad_mask: torch.Tensor,
         tgt_pad_mask: torch.Tensor | None = None,
+        last_only: bool = False,
     ) -> torch.Tensor:
-        """Return ``(B, L, vocab)`` log-probabilities for the target tokens.
+        """Return log-probabilities for the target tokens.
 
         Parameters
         ----------
@@ -148,6 +149,10 @@ class SmilesDecoder(nn.Module):
             ``(B, S)`` mask, ``True`` where memory is padding.
         tgt_pad_mask : torch.Tensor, optional
             ``(B, L)`` mask, ``True`` where target is padding.
+        last_only : bool
+            When ``True`` project only the final position, returning
+            ``(B, 1, vocab)`` instead of ``(B, L, vocab)``.  Beam search
+            only uses ``[:, -1]`` so this avoids a gigantic allocation.
         """
         x = self.embedding(tgt_ids)
         causal = subsequent_mask(tgt_ids.size(1), tgt_ids.device)
@@ -158,7 +163,7 @@ class SmilesDecoder(nn.Module):
             tgt_key_padding_mask=tgt_pad_mask,
             memory_key_padding_mask=memory_pad_mask,
         )
-        return torch.log_softmax(self.out(hidden), dim=-1)
+        return torch.log_softmax(self.out(hidden[:, -1:] if last_only else hidden), dim=-1)
 
 
 @torch.no_grad()

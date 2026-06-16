@@ -17,6 +17,8 @@ from models.base import BaseMechModel, StepResult, make_step_result
 from models.layers import SmilesDecoder, beam_search
 from models.utils import _pad
 
+_EVAL_CHUNK = 32  #: batch items per beam-search call; caps peak hidden-state memory
+
 
 class GraphEncoder(nn.Module):
     """Dense message-passing encoder producing per-atom memory vectors.
@@ -143,20 +145,21 @@ class Graph2SMILES(BaseMechModel):
         """
         memory, pad_mask = self._encode(batch)
         beam = num_samples
-        memory_exp = memory.repeat_interleave(beam, dim=0)
-        pad_exp = pad_mask.repeat_interleave(beam, dim=0)
-
-        def step_fn(seqs: torch.Tensor) -> torch.Tensor:
-            logits = self.decoder(seqs, memory_exp, pad_exp)
-            logits[..., len(self.vocab):] = float("-inf")
-            return logits
-
-        beams = beam_search(
-            step_fn, memory.size(0), beam, self.vocab.bos_id, self.vocab.eos_id,
-            self.vocab.pad_id, self.max_len, memory.device,
-        )
+        vocab = self.vocab
         results: list[StepResult] = []
-        for per_input in beams:
-            candidates = [(canonical_match_smiles(self.vocab.decode(tokens)), score) for tokens, score in per_input]
-            results.append(make_step_result(candidates, beam, aggregate="max"))
+        for start in range(0, memory.size(0), _EVAL_CHUNK):
+            mem_c = memory[start : start + _EVAL_CHUNK]
+            pad_c = pad_mask[start : start + _EVAL_CHUNK]
+            mem_exp = mem_c.repeat_interleave(beam, dim=0)
+            pad_exp = pad_c.repeat_interleave(beam, dim=0)
+
+            def step_fn(seqs: torch.Tensor, m: torch.Tensor = mem_exp, p: torch.Tensor = pad_exp) -> torch.Tensor:
+                logits = self.decoder(seqs, m, p, last_only=True)
+                logits[..., len(vocab):] = float("-inf")
+                return logits
+
+            for per_input in beam_search(step_fn, mem_c.size(0), beam, vocab.bos_id,
+                                         vocab.eos_id, vocab.pad_id, self.max_len, memory.device):
+                candidates = [(canonical_match_smiles(vocab.decode(tokens)), score) for tokens, score in per_input]
+                results.append(make_step_result(candidates, beam, aggregate="max"))
         return results

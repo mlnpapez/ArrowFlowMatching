@@ -89,20 +89,23 @@ class MolecularTransformer(BaseMechModel):
         ).to(self.device)
         memory, pad_mask = self._encode(src)
         beam = num_samples
+        vocab = self.vocab
         memory_exp = memory.repeat_interleave(beam, dim=0)
         pad_exp = pad_mask.repeat_interleave(beam, dim=0)
 
         def step_fn(seqs: torch.Tensor) -> torch.Tensor:
-            logits = self.decoder(seqs, memory_exp, pad_exp)
-            logits[..., len(self.vocab):] = float("-inf")
+            logits = self.decoder(seqs, memory_exp, pad_exp, last_only=True)
+            logits[..., len(vocab):] = float("-inf")
             return logits
 
         beams = beam_search(
-            step_fn, src.size(0), beam, self.vocab.bos_id, self.vocab.eos_id,
-            self.vocab.pad_id, self.max_len, src.device,
+            step_fn, src.size(0), beam, vocab.bos_id, vocab.eos_id,
+            vocab.pad_id, self.max_len, src.device,
         )
-        results: list[StepResult] = []
-        for per_input in beams:
-            candidates = [(canonical_match_smiles(self.vocab.decode(tokens)), score) for tokens, score in per_input]
-            results.append(make_step_result(candidates, beam, aggregate="max"))
-        return results
+        return [
+            make_step_result(
+                [(canonical_match_smiles(vocab.decode(tokens)), score) for tokens, score in per_input],
+                beam, aggregate="max",
+            )
+            for per_input in beams
+        ]
