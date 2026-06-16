@@ -183,10 +183,14 @@ class MechDataModule(pl.LightningDataModule):
         )
 
     def test_dataloader(self) -> DataLoader:
+        sampler = BucketBatchSampler(
+            self.test_ds.lengths,
+            self.cfg.eval_batch_size,
+            shuffle=False,
+        )
         return DataLoader(
             self.test_ds,
-            batch_size=self.cfg.eval_batch_size,
-            shuffle=False,
+            batch_sampler=sampler,
             collate_fn=self.collate_fn,
             **_loader_kwargs(self.cfg.num_workers),
         )

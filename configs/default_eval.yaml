@@ -5,7 +5,7 @@ defaults:
 model_name: ${hydra:runtime.choices.model}
 
 seed: 0
-eval_batch_size: 16
+eval_batch_size: 256
 num_workers: 16
 
 # Path to the best checkpoint produced by train.py.
@@ -13,7 +13,7 @@ ckpt_path: outputs/runs/${model_name}/checkpoints/best.ckpt
 
 data:
   root: data/flower_new_dataset
-  limit: 100000
+  test_limit: null
 
 outputs_dir: outputs
 

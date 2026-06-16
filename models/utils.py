@@ -15,15 +15,18 @@ import torch
 
 from chem import (
     MATRIX_PAD,
-    atom_types_from_smiles,
+    atom_types_from_mol,
+    be_matrix_from_mol,
     be_matrix_from_smiles,
+    canonical_match_smiles,
     electron_path,
     encode_moves,
     extract_changes,
-    featurize,
+    featurize_mapped,
     featurize_mol,
     graph_distance,
     graph_mol,
+    mol_from_mapped_smiles,
     pad_stack,
     pad_stack_matrix,
 )
@@ -91,15 +94,19 @@ class CollateFlower:
     def __call__(self, steps: list[tuple[str, str, str]]) -> dict:
         atom_ids, src, tgt, lengths = [], [], [], []
         reactants, products, seq_idxs = [], [], []
+        reactant_mols, canonical_products = [], []
         for reactant, product, seq_idx in steps:
-            matrix = be_matrix_from_smiles(reactant)
-            atom_ids.append(atom_types_from_smiles(reactant))
+            mol = mol_from_mapped_smiles(reactant)
+            matrix = be_matrix_from_mol(mol)
+            atom_ids.append(atom_types_from_mol(mol))
             src.append(matrix)
             tgt.append(be_matrix_from_smiles(product) if reactant != product else matrix)
             lengths.append(len(matrix))
             reactants.append(reactant)
             products.append(product)
             seq_idxs.append(seq_idx)
+            reactant_mols.append(mol)
+            canonical_products.append(canonical_match_smiles(product))
         return {
             "atom_ids": torch.as_tensor(
                 pad_stack([a[:, None] for a in atom_ids])[:, :, 0], dtype=torch.long
@@ -110,6 +117,8 @@ class CollateFlower:
             "reactants": reactants,
             "products": products,
             "seq_idxs": seq_idxs,
+            "reactant_mols": reactant_mols,
+            "canonical_products": canonical_products,
         }
 
 
@@ -119,8 +128,12 @@ class CollateElectro:
     def __call__(self, steps: list[tuple[str, str, str]]) -> dict:
         atom_index, atom_scalars, bond_order, lengths, paths = [], [], [], [], []
         reactants, products, seq_idxs = [], [], []
+        reactant_mols, reactant_be, canonical_products = [], [], []
         for reactant, product, seq_idx in steps:
-            ai, asc, bo = featurize(reactant)
+            mol = mol_from_mapped_smiles(reactant)
+            ai, asc, bo = featurize_mapped(mol)
+            rbe = be_matrix_from_mol(mol)
+            pbe = be_matrix_from_smiles(product) if reactant != product else rbe
             atom_index.append(ai)
             atom_scalars.append(asc)
             bond_order.append(bo)
@@ -128,14 +141,15 @@ class CollateElectro:
             if reactant == product:
                 paths.append([_STOP])
             else:
-                changes = extract_changes(
-                    be_matrix_from_smiles(reactant), be_matrix_from_smiles(product)
-                )
+                changes = extract_changes(rbe, pbe)
                 path = electron_path(changes)
                 paths.append((path + [_STOP]) if path is not None else [_STOP])
             reactants.append(reactant)
             products.append(product)
             seq_idxs.append(seq_idx)
+            reactant_mols.append(mol)
+            reactant_be.append(rbe)
+            canonical_products.append(canonical_match_smiles(product))
         max_path = max(len(p) for p in paths)
         path_arr = np.full((len(paths), max_path), _STOP, dtype=np.int64)
         for k, p in enumerate(paths):
@@ -152,6 +166,9 @@ class CollateElectro:
             "reactants": reactants,
             "products": products,
             "seq_idxs": seq_idxs,
+            "reactant_mols": reactant_mols,
+            "reactant_be": reactant_be,
+            "canonical_products": canonical_products,
         }
 
 
@@ -162,15 +179,17 @@ class CollateReactron:
         atom_index, atom_scalars, bond_order, dist, lengths = [], [], [], [], []
         bond_delta, lone_delta, source, sink = [], [], [], []
         reactants, products, seq_idxs = [], [], []
+        reactant_mols, reactant_be, canonical_products = [], [], []
         for reactant, product, seq_idx in steps:
-            ai, asc, bo = featurize(reactant)
+            mol = mol_from_mapped_smiles(reactant)
+            ai, asc, bo = featurize_mapped(mol)
+            rbe = be_matrix_from_mol(mol)
+            pbe = be_matrix_from_smiles(product) if reactant != product else rbe
             atom_index.append(ai)
             atom_scalars.append(asc)
             bond_order.append(bo)
             dist.append(graph_distance(bo))
             lengths.append(len(ai))
-            rbe = be_matrix_from_smiles(reactant)
-            pbe = be_matrix_from_smiles(product) if reactant != product else rbe
             delta = pbe - rbe
             bd = np.rint(delta + delta.T).astype(np.int64)
             ld = np.rint(np.diagonal(delta) / 2.0).astype(np.int64)
@@ -181,6 +200,9 @@ class CollateReactron:
             reactants.append(reactant)
             products.append(product)
             seq_idxs.append(seq_idx)
+            reactant_mols.append(mol)
+            reactant_be.append(rbe)
+            canonical_products.append(canonical_match_smiles(product))
         return {
             "atom_index": torch.as_tensor(
                 pad_stack([a[:, None] for a in atom_index])[:, :, 0], dtype=torch.long
@@ -205,6 +227,9 @@ class CollateReactron:
             "reactants": reactants,
             "products": products,
             "seq_idxs": seq_idxs,
+            "reactant_mols": reactant_mols,
+            "reactant_be": reactant_be,
+            "canonical_products": canonical_products,
         }
 
 
@@ -232,6 +257,7 @@ class CollateGraph2SMILES:
         reactants = [r for r, _, _ in steps]
         products = [p for _, p, _ in steps]
         seq_idxs = [s for _, _, s in steps]
+        canonical_products = [canonical_match_smiles(p) for p in products]
         return {
             "atom_index": torch.as_tensor(
                 pad_stack([a[:, None] for a in atom_index])[:, :, 0], dtype=torch.long
@@ -242,6 +268,7 @@ class CollateGraph2SMILES:
             "reactants": reactants,
             "products": products,
             "seq_idxs": seq_idxs,
+            "canonical_products": canonical_products,
         }
 
 
@@ -253,10 +280,14 @@ class CollateMolecularTransformer:
     """
 
     def __call__(self, steps: list[tuple[str, str, str]]) -> dict:
+        reactants = [r for r, _, _ in steps]
+        products = [p for _, p, _ in steps]
+        seq_idxs = [s for _, _, s in steps]
         return {
-            "reactants": [r for r, _, _ in steps],
-            "products": [p for _, p, _ in steps],
-            "seq_idxs": [s for _, _, s in steps],
+            "reactants": reactants,
+            "products": products,
+            "seq_idxs": seq_idxs,
+            "canonical_products": [canonical_match_smiles(p) for p in products],
         }
 
 
@@ -283,6 +314,8 @@ class CollateMechLM:
         ]
         return {
             "reactants": reactants,
+            "products": products,
             "move_strings": move_strings,
             "seq_idxs": seq_idxs,
+            "canonical_products": [canonical_match_smiles(p) for p in products],
         }

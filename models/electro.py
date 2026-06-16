@@ -18,9 +18,7 @@ from chem import (
     NUM_ATOM_SCALARS,
     Changes,
     apply_changes,
-    be_matrix_from_smiles,
     canonical_match_smiles,
-    mol_from_mapped_smiles,
     path_to_changes,
     product_from_be_matrix,
 )
@@ -208,8 +206,8 @@ class Electro(BaseMechModel):
             if finished.all():
                 break
 
-        reactant_mols = [mol_from_mapped_smiles(r) for r in batch["reactants"]]
-        reactant_be = [be_matrix_from_smiles(r) for r in batch["reactants"]]
+        reactant_mols = batch["reactant_mols"]
+        reactant_be = batch["reactant_be"]
         results: list[StepResult] = []
         for bi in range(b):
             candidates: list[tuple[str, float]] = []

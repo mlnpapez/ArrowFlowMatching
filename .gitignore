@@ -10,5 +10,8 @@ __pycache__/
 
 .github
 .vscode
+.claude
+CLAUDE.md
+
 
 papers

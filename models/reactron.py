@@ -18,9 +18,7 @@ from chem import (
     NUM_ATOM_SCALARS,
     Changes,
     apply_changes,
-    be_matrix_from_smiles,
     canonical_match_smiles,
-    mol_from_mapped_smiles,
     product_from_be_matrix,
 )
 from models.base import BaseMechModel, StepResult, make_step_result
@@ -89,6 +87,7 @@ class Reactron(BaseMechModel):
     ):
         super().__init__(**kwargs)
         self.aux_weight = aux_weight
+        self._rng = np.random.default_rng(0)
         self.encoder = MPNN(dim, mp_iters)
         layer = nn.TransformerEncoderLayer(
             dim, heads, dim * 4, 0.1, batch_first=True, norm_first=True
@@ -124,7 +123,10 @@ class Reactron(BaseMechModel):
         # Gradient checkpointing for the reactive-attention stack prevents
         # CUBLAS_STATUS_NOT_INITIALIZED which surfaces as a secondary crash
         # after the forward-pass OOM corrupts the CUDA cuBLAS context.
-        h = ckpt.checkpoint(self.attention, h, None, ~node_mask, use_reentrant=False)
+        if self.training:
+            h = ckpt.checkpoint(self.attention, h, None, ~node_mask, use_reentrant=False)
+        else:
+            h = self.attention(h, src_key_padding_mask=~node_mask)
         b, _, d = h.shape
         hi = h.unsqueeze(2).expand(b, n, n, d)
         hj = h.unsqueeze(1).expand(b, n, n, d)
@@ -182,15 +184,14 @@ class Reactron(BaseMechModel):
         bond_logits, lone_logits, _, _, node_mask = self._forward(batch)
         bond_prob = torch.softmax(bond_logits, dim=-1).cpu().numpy()
         lone_prob = torch.softmax(lone_logits, dim=-1).cpu().numpy()
-        reactant_mols = [mol_from_mapped_smiles(r) for r in batch["reactants"]]
-        reactant_be = [be_matrix_from_smiles(r) for r in batch["reactants"]]
-        rng = np.random.default_rng(0)
+        reactant_mols = batch["reactant_mols"]
+        reactant_be = batch["reactant_be"]
         results: list[StepResult] = []
         for bi in range(len(batch["reactants"])):
             size = int(batch["lengths"][bi])
             candidates: list[tuple[str, float]] = []
             for _ in range(num_samples):
-                changes = self._sample_changes(bond_prob[bi], lone_prob[bi], size, rng)
+                changes = self._sample_changes(bond_prob[bi], lone_prob[bi], size, self._rng)
                 product = apply_changes(reactant_be[bi], changes)
                 smi, valid = product_from_be_matrix(reactant_mols[bi], product)
                 key = canonical_match_smiles(smi) if valid else ""

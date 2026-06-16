@@ -8,6 +8,7 @@ intermediate exhausted 39 GB of GPU memory at batch_size=32 with 6 layers.
 from __future__ import annotations
 
 import math
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import torch
@@ -17,7 +18,6 @@ from torch import nn
 from chem import (
     ELEM_LIST,
     canonical_match_smiles,
-    mol_from_mapped_smiles,
     product_from_be_matrix,
 )
 from models.base import BaseMechModel, StepResult, make_step_result
@@ -175,7 +175,11 @@ class FlowEREncoder(nn.Module):
         self.diag_out = nn.Linear(dim, 1)
         self.rel_out = nn.Linear(dim, 1)
 
-    def forward(self, atom_ids, lengths, matrix, timestep):
+    def embed_atoms(self, atom_ids: torch.Tensor) -> torch.Tensor:
+        """Return scaled atom embeddings ``(B, N, dim)`` — constant across ODE steps."""
+        return self.atom_embedding(atom_ids) * math.sqrt(self.dim)
+
+    def forward(self, atom_ids, lengths, matrix, timestep, atom_emb=None):
         """Predict the zero-summed, symmetric ΔBE for a transient state.
 
         Parameters
@@ -188,6 +192,9 @@ class FlowEREncoder(nn.Module):
             ``(B, N, N)`` transient BE matrix.
         timestep : torch.Tensor
             ``(B,)`` flow-matching time in ``[0, 1]``.
+        atom_emb : torch.Tensor, optional
+            Pre-computed ``(B, N, dim)`` atom embeddings; computed from
+            ``atom_ids`` when ``None``.
 
         Returns
         -------
@@ -204,7 +211,7 @@ class FlowEREncoder(nn.Module):
         rbf = self.rbf_proj(self.rbf(matrix, matrix_mask))
         rel = torch.cat([rbf, time], dim=-1)
 
-        x = self.atom_embedding(atom_ids) * math.sqrt(self.dim)
+        x = self.embed_atoms(atom_ids) if atom_emb is None else atom_emb
         for layer in self.layers:
             # Gradient checkpointing: recompute activations during backward
             # instead of storing them, halving peak memory at the cost of
@@ -271,6 +278,7 @@ class FlowER(BaseMechModel):
         self.encoder = FlowEREncoder(
             emb_dim, enc_num_layers, enc_heads, enc_filter_size, dropout, rbf_low, rbf_high, rbf_gap
         )
+        self.encoder = torch.compile(self.encoder, mode="reduce-overhead")
 
     @property
     def model_name(self) -> str:
@@ -280,7 +288,7 @@ class FlowER(BaseMechModel):
         """Draw zero-centred, symmetric Gaussian noise on the valid sub-matrix."""
         noise = torch.randn_like(mask) * mask
         noise = _zero_center(noise, mask)
-        return 0.5 * (noise + noise.transpose(1, 2))
+        return noise.add(noise.transpose(1, 2)).mul_(0.5)
 
     def training_loss(self, batch: dict) -> torch.Tensor:
         """Flow-matching MSE loss on the conditional vector field.
@@ -323,29 +331,41 @@ class FlowER(BaseMechModel):
         list of list of (str, float)
             Per step, ``num_samples`` ``(mapped_smiles_or_empty, 1.0)`` candidates.
         """
-        reactants = batch["reactants"]
-        reps = num_samples
-        atom_ids = batch["atom_ids"].repeat(reps, 1)
-        lengths = batch["lengths"].repeat(reps)
+        atom_ids = batch["atom_ids"]
+        lengths = batch["lengths"]
         b, n, _ = batch["src"].shape
+
         node_mask = torch.arange(n, device=lengths.device)[None, :] < lengths[:, None]
         mask = (node_mask.unsqueeze(1) & node_mask.unsqueeze(2)).float()
-        x = batch["src"].repeat(reps, 1, 1).masked_fill(mask == 0, 0.0)
-        x = x + self._noise(mask) * self.sigma
-        dt = 1.0 / self.ode_steps
-        for i in range(self.ode_steps):
-            t = torch.full((x.shape[0],), i * dt, device=x.device)
-            x = x + self.encoder(atom_ids, lengths, x, t) * dt
 
-        candidates: list[list[tuple[str, float]]] = [[] for _ in reactants]
-        x = x.cpu().numpy()
-        reactant_mols = [mol_from_mapped_smiles(r) for r in reactants]
-        for r in range(reps):
-            for s_idx in range(len(reactants)):
-                size = int(batch["lengths"][s_idx])
-                matrix = x[r * b + s_idx, :size, :size]
-                smiles, valid = product_from_be_matrix(reactant_mols[s_idx], matrix)
-                candidates[s_idx].append((smiles if valid else "", 1.0))
+        # Precompute atom embedding once — constant across all ODE steps and samples.
+        atom_emb = self.encoder.embed_atoms(atom_ids)
+
+        all_matrices = []
+        dt = 1.0 / self.ode_steps
+        for _ in range(num_samples):
+            x = batch["src"].clone().masked_fill(mask == 0, 0.0)
+            x = x + self._noise(mask) * self.sigma
+            for i in range(self.ode_steps):
+                t = torch.full((b,), i * dt, device=x.device)
+                x = x + self.encoder(atom_ids, lengths, x, t, atom_emb=atom_emb) * dt
+            all_matrices.append(x.cpu().numpy())
+
+        reactant_mols = batch["reactant_mols"]
+        sizes = [int(lengths[s].item()) for s in range(b)]
+
+        tasks = [
+            (reactant_mols[s], all_matrices[r][s, : sizes[s], : sizes[s]])
+            for r in range(num_samples)
+            for s in range(b)
+        ]
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            results_flat = list(pool.map(lambda args: product_from_be_matrix(*args), tasks))
+
+        candidates: list[list[tuple[str, float]]] = [[] for _ in range(b)]
+        for k, (smiles, valid) in enumerate(results_flat):
+            candidates[k % b].append((smiles if valid else "", 1.0))
         return candidates
 
     @torch.no_grad()

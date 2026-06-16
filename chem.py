@@ -111,6 +111,26 @@ def be_matrix_from_smiles(smiles: str) -> np.ndarray:
     return be_matrix_from_mol(mol_from_mapped_smiles(smiles))
 
 
+def atom_types_from_mol(mol: Chem.Mol) -> np.ndarray:
+    """Return per-atom element indices ordered by ``molAtomMapNumber``.
+
+    Parameters
+    ----------
+    mol : Chem.Mol
+        Kekulized, atom-mapped molecule.
+
+    Returns
+    -------
+    np.ndarray
+        Integer array of length ``N`` with :data:`ATOM_TO_IDX` indices.
+    """
+    n = mol.GetNumAtoms()
+    types = np.zeros(n, dtype=np.int64)
+    for atom in mol.GetAtoms():
+        types[atom.GetIntProp("molAtomMapNumber") - 1] = ATOM_TO_IDX[atom.GetSymbol()]
+    return types
+
+
 def atom_types_from_smiles(smiles: str) -> np.ndarray:
     """Return per-atom element indices ordered by ``molAtomMapNumber``.
 
@@ -124,12 +144,7 @@ def atom_types_from_smiles(smiles: str) -> np.ndarray:
     np.ndarray
         Integer array of length ``N`` with :data:`ATOM_TO_IDX` indices.
     """
-    mol = Chem.MolFromSmiles(smiles, _PARSER)
-    n = mol.GetNumAtoms()
-    types = np.zeros(n, dtype=np.int64)
-    for atom in mol.GetAtoms():
-        types[atom.GetIntProp("molAtomMapNumber") - 1] = ATOM_TO_IDX[atom.GetSymbol()]
-    return types
+    return atom_types_from_mol(mol_from_mapped_smiles(smiles))
 
 
 def _formal_charge(atom: Chem.Atom, lone_pair_electrons: float) -> int:
@@ -623,13 +638,13 @@ def _scalars_for_atom(atom: Chem.Atom) -> list[float]:
     ]
 
 
-def featurize(smiles: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Featurize an atom-mapped molecule into dense arrays.
+def featurize_mapped(mol: Chem.Mol) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Featurize a Kekulized, atom-mapped molecule (uses ``molAtomMapNumber`` ordering).
 
     Parameters
     ----------
-    smiles : str
-        Atom-mapped SMILES.
+    mol : Chem.Mol
+        Kekulized molecule with contiguous 1-based map numbers.
 
     Returns
     -------
@@ -638,7 +653,6 @@ def featurize(smiles: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         ``(N,)``, ``atom_scalars`` has shape ``(N, NUM_ATOM_SCALARS)`` and
         ``bond_order`` has shape ``(N, N)``.
     """
-    mol = mol_from_mapped_smiles(smiles)
     n = mol.GetNumAtoms()
     atom_index = np.zeros(n, dtype=np.int64)
     atom_scalars = np.zeros((n, NUM_ATOM_SCALARS), dtype=np.float32)
@@ -654,6 +668,22 @@ def featurize(smiles: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         bond_order[a1, a2] = order
         bond_order[a2, a1] = order
     return atom_index, atom_scalars, bond_order
+
+
+def featurize(smiles: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Featurize an atom-mapped molecule into dense arrays.
+
+    Parameters
+    ----------
+    smiles : str
+        Atom-mapped SMILES.
+
+    Returns
+    -------
+    tuple of np.ndarray
+        ``(atom_index, atom_scalars, bond_order)``.
+    """
+    return featurize_mapped(mol_from_mapped_smiles(smiles))
 
 
 def featurize_mol(mol: Chem.Mol) -> tuple[np.ndarray, np.ndarray, np.ndarray]:

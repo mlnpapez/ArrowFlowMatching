@@ -17,7 +17,6 @@ import lightning.pytorch as pl
 import torch
 from torch import nn
 
-from chem import canonical_match_smiles
 from utils import StepEval, compute_metrics
 
 #: A ranked list of ``(product_smiles, score)`` candidates for one step.
@@ -130,6 +129,7 @@ class BaseMechModel(pl.LightningModule, abc.ABC):
         num_eval_samples: int = 10,
         monitor: str = "val_loss",
         patience: int = 10,
+        **kwargs
     ):
         super().__init__()
         self.save_hyperparameters()
@@ -263,14 +263,14 @@ class BaseMechModel(pl.LightningModule, abc.ABC):
             Batch index (unused).
         """
         results = self.predict(batch, self.hparams.num_eval_samples)
-        for reactant, product, seq_idx, result in zip(
-            batch["reactants"], batch["products"], batch["seq_idxs"], results
+        for reactant, canonical_product, seq_idx, result in zip(
+            batch["reactants"], batch["canonical_products"], batch["seq_idxs"], results
         ):
             self._test_evals.append(
                 StepEval(
                     seq_idx=seq_idx,
                     reactant=reactant,
-                    gt_product=canonical_match_smiles(product),
+                    gt_product=canonical_product,
                     ranked=[smi for smi, _ in result.ranked],
                     n_total=result.n_total,
                     n_valid=result.n_valid,

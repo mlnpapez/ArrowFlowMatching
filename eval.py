@@ -57,7 +57,7 @@ def main(cfg: DictConfig) -> None:
         enable_progress_bar=True,
         logger=False,
     )
-    trainer.test(model, dm, ckpt_path=cfg.ckpt_path)
+    trainer.test(model, dm, ckpt_path=cfg.ckpt_path, weights_only=False)
 
     metrics = model._test_metrics
     metrics["model"] = cfg.model_name
