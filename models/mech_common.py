@@ -145,24 +145,33 @@ class MechLM(BaseMechModel):
     def training_loss(self, batch: dict) -> torch.Tensor:
         sources = [self.vocab.encode(r) for r in batch["reactants"]]
         targets = [self.vocab.encode(ms) for ms in batch["move_strings"]]
+        limit = self.max_seq_len
         if self.is_decoder_only:
+            # Truncate the reactant *source*, never the target: a reactant longer
+            # than ``max_seq_len`` would otherwise push the whole target out of the
+            # right-truncated window, leaving an all-``-100`` label row whose
+            # cross-entropy is NaN. The bucket sampler groups the longest reactants
+            # into the same batch, so such rows fill entire batches and the NaN
+            # propagates to every weight.
+            tgts = [tgt[: limit - 3] for tgt in targets]
+            srcs = [src[: limit - len(tgt) - 3] for src, tgt in zip(sources, tgts)]
             seqs = [
                 [self.vocab.bos_id, *src, self.vocab.sep_id, *tgt, self.vocab.eos_id]
-                for src, tgt in zip(sources, targets)
+                for src, tgt in zip(srcs, tgts)
             ]
-            prompt_lens = [len(src) + 2 for src in sources]
-            input_ids = _pad(seqs, self.vocab.pad_id).to(self.device)[:, : self.max_seq_len]
+            prompt_lens = [len(src) + 2 for src in srcs]
+            input_ids = _pad(seqs, self.vocab.pad_id).to(self.device)
             labels = input_ids.clone()
             for k, plen in enumerate(prompt_lens):
                 labels[k, :plen] = -100
             labels[input_ids == self.vocab.pad_id] = -100
         else:
             input_ids = _pad(
-                [[*src, self.vocab.eos_id] for src in sources], self.vocab.pad_id
-            ).to(self.device)[:, : self.max_seq_len]
+                [[*src[: limit - 1], self.vocab.eos_id] for src in sources], self.vocab.pad_id
+            ).to(self.device)
             labels = _pad(
-                [[*tgt, self.vocab.eos_id] for tgt in targets], self.vocab.pad_id
-            ).to(self.device)[:, : self.max_seq_len]
+                [[*tgt[: limit - 1], self.vocab.eos_id] for tgt in targets], self.vocab.pad_id
+            ).to(self.device)
             labels[labels == self.vocab.pad_id] = -100
         attention_mask = (input_ids != self.vocab.pad_id).long()
         return self.model(

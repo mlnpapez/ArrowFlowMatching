@@ -6,6 +6,8 @@ defaults:
   - /model/common@_here_
   - _self_
 
+lr: 1.0e-3
+
 dim: 256
 ggnn_layers: 4
 max_path: 10

@@ -28,6 +28,11 @@ class MechT5(MechLM):
     """
 
     is_decoder_only = False
+    #: 99% of reactants fit in 2048 chars; the default 1024 truncated a quarter
+    #: of the encoder inputs, starving the model of reactant context. The
+    #: length-budgeted bucket sampler keeps long-sequence batches small enough to
+    #: afford the larger O(L²) eager-attention window.
+    max_seq_len = 2048
 
     def __init__(
         self,

@@ -81,7 +81,16 @@ def load_split(
 # ---------------------------------------------------------------------------
 
 class BucketBatchSampler(Sampler):
-    """Yield batches of similar-length steps to minimise padding waste."""
+    """Yield batches of similar-length steps to minimise padding waste.
+
+    Batches are capped both by ``batch_size`` and by a token budget
+    ``batch_size * cap`` where ``cap`` is the 95th-percentile step length: a
+    batch of long steps holds proportionally fewer examples so the padded
+    ``(B, L)`` (and, for the graph models, ``(B, N, N)``) tensors stay within a
+    bounded footprint.  Without this cap the longest steps — which the
+    length-sort groups into the same batch — produced an oversized batch that
+    exhausted GPU memory (FlowER's O(B·N²·dim) relative attention OOMed on it).
+    """
 
     def __init__(
         self,
@@ -99,24 +108,34 @@ class BucketBatchSampler(Sampler):
         self.rank = rank
         self.num_replicas = num_replicas
         self._epoch = 0
+        budget = batch_size * int(np.percentile(lengths, 95))
+        order = np.argsort(lengths, kind="stable").tolist()
+        self._batches: list[list[int]] = []
+        batch: list[int] = []
+        batch_max = 0
+        for idx in order:
+            length = int(lengths[idx])
+            batch_max = max(batch_max, length)
+            if batch and (len(batch) >= batch_size or batch_max * (len(batch) + 1) > budget):
+                self._batches.append(batch)
+                batch, batch_max = [], length
+            batch.append(idx)
+        if batch:
+            self._batches.append(batch)
 
     def set_epoch(self, epoch: int) -> None:
         self._epoch = epoch
 
     def __iter__(self):
-        rng = random.Random(self.seed + self._epoch)
-        order = np.argsort(self.lengths).tolist()
-        batches = [
-            order[i : i + self.batch_size]
-            for i in range(0, len(order), self.batch_size)
-        ]
+        batches = self._batches
         if self.shuffle:
-            rng.shuffle(batches)
+            batches = list(batches)
+            random.Random(self.seed + self._epoch).shuffle(batches)
         for batch in batches[self.rank :: self.num_replicas]:
             yield batch
 
     def __len__(self) -> int:
-        return len(self.lengths) // (self.batch_size * self.num_replicas)
+        return len(self._batches) // self.num_replicas
 
 
 # ---------------------------------------------------------------------------

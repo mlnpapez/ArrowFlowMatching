@@ -447,7 +447,7 @@ def encode_moves(changes: Changes) -> str:
 
 def _is_int(token: str) -> bool:
     """Return ``True`` if ``token`` is a (possibly negative) integer literal."""
-    return token.lstrip("-").isdigit()
+    return token.removeprefix("-").isdigit()
 
 
 def parse_moves(text: str) -> Changes:
