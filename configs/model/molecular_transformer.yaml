@@ -13,4 +13,6 @@ enc_layers: 4
 dec_layers: 4
 d_ff: 2048
 dropout: 0.1
-max_len: 512
+# Generation cap; products reach ~1140 tokens, so 512 truncated them.
+# KV-cached decoding makes a higher cap cheap (O(L), not O(L^2)).
+max_len: 1536

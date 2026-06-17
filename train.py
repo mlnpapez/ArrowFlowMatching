@@ -13,18 +13,18 @@ With fine-tuning from a previous checkpoint::
 
 import os
 import sys
-
 import hydra
-import lightning.pytorch as pl
 import torch
-from omegaconf import DictConfig, OmegaConf
-
-sys.path.insert(0, os.path.dirname(__file__))
+import lightning.pytorch as pl
 import models  # noqa: F401  registers all model classes
 
+from omegaconf import DictConfig, OmegaConf
 from data import MechDataModule
 from utils import default_callbacks, ignore_warnings, set_seed
 from pathlib import Path
+
+sys.path.insert(0, os.path.dirname(__file__))
+
 
 ignore_warnings()
 

@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 import torch.utils.checkpoint as ckpt
 from torch import nn
 
@@ -134,13 +135,16 @@ class RelAttentionLayer(nn.Module):
         q, k, v = shape(self.q(normed)), shape(self.k(normed)), shape(self.v(normed))
         q = q / math.sqrt(dh)
         u = self.u.view(1, h, 1, dh)
-        ac = torch.matmul(q + u, k.transpose(2, 3))
-        rel_h = rel.view(b, n, n, h, dh).permute(0, 3, 1, 4, 2)
         w = self.w.view(1, h, 1, dh)
+        # Relative-position term as an additive attention bias; the content term
+        # (q+u)·kᵀ is left to scaled_dot_product_attention with scale=1 (q is
+        # already scaled), which fuses softmax and the value matmul into one
+        # memory-efficient kernel instead of materialising the score matrix.
+        rel_h = rel.view(b, n, n, h, dh).permute(0, 3, 1, 4, 2)
         bd = torch.matmul((q + w).unsqueeze(-2), rel_h).squeeze(-2)
-        scores = (ac + bd).masked_fill(pad_mask.unsqueeze(1), -1e9)
-        attn = torch.softmax(scores, dim=-1)
-        context = torch.matmul(attn, v).transpose(1, 2).contiguous().view(b, n, d)
+        bias = bd.masked_fill(pad_mask.unsqueeze(1), float("-inf"))
+        context = F.scaled_dot_product_attention(q + u, k, v, attn_mask=bias, scale=1.0)
+        context = context.transpose(1, 2).contiguous().view(b, n, d)
         x = x + self.dropout(self.out(context))
         return x + self.ff(self.norm2(x))
 
@@ -278,12 +282,11 @@ class FlowER(BaseMechModel):
         self.encoder = FlowEREncoder(
             emb_dim, enc_num_layers, enc_heads, enc_filter_size, dropout, rbf_low, rbf_high, rbf_gap
         )
-        # cudagraph_skip_dynamic_graphs prevents CUDA graph state corruption
-        # when BucketBatchSampler produces batches with varying molecule sizes.
-        self.encoder = torch.compile(
-            self.encoder, mode="reduce-overhead",
-            options={"triton.cudagraph_skip_dynamic_graphs": True},
-        )
+        # Inductor without CUDA graphs: BucketBatchSampler feeds many distinct
+        # molecule sizes, and "reduce-overhead" (CUDA graphs) corrupts its graph
+        # tree state across dynamic shapes. Plain inductor keeps kernel fusion
+        # speedups while marking shapes dynamic to avoid recompilation per size.
+        self.encoder = torch.compile(self.encoder, dynamic=True)
 
     @property
     def model_name(self) -> str:

@@ -26,6 +26,9 @@ class MechLlama(MechLM):
     """
 
     is_decoder_only = True
+    #: SDPA flash attention makes attention memory O(L), so Llama tolerates a
+    #: higher character cap than the eager-attention T5.
+    max_seq_len = 2048
 
     def __init__(
         self,
@@ -66,7 +69,8 @@ class MechLlama(MechLM):
             pad_token_id=self.vocab.pad_id,
             eos_token_id=self.vocab.eos_id,
         )
-        self.model = LlamaForCausalLM(config)
+        # SDPA gives flash-attention kernels: O(L) memory and faster than eager.
+        self.model = LlamaForCausalLM._from_config(config, attn_implementation="sdpa")
         # Recompute activations during backward instead of storing them;
         # halves peak memory at the cost of one extra forward pass per layer.
         self.model.gradient_checkpointing_enable()

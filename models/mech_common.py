@@ -25,8 +25,7 @@ from models.base import BaseMechModel, StepResult, make_step_result
 from models.utils import _pad
 
 _VOCAB_SAMPLE = 20000  #: Number of steps scanned to build the char vocab.
-_MAX_SEQ_LEN = 512    #: Hard cap on encoder/decoder input length; prevents O(L²) OOM from outlier batches.
-_EVAL_CHUNK = 16      #: Reactants per generate() call; limits beam×batch KV-cache memory.
+_EVAL_CHUNK = 16       #: Reactants per generate() call; limits beam×batch KV-cache memory.
 
 
 class CharVocab:
@@ -103,6 +102,10 @@ class MechLM(BaseMechModel):
     """
 
     is_decoder_only: bool = False
+    #: Hard cap on character-level sequence length. Reactants reach ~4000
+    #: chars; this bounds the O(L) (Llama/SDPA) or O(L²) (T5/eager) attention
+    #: cost of outlier batches. Subclasses with flash attention raise it.
+    max_seq_len: int = 1024
 
     def __init__(self, max_new_tokens: int = 128, **kwargs):
         super().__init__(**kwargs)
@@ -148,7 +151,7 @@ class MechLM(BaseMechModel):
                 for src, tgt in zip(sources, targets)
             ]
             prompt_lens = [len(src) + 2 for src in sources]
-            input_ids = _pad(seqs, self.vocab.pad_id).to(self.device)[:, :_MAX_SEQ_LEN]
+            input_ids = _pad(seqs, self.vocab.pad_id).to(self.device)[:, : self.max_seq_len]
             labels = input_ids.clone()
             for k, plen in enumerate(prompt_lens):
                 labels[k, :plen] = -100
@@ -156,10 +159,10 @@ class MechLM(BaseMechModel):
         else:
             input_ids = _pad(
                 [[*src, self.vocab.eos_id] for src in sources], self.vocab.pad_id
-            ).to(self.device)[:, :_MAX_SEQ_LEN]
+            ).to(self.device)[:, : self.max_seq_len]
             labels = _pad(
                 [[*tgt, self.vocab.eos_id] for tgt in targets], self.vocab.pad_id
-            ).to(self.device)[:, :_MAX_SEQ_LEN]
+            ).to(self.device)[:, : self.max_seq_len]
             labels[labels == self.vocab.pad_id] = -100
         attention_mask = (input_ids != self.vocab.pad_id).long()
         return self.model(

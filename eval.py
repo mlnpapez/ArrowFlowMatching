@@ -14,18 +14,18 @@ Examples
 import json
 import os
 import sys
-
 import hydra
-import lightning.pytorch as pl
 import torch
-from omegaconf import DictConfig, OmegaConf
-from pathlib import Path
-
-sys.path.insert(0, os.path.dirname(__file__))
+import lightning.pytorch as pl
 import models  # noqa: F401  registers all model classes
 
+from omegaconf import DictConfig, OmegaConf
+from pathlib import Path
+from lightning.pytorch.callbacks import TQDMProgressBar
 from data import MechDataModule
 from utils import ignore_warnings, set_seed
+
+sys.path.insert(0, os.path.dirname(__file__))
 
 ignore_warnings()
 
@@ -56,6 +56,7 @@ def main(cfg: DictConfig) -> None:
         precision="bf16-mixed",
         enable_progress_bar=True,
         logger=False,
+        callbacks=TQDMProgressBar(refresh_rate=100),
     )
     trainer.test(model, dm, ckpt_path=cfg.ckpt_path, weights_only=False)
 

@@ -11,9 +11,9 @@ cap caused:
 from __future__ import annotations
 
 import math
-from typing import Callable
 
 import torch
+import torch.nn.functional as F
 from torch import nn
 
 
@@ -135,9 +135,11 @@ class SmilesDecoder(nn.Module):
         memory: torch.Tensor,
         memory_pad_mask: torch.Tensor,
         tgt_pad_mask: torch.Tensor | None = None,
-        last_only: bool = False,
     ) -> torch.Tensor:
-        """Return log-probabilities for the target tokens.
+        """Return ``(B, L, vocab)`` log-probabilities for the target tokens.
+
+        Used for teacher-forced training; inference uses the KV-cached
+        :meth:`init_cache` / :meth:`step_cached` path instead.
 
         Parameters
         ----------
@@ -149,10 +151,6 @@ class SmilesDecoder(nn.Module):
             ``(B, S)`` mask, ``True`` where memory is padding.
         tgt_pad_mask : torch.Tensor, optional
             ``(B, L)`` mask, ``True`` where target is padding.
-        last_only : bool
-            When ``True`` project only the final position, returning
-            ``(B, 1, vocab)`` instead of ``(B, L, vocab)``.  Beam search
-            only uses ``[:, -1]`` so this avoids a gigantic allocation.
         """
         x = self.embedding(tgt_ids)
         causal = subsequent_mask(tgt_ids.size(1), tgt_ids.device)
@@ -163,36 +161,133 @@ class SmilesDecoder(nn.Module):
             tgt_key_padding_mask=tgt_pad_mask,
             memory_key_padding_mask=memory_pad_mask,
         )
-        return torch.log_softmax(self.out(hidden[:, -1:] if last_only else hidden), dim=-1)
+        return torch.log_softmax(self.out(hidden), dim=-1)
+
+    def init_cache(self, memory: torch.Tensor, memory_pad_mask: torch.Tensor) -> list[dict]:
+        """Build a per-layer KV cache for incremental decoding.
+
+        Cross-attention keys/values depend only on ``memory`` and are computed
+        once here; self-attention keys/values start empty and grow one position
+        per :meth:`step_cached` call.
+
+        Parameters
+        ----------
+        memory : torch.Tensor
+            ``(B, S, dim)`` encoder output.
+        memory_pad_mask : torch.Tensor
+            ``(B, S)`` mask, ``True`` where memory is padding.
+
+        Returns
+        -------
+        list of dict
+            One cache entry per decoder layer.
+        """
+        heads = self.decoder.layers[0].self_attn.num_heads
+        bias = torch.zeros(memory.size(0), 1, 1, memory.size(1), device=memory.device, dtype=memory.dtype)
+        bias = bias.masked_fill(memory_pad_mask[:, None, None, :], float("-inf"))
+        cache = []
+        for layer in self.decoder.layers:
+            ck, cv = _project_kv(layer.multihead_attn, memory, heads)
+            cache.append({"cross_k": ck, "cross_v": cv, "cross_bias": bias, "self_k": None, "self_v": None})
+        return cache
+
+    def step_cached(self, tok: torch.Tensor, position: int, cache: list[dict]) -> torch.Tensor:
+        """Decode one token using the KV cache, returning ``(B, vocab)`` log-probs.
+
+        Parameters
+        ----------
+        tok : torch.Tensor
+            ``(B,)`` token ids for the current position.
+        position : int
+            0-based position of ``tok`` in the sequence (for positional encoding).
+        cache : list of dict
+            Per-layer cache from :meth:`init_cache`, updated in place.
+        """
+        emb = self.embedding.embedding(tok) * self.embedding.scale
+        h = (emb + self.embedding.pos.pe[:, position]).unsqueeze(1)
+        heads = self.decoder.layers[0].self_attn.num_heads
+        for layer, entry in zip(self.decoder.layers, cache):
+            n1 = layer.norm1(h)
+            q, k, v = _project_qkv(layer.self_attn, n1, heads)
+            entry["self_k"] = k if entry["self_k"] is None else torch.cat([entry["self_k"], k], dim=2)
+            entry["self_v"] = v if entry["self_v"] is None else torch.cat([entry["self_v"], v], dim=2)
+            attn = F.scaled_dot_product_attention(q, entry["self_k"], entry["self_v"])
+            h = h + layer.self_attn.out_proj(_merge_heads(attn))
+
+            n2 = layer.norm2(h)
+            qc = _project_q(layer.multihead_attn, n2, heads)
+            cross = F.scaled_dot_product_attention(qc, entry["cross_k"], entry["cross_v"], attn_mask=entry["cross_bias"])
+            h = h + layer.multihead_attn.out_proj(_merge_heads(cross))
+
+            h = h + layer.linear2(layer.dropout(layer.activation(layer.linear1(layer.norm3(h)))))
+        return torch.log_softmax(self.out(h.squeeze(1)), dim=-1)
+
+
+def _split_heads(t: torch.Tensor, heads: int) -> torch.Tensor:
+    """Reshape ``(B, L, dim)`` to ``(B, heads, L, dim/heads)``."""
+    b, n, d = t.shape
+    return t.view(b, n, heads, d // heads).transpose(1, 2)
+
+
+def _merge_heads(t: torch.Tensor) -> torch.Tensor:
+    """Reshape ``(B, heads, L, dh)`` back to ``(B, L, dim)``."""
+    b, h, n, dh = t.shape
+    return t.transpose(1, 2).reshape(b, n, h * dh)
+
+
+def _project_qkv(attn: nn.MultiheadAttention, x: torch.Tensor, heads: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Self-attention Q, K, V projections from a packed ``in_proj_weight``."""
+    q, k, v = F.linear(x, attn.in_proj_weight, attn.in_proj_bias).chunk(3, dim=-1)
+    return _split_heads(q, heads), _split_heads(k, heads), _split_heads(v, heads)
+
+
+def _project_q(attn: nn.MultiheadAttention, x: torch.Tensor, heads: int) -> torch.Tensor:
+    """Cross-attention query projection (first third of ``in_proj_weight``)."""
+    dim = x.size(-1)
+    q = F.linear(x, attn.in_proj_weight[:dim], attn.in_proj_bias[:dim])
+    return _split_heads(q, heads)
+
+
+def _project_kv(attn: nn.MultiheadAttention, x: torch.Tensor, heads: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Cross-attention key/value projections (last two thirds of ``in_proj_weight``)."""
+    dim = x.size(-1)
+    k = F.linear(x, attn.in_proj_weight[dim : 2 * dim], attn.in_proj_bias[dim : 2 * dim])
+    v = F.linear(x, attn.in_proj_weight[2 * dim :], attn.in_proj_bias[2 * dim :])
+    return _split_heads(k, heads), _split_heads(v, heads)
 
 
 @torch.no_grad()
-def beam_search(
-    step_fn: Callable[[torch.Tensor], torch.Tensor],
-    batch_size: int,
+def cached_beam_search(
+    decoder: "SmilesDecoder",
+    memory: torch.Tensor,
+    memory_pad_mask: torch.Tensor,
+    vocab_len: int,
     beam_size: int,
     bos_id: int,
     eos_id: int,
     pad_id: int,
     max_len: int,
-    device: torch.device,
 ) -> list[list[tuple[list[int], float]]]:
-    """Batched beam search over an autoregressive decoder.
+    """Beam search with KV caching and active-set shrinking.
+
+    Reuses cached self/cross attention keys and values, turning the per-step
+    cost from O(L) (full-prefix recompute) into O(1).  Inputs whose every beam
+    has emitted EOS are removed from the working batch each step, so a single
+    straggler runs alone instead of forcing the whole batch to ``max_len`` —
+    keeping the GPU busy only on sequences that are still generating.
 
     Parameters
     ----------
-    step_fn : callable
-        Maps ``(B * beam, t)`` token ids to ``(B * beam, vocab)`` log-probs.
-    batch_size : int
-        Number of independent inputs.
-    beam_size : int
-        Beam width.
-    bos_id, eos_id, pad_id : int
-        Special token ids.
-    max_len : int
-        Maximum generated length.
-    device : torch.device
-        Device for the search tensors.
+    decoder : SmilesDecoder
+        Trained decoder providing ``init_cache``/``step_cached``.
+    memory : torch.Tensor
+        ``(B, S, dim)`` encoder output (un-expanded).
+    memory_pad_mask : torch.Tensor
+        ``(B, S)`` mask, ``True`` where memory is padding.
+    vocab_len : int
+        Active vocabulary size; logits beyond it are masked out.
+    beam_size, bos_id, eos_id, pad_id, max_len : int
+        Standard beam-search parameters.
 
     Returns
     -------
@@ -200,38 +295,70 @@ def beam_search(
         Per input, beams ordered by score.
     """
     beam = beam_size
-    seqs = torch.full((batch_size * beam, 1), bos_id, dtype=torch.long, device=device)
-    scores = torch.full((batch_size, beam), float("-inf"), device=device)
+    device = memory.device
+    b = memory.size(0)
+    mem = memory.repeat_interleave(beam, dim=0)
+    pad = memory_pad_mask.repeat_interleave(beam, dim=0)
+    cache = decoder.init_cache(mem, pad)
+
+    seqs = torch.full((b * beam, 1), bos_id, dtype=torch.long, device=device)
+    scores = torch.full((b, beam), float("-inf"), device=device)
     scores[:, 0] = 0.0
     scores = scores.view(-1)
-    finished = torch.zeros(batch_size * beam, dtype=torch.bool, device=device)
+    finished = torch.zeros(b * beam, dtype=torch.bool, device=device)
+    cur = torch.full((b * beam,), bos_id, dtype=torch.long, device=device)
+    alive = torch.arange(b, device=device)  # original input index per active group
+    results: list[list[tuple[list[int], float]] | None] = [None] * b
 
-    for _ in range(max_len):
-        logp = step_fn(seqs)[:, -1]
-        vocab = logp.size(-1)
-        logp = logp.masked_fill(finished.unsqueeze(-1), float("-inf"))
-        logp[finished, pad_id] = 0.0
-        cand = scores.unsqueeze(-1) + logp
-        cand = cand.view(batch_size, beam * vocab)
-        top_scores, top_idx = cand.topk(beam, dim=-1)
-        beam_idx = top_idx // vocab
-        token_idx = top_idx % vocab
-        flat_beam = (torch.arange(batch_size, device=device).unsqueeze(1) * beam + beam_idx).view(-1)
-        seqs = torch.cat([seqs[flat_beam], token_idx.view(-1, 1)], dim=1)
-        scores = top_scores.view(-1)
-        finished = finished[flat_beam] | (token_idx.view(-1) == eos_id)
-        if finished.all():
-            break
-
-    results: list[list[tuple[list[int], float]]] = []
-    seqs = seqs.view(batch_size, beam, -1)
-    scores = scores.view(batch_size, beam)
-    for b in range(batch_size):
+    def _store(group_seqs: torch.Tensor, group_scores: torch.Tensor, original: int) -> None:
         beams = []
         for k in range(beam):
-            tokens = seqs[b, k, 1:].tolist()
-            if eos_id in tokens:
-                tokens = tokens[: tokens.index(eos_id)]
-            beams.append((tokens, float(scores[b, k])))
-        results.append(beams)
+            toks = group_seqs[k, 1:].tolist()
+            if eos_id in toks:
+                toks = toks[: toks.index(eos_id)]
+            beams.append((toks, float(group_scores[k])))
+        results[original] = beams
+
+    for position in range(max_len):
+        a = alive.size(0)
+        logp = decoder.step_cached(cur, position, cache)
+        logp[:, vocab_len:] = float("-inf")
+        logp = logp.masked_fill(finished.unsqueeze(-1), float("-inf"))
+        logp[finished, pad_id] = 0.0
+        cand = (scores.unsqueeze(-1) + logp).view(a, beam * logp.size(-1))
+        top_scores, top_idx = cand.topk(beam, dim=-1)
+        token_idx = top_idx % logp.size(-1)
+        beam_idx = top_idx // logp.size(-1)
+        flat = (torch.arange(a, device=device).unsqueeze(1) * beam + beam_idx).view(-1)
+
+        # Reorder token history and KV cache by surviving-beam parent on the GPU.
+        seqs = torch.cat([seqs[flat], token_idx.view(-1, 1)], dim=1)
+        for entry in cache:
+            entry["self_k"] = entry["self_k"][flat]
+            entry["self_v"] = entry["self_v"][flat]
+        scores = top_scores.view(-1)
+        finished = finished[flat] | (token_idx.view(-1) == eos_id)
+        cur = token_idx.view(-1)
+
+        # Retire fully-finished inputs, then shrink the working batch to the rest.
+        done_group = finished.view(a, beam).all(dim=-1)
+        if done_group.any():
+            done_idx = done_group.nonzero(as_tuple=True)[0]
+            seqs_g, scores_g = seqs.view(a, beam, -1), scores.view(a, beam)
+            for gi in done_idx.tolist():
+                _store(seqs_g[gi], scores_g[gi], int(alive[gi]))
+            keep = (~done_group).repeat_interleave(beam)
+            alive = alive[~done_group]
+            if alive.numel() == 0:
+                break
+            seqs, scores, finished, cur = seqs[keep], scores[keep], finished[keep], cur[keep]
+            for entry in cache:
+                for key in ("self_k", "self_v", "cross_k", "cross_v", "cross_bias"):
+                    entry[key] = entry[key][keep]
+
+    # Any inputs still active at max_len keep their best partial hypotheses.
+    if alive.numel() > 0:
+        seqs_g, scores_g = seqs.view(alive.size(0), beam, -1), scores.view(alive.size(0), beam)
+        for gi in range(alive.size(0)):
+            _store(seqs_g[gi], scores_g[gi], int(alive[gi]))
     return results

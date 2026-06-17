@@ -7,8 +7,10 @@ from torch import nn
 
 from chem import SmilesVocab, canonical_match_smiles, represent
 from models.base import BaseMechModel, StepResult, make_step_result
-from models.layers import SmilesDecoder, TokenEmbedding, beam_search
+from models.layers import SmilesDecoder, TokenEmbedding, cached_beam_search
 from models.utils import _pad
+
+_EVAL_CHUNK = 64  #: inputs per cached beam-search call; bounds the KV-cache footprint
 
 
 class MolecularTransformer(BaseMechModel):
@@ -90,22 +92,13 @@ class MolecularTransformer(BaseMechModel):
         memory, pad_mask = self._encode(src)
         beam = num_samples
         vocab = self.vocab
-        memory_exp = memory.repeat_interleave(beam, dim=0)
-        pad_exp = pad_mask.repeat_interleave(beam, dim=0)
-
-        def step_fn(seqs: torch.Tensor) -> torch.Tensor:
-            logits = self.decoder(seqs, memory_exp, pad_exp, last_only=True)
-            logits[..., len(vocab):] = float("-inf")
-            return logits
-
-        beams = beam_search(
-            step_fn, src.size(0), beam, vocab.bos_id, vocab.eos_id,
-            vocab.pad_id, self.max_len, src.device,
-        )
-        return [
-            make_step_result(
-                [(canonical_match_smiles(vocab.decode(tokens)), score) for tokens, score in per_input],
-                beam, aggregate="max",
+        results: list[StepResult] = []
+        for start in range(0, memory.size(0), _EVAL_CHUNK):
+            beams = cached_beam_search(
+                self.decoder, memory[start : start + _EVAL_CHUNK], pad_mask[start : start + _EVAL_CHUNK],
+                len(vocab), beam, vocab.bos_id, vocab.eos_id, vocab.pad_id, self.max_len,
             )
-            for per_input in beams
-        ]
+            for per_input in beams:
+                candidates = [(canonical_match_smiles(vocab.decode(tokens)), score) for tokens, score in per_input]
+                results.append(make_step_result(candidates, beam, aggregate="max"))
+        return results

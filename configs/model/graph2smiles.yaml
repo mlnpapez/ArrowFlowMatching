@@ -14,5 +14,7 @@ enc_layers: 6
 dec_layers: 4
 d_ff: 2048
 dropout: 0.1
-max_len: 4096
+# Positional-encoding buffer and generation cap; >= longest product (~1140
+# tokens). KV-cached decoding keeps generation to this cap cheap.
+max_len: 1536
 explicit_h: false
