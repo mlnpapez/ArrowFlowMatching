@@ -3,6 +3,10 @@
 Bug fix vs original: ``self.model.gradient_checkpointing_enable()`` is called in
 ``_init_hf``.  Without it the LLaMa SDPA attention OOMed on long sequences
 (``torch.OutOfMemoryError`` in ``sdpa_attention_forward``).
+
+https://arxiv.org/pdf/2512.05722
+https://github.com/schwallergroup/ChRIMP
+
 """
 
 from __future__ import annotations

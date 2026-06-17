@@ -1,4 +1,9 @@
-"""Molecular Transformer: SMILES-to-SMILES sequence baseline (Schwaller et al.)."""
+"""Molecular Transformer: SMILES-to-SMILES sequence baseline (Schwaller et al.).
+
+https://arxiv.org/pdf/1811.02633
+https://github.com/pschwllr/MolecularTransformer
+
+"""
 
 from __future__ import annotations
 

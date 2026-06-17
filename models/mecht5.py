@@ -3,6 +3,10 @@
 Bug fix vs original: ``self.model.gradient_checkpointing_enable()`` is called in
 ``_init_hf``.  Without it the T5 self-attention OOMed on long move strings
 (``torch.OutOfMemoryError`` in ``T5Attention.forward``).
+
+https://arxiv.org/pdf/2512.05722
+https://github.com/schwallergroup/ChRIMP
+
 """
 
 from __future__ import annotations

@@ -5,6 +5,10 @@ Bug fix vs original: the ``max_len`` parameter is now propagated through
 which previously had a hard-coded ceiling of 1024.  This fixed two failures:
   - G2S+H training: ``RuntimeError: size mismatch (1044 vs 1024)``
   - G2S eval: ``cudaErrorIllegalAddress`` when beam sequences grew beyond 1024.
+
+https://arxiv.org/pdf/2110.09681
+https://github.com/coleygroup/Graph2SMILES
+
 """
 
 from __future__ import annotations

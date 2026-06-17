@@ -3,6 +3,10 @@
 Bug fix vs original: gradient checkpointing is applied to each RelAttentionLayer
 in FlowEREncoder.forward().  Without it the (B, H, N, dh, N) relative-attention
 intermediate exhausted 39 GB of GPU memory at batch_size=32 with 6 layers.
+
+https://arxiv.org/pdf/2502.12979
+https://github.com/FongMunHong/FlowER
+
 """
 
 from __future__ import annotations

@@ -4,6 +4,9 @@ Bug fix vs original: gradient checkpointing is applied to the TransformerEncoder
 (reactive-attention stack).  Without it, the full self-attention over large
 molecule batches caused CUBLAS_STATUS_NOT_INITIALIZED during backward, which
 is the secondary failure mode of a CUDA OOM that corrupts the cuBLAS handle.
+
+https://arxiv.org/pdf/2503.10197
+
 """
 
 from __future__ import annotations

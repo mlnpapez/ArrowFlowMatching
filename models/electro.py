@@ -5,6 +5,10 @@ a sequence of atoms along which bonds are alternately broken and formed.  A gate
 graph neural network (GGNN) encodes the reactant; an autoregressive pointer
 decoder then selects the start atom and each subsequent step, reproducing the
 start / move / continue factorization of the paper.
+
+https://arxiv.org/pdf/1805.10970
+https://github.com/john-bradshaw/electro
+
 """
 
 from __future__ import annotations
