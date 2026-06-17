@@ -8,7 +8,6 @@ intermediate exhausted 39 GB of GPU memory at batch_size=32 with 6 layers.
 from __future__ import annotations
 
 import math
-from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import torch
@@ -19,9 +18,12 @@ from torch import nn
 from chem import (
     ELEM_LIST,
     canonical_match_smiles,
-    product_from_be_matrix,
+    product_mapped_smiles_from_be,
 )
 from models.base import BaseMechModel, StepResult, make_step_result
+from models.recon import canonicalize, reconstruct
+
+_SAMPLE_BUDGET = 6_000_000  #: Cap on B*group*N*N when vectorising ODE noise samples (bounds attention memory).
 
 
 def timestep_embedding(timesteps: torch.Tensor, dim: int, max_period: int = 10000) -> torch.Tensor:
@@ -339,42 +341,43 @@ class FlowER(BaseMechModel):
         list of list of (str, float)
             Per step, ``num_samples`` ``(mapped_smiles_or_empty, 1.0)`` candidates.
         """
-        atom_ids = batch["atom_ids"]
         lengths = batch["lengths"]
         b, n, _ = batch["src"].shape
-
-        node_mask = torch.arange(n, device=lengths.device)[None, :] < lengths[:, None]
-        mask = (node_mask.unsqueeze(1) & node_mask.unsqueeze(2)).float()
-
-        # Precompute atom embedding once — constant across all ODE steps and samples.
-        atom_emb = self.encoder.embed_atoms(atom_ids)
-
-        all_matrices = []
+        ns = num_samples
+        sizes = [int(lengths[s].item()) for s in range(b)]
         dt = 1.0 / self.ode_steps
-        for _ in range(num_samples):
-            x = batch["src"].clone().masked_fill(mask == 0, 0.0)
+
+        # Vectorise the independent noise samples into the batch dimension so the
+        # ODE runs over many samples at once instead of looping num_samples times.
+        # The group size adapts to the padded atom count so small molecules pack
+        # all samples into one pass (best GPU utilisation) while large-N batches —
+        # whose N*N attention already fills memory — fall back toward one sample
+        # at a time, bounding the encoder's (B*group, heads, N, N) footprint.
+        group = max(1, min(ns, _SAMPLE_BUDGET // (b * n * n)))
+        matrices: list[list[np.ndarray]] = [[] for _ in range(b)]
+        done = 0
+        while done < ns:
+            cur = min(group, ns - done)
+            atom_ids = batch["atom_ids"].repeat_interleave(cur, dim=0)
+            lengths_r = lengths.repeat_interleave(cur, dim=0)
+            node_mask = torch.arange(n, device=lengths.device)[None, :] < lengths_r[:, None]
+            mask = (node_mask.unsqueeze(1) & node_mask.unsqueeze(2)).float()
+            atom_emb = self.encoder.embed_atoms(atom_ids)
+            x = batch["src"].repeat_interleave(cur, dim=0).masked_fill(mask == 0, 0.0)
             x = x + self._noise(mask) * self.sigma
             for i in range(self.ode_steps):
-                t = torch.full((b,), i * dt, device=x.device)
-                x = x + self.encoder(atom_ids, lengths, x, t, atom_emb=atom_emb) * dt
-            all_matrices.append(x.cpu().numpy())
+                t = torch.full((b * cur,), i * dt, device=x.device)
+                x = x + self.encoder(atom_ids, lengths_r, x, t, atom_emb=atom_emb) * dt
+            xg = x.cpu().numpy()
+            for s in range(b):
+                size = sizes[s]
+                for r in range(cur):
+                    matrices[s].append(xg[s * cur + r, :size, :size])
+            done += cur
 
         reactant_mols = batch["reactant_mols"]
-        sizes = [int(lengths[s].item()) for s in range(b)]
-
-        tasks = [
-            (reactant_mols[s], all_matrices[r][s, : sizes[s], : sizes[s]])
-            for r in range(num_samples)
-            for s in range(b)
-        ]
-
-        with ThreadPoolExecutor(max_workers=8) as pool:
-            results_flat = list(pool.map(lambda args: product_from_be_matrix(*args), tasks))
-
-        candidates: list[list[tuple[str, float]]] = [[] for _ in range(b)]
-        for k, (smiles, valid) in enumerate(results_flat):
-            candidates[k % b].append((smiles if valid else "", 1.0))
-        return candidates
+        scores = [[1.0] * ns for _ in range(b)]
+        return reconstruct(reactant_mols, matrices, scores, product_mapped_smiles_from_be)
 
     @torch.no_grad()
     def predict(self, batch: dict, num_samples: int) -> list[StepResult]:
@@ -393,8 +396,12 @@ class FlowER(BaseMechModel):
             One result per step.
         """
         candidates = self._sample_products(batch, num_samples)
-        canonical = [[(canonical_match_smiles(s) if s else "", sc) for s, sc in c] for c in candidates]
-        return [make_step_result(c, num_samples, aggregate="sum") for c in canonical]
+        canon = canonicalize([[s for s, _ in c] for c in candidates])
+        scores = [[sc for _, sc in c] for c in candidates]
+        return [
+            make_step_result(list(zip(cn, sc)), num_samples, aggregate="sum")
+            for cn, sc in zip(canon, scores)
+        ]
 
     @torch.no_grad()
     def predict_mapped(self, batch: dict, num_samples: int) -> list[list[tuple[str, float]]]:

@@ -9,9 +9,6 @@ start / move / continue factorization of the paper.
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
-
-import numpy as np
 import torch
 from torch import nn
 
@@ -20,22 +17,13 @@ from chem import (
     NUM_ATOM_SCALARS,
     Changes,
     apply_changes,
-    canonical_match_smiles,
     path_to_changes,
-    product_from_be_matrix,
+    product_smiles_from_be,
 )
 from models.base import BaseMechModel, StepResult, make_step_result
+from models.recon import reconstruct
 
 STOP = -1  #: Sentinel appended to every target path to mark termination.
-
-
-def _decode_beam(args: tuple) -> tuple[str, float]:
-    """Convert one beam's path to a canonical product SMILES."""
-    mol, be, path, score = args
-    changes = path_to_changes(path) if path else Changes()
-    product = apply_changes(be, changes)
-    smi, valid = product_from_be_matrix(mol, product)
-    return (canonical_match_smiles(smi) if valid else ""), score
 
 
 class GGNN(nn.Module):
@@ -219,14 +207,13 @@ class Electro(BaseMechModel):
 
         reactant_mols = batch["reactant_mols"]
         reactant_be = batch["reactant_be"]
-        tasks = [
-            (reactant_mols[bi], reactant_be[bi], seqs[bi][k], float(scores[bi, k]))
-            for bi in range(b)
-            for k in range(beam)
-        ]
-        with ThreadPoolExecutor(max_workers=8) as pool:
-            flat = list(pool.map(_decode_beam, tasks))
-        return [
-            make_step_result(flat[bi * beam : (bi + 1) * beam], beam, aggregate="max")
+        matrices = [
+            [
+                apply_changes(reactant_be[bi], path_to_changes(seqs[bi][k]) if seqs[bi][k] else Changes())
+                for k in range(beam)
+            ]
             for bi in range(b)
         ]
+        cand_scores = [[float(scores[bi, k]) for k in range(beam)] for bi in range(b)]
+        candidates = reconstruct(reactant_mols, matrices, cand_scores, product_smiles_from_be)
+        return [make_step_result(candidates[bi], beam, aggregate="max") for bi in range(b)]

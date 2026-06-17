@@ -550,6 +550,61 @@ def _safe_build(reactant_mol: Chem.Mol, rounded: np.ndarray) -> str | None:
         return None
 
 
+def product_smiles_from_be(reactant_mol: Chem.Mol, matrix: np.ndarray) -> str:
+    """Reconstruct a canonical map-free product SMILES from a BE matrix in one pass.
+
+    Builds, sanitizes, removes hydrogens, strips atom maps, and canonicalizes
+    directly on the editable molecule, avoiding the two intermediate SMILES
+    round-trips of ``product_from_be_matrix`` followed by
+    ``canonical_match_smiles`` (which roughly triples the RDKit work per
+    candidate).
+
+    Parameters
+    ----------
+    reactant_mol : Chem.Mol
+        Template molecule supplying the atom set.
+    matrix : np.ndarray
+        Continuous BE matrix predicted by a model.
+
+    Returns
+    -------
+    str
+        Canonical non-isomeric product SMILES, or ``""`` if invalid.
+    """
+    rounded = round_be_matrix(matrix)
+    try:
+        mol = mol_from_be_matrix(reactant_mol, rounded)
+        Chem.SanitizeMol(mol)
+        mol = Chem.RemoveHs(mol)
+    except (KeyError, ValueError, RuntimeError):
+        return ""
+    for atom in mol.GetAtoms():
+        atom.SetAtomMapNum(0)
+    return Chem.MolToSmiles(mol, isomericSmiles=False)
+
+
+def product_mapped_smiles_from_be(reactant_mol: Chem.Mol, matrix: np.ndarray) -> str:
+    """Reconstruct an atom-mapped product SMILES from a BE matrix, or ``""``.
+
+    FlowER's recursive pathway generation re-feeds mapped products as reactants,
+    so it needs the atom-mapped form rather than the canonical map-free one.
+
+    Parameters
+    ----------
+    reactant_mol : Chem.Mol
+        Template molecule supplying the atom set.
+    matrix : np.ndarray
+        Continuous BE matrix predicted by a model.
+
+    Returns
+    -------
+    str
+        Atom-mapped product SMILES, or ``""`` if invalid.
+    """
+    smiles, valid = product_from_be_matrix(reactant_mol, matrix)
+    return smiles if valid else ""
+
+
 class SmilesVocab:
     """Token vocabulary with special symbols for sequence-to-sequence models.
 

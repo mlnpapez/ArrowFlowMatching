@@ -5,9 +5,10 @@ from __future__ import annotations
 import torch
 from torch import nn
 
-from chem import SmilesVocab, canonical_match_smiles, represent
+from chem import SmilesVocab, represent
 from models.base import BaseMechModel, StepResult, make_step_result
 from models.layers import SmilesDecoder, TokenEmbedding, cached_beam_search
+from models.recon import canonicalize
 from models.utils import _pad
 
 _EVAL_CHUNK = 64  #: inputs per cached beam-search call; bounds the KV-cache footprint
@@ -94,11 +95,18 @@ class MolecularTransformer(BaseMechModel):
         vocab = self.vocab
         results: list[StepResult] = []
         for start in range(0, memory.size(0), _EVAL_CHUNK):
+            mem = memory[start : start + _EVAL_CHUNK]
+            pm = pad_mask[start : start + _EVAL_CHUNK]
+            # Products share the reactant's atoms, so a product is never more than
+            # ~1.4x the source token length; capping generation there instead of at
+            # the global max_len avoids decoding far past any realisable product.
+            gen_len = min(self.max_len, int(1.5 * int((~pm).sum(-1).max())) + 16)
             beams = cached_beam_search(
-                self.decoder, memory[start : start + _EVAL_CHUNK], pad_mask[start : start + _EVAL_CHUNK],
-                len(vocab), beam, vocab.bos_id, vocab.eos_id, vocab.pad_id, self.max_len,
+                self.decoder, mem, pm, len(vocab), beam,
+                vocab.bos_id, vocab.eos_id, vocab.pad_id, gen_len,
             )
-            for per_input in beams:
-                candidates = [(canonical_match_smiles(vocab.decode(tokens)), score) for tokens, score in per_input]
-                results.append(make_step_result(candidates, beam, aggregate="max"))
+            decoded = [[vocab.decode(tokens) for tokens, _ in per_input] for per_input in beams]
+            scores = [[score for _, score in per_input] for per_input in beams]
+            for canon, scs in zip(canonicalize(decoded), scores):
+                results.append(make_step_result(list(zip(canon, scs)), beam, aggregate="max"))
         return results

@@ -8,8 +8,6 @@ is the secondary failure mode of a CUDA OOM that corrupts the cuBLAS handle.
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
-
 import numpy as np
 import torch
 import torch.utils.checkpoint as ckpt
@@ -20,10 +18,10 @@ from chem import (
     NUM_ATOM_SCALARS,
     Changes,
     apply_changes,
-    canonical_match_smiles,
-    product_from_be_matrix,
+    product_smiles_from_be,
 )
 from models.base import BaseMechModel, StepResult, make_step_result
+from models.recon import reconstruct
 
 _DELTA_RANGE = 2  #: Bond-order changes span [-2, +2] -> 5 classes.
 _NUM_CLASSES = 2 * _DELTA_RANGE + 1
@@ -105,6 +103,56 @@ class Reactron(BaseMechModel):
     def model_name(self) -> str:
         return "reactron"
 
+    def _encode(self, batch: dict) -> tuple[torch.Tensor, torch.Tensor]:
+        """Encode a batch into contextual atom embeddings + node mask.
+
+        Parameters
+        ----------
+        batch : dict
+            Collated on-device batch.
+
+        Returns
+        -------
+        tuple
+            ``(h, node_mask)`` with ``h`` of shape ``(B, N, dim)``.
+        """
+        lengths = batch["lengths"]
+        n = batch["atom_index"].size(1)
+        node_mask = torch.arange(n, device=lengths.device)[None, :] < lengths[:, None]
+        h = self.encoder(batch["atom_index"], batch["atom_scalars"], batch["bond_order"], node_mask)
+        # Gradient checkpointing for the reactive-attention stack prevents
+        # CUBLAS_STATUS_NOT_INITIALIZED which surfaces as a secondary crash
+        # after the forward-pass OOM corrupts the CUDA cuBLAS context.
+        if self.training:
+            h = ckpt.checkpoint(self.attention, h, None, ~node_mask, use_reentrant=False)
+        else:
+            h = self.attention(h, src_key_padding_mask=~node_mask)
+        return h, node_mask
+
+    def _bond_logits(self, h: torch.Tensor, dist: torch.Tensor) -> torch.Tensor:
+        """Score every atom pair into ``(·, N, N, num_classes)`` bond-change logits.
+
+        Materialises the ``(·, N, N, 3*dim)`` pair tensor for the given batch
+        slice only; callers crop to the real atom count to bound memory.
+
+        Parameters
+        ----------
+        h : torch.Tensor
+            ``(·, N, dim)`` atom embeddings.
+        dist : torch.Tensor
+            ``(·, N, N)`` graph-distance buckets.
+
+        Returns
+        -------
+        torch.Tensor
+            ``(·, N, N, num_classes)`` bond-change logits.
+        """
+        b, n, d = h.shape
+        hi = h.unsqueeze(2).expand(b, n, n, d)
+        hj = h.unsqueeze(1).expand(b, n, n, d)
+        pair = torch.cat([hi, hj, self.dist_emb(dist)], dim=-1)
+        return self.bond_head(pair)
+
     def _forward(self, batch: dict) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Encode the batch and return head outputs + node mask.
 
@@ -118,22 +166,8 @@ class Reactron(BaseMechModel):
         tuple
             ``(bond_logits, lone_logits, source_logit, sink_logit, node_mask)``
         """
-        lengths = batch["lengths"]
-        n = batch["atom_index"].size(1)
-        node_mask = torch.arange(n, device=lengths.device)[None, :] < lengths[:, None]
-        h = self.encoder(batch["atom_index"], batch["atom_scalars"], batch["bond_order"], node_mask)
-        # Gradient checkpointing for the reactive-attention stack prevents
-        # CUBLAS_STATUS_NOT_INITIALIZED which surfaces as a secondary crash
-        # after the forward-pass OOM corrupts the CUDA cuBLAS context.
-        if self.training:
-            h = ckpt.checkpoint(self.attention, h, None, ~node_mask, use_reentrant=False)
-        else:
-            h = self.attention(h, src_key_padding_mask=~node_mask)
-        b, _, d = h.shape
-        hi = h.unsqueeze(2).expand(b, n, n, d)
-        hj = h.unsqueeze(1).expand(b, n, n, d)
-        pair = torch.cat([hi, hj, self.dist_emb(batch["dist"])], dim=-1)
-        bond_logits = self.bond_head(pair)
+        h, node_mask = self._encode(batch)
+        bond_logits = self._bond_logits(h, batch["dist"])
         lone_logits = self.lone_head(h)
         return bond_logits, lone_logits, self.source_head(h).squeeze(-1), self.sink_head(h).squeeze(-1), node_mask
 
@@ -183,30 +217,34 @@ class Reactron(BaseMechModel):
         list of StepResult
             One result per step.
         """
-        bond_logits, lone_logits, _, _, node_mask = self._forward(batch)
-        bond_prob = torch.softmax(bond_logits, dim=-1).cpu().numpy()
-        lone_prob = torch.softmax(lone_logits, dim=-1).cpu().numpy()
+        h, _ = self._encode(batch)
+        lone_logits = self.lone_head(h)
         reactant_mols = batch["reactant_mols"]
         reactant_be = batch["reactant_be"]
+        dist = batch["dist"]
         b = len(batch["reactants"])
         sizes = batch["lengths"].tolist()
         seeds = self._rng.integers(2**31, size=b)
         rngs = [np.random.default_rng(int(s)) for s in seeds]
 
-        def _predict_one(bi: int) -> StepResult:
+        # Score the pairwise bond head one molecule at a time, cropped to its real
+        # atom count, so the full padded (B, N, N, 3*dim) pair tensor is never
+        # materialised — that allocation is what OOM-killed large-N batches.
+        matrices = []
+        for bi in range(b):
             size = sizes[bi]
-            rng = rngs[bi]
-            candidates: list[tuple[str, float]] = []
-            for _ in range(num_samples):
-                changes = self._sample_changes(bond_prob[bi], lone_prob[bi], size, rng)
-                product = apply_changes(reactant_be[bi], changes)
-                smi, valid = product_from_be_matrix(reactant_mols[bi], product)
-                key = canonical_match_smiles(smi) if valid else ""
-                candidates.append((key, 1.0))
-            return make_step_result(candidates, num_samples, aggregate="sum")
-
-        with ThreadPoolExecutor(max_workers=8) as pool:
-            return list(pool.map(_predict_one, range(b)))
+            bond_logits = self._bond_logits(h[bi : bi + 1, :size], dist[bi : bi + 1, :size, :size])
+            bond_prob = torch.softmax(bond_logits[0], dim=-1).cpu().numpy()
+            lone_prob = torch.softmax(lone_logits[bi, :size], dim=-1).cpu().numpy()
+            matrices.append(
+                [
+                    apply_changes(reactant_be[bi], self._sample_changes(bond_prob, lone_prob, size, rngs[bi]))
+                    for _ in range(num_samples)
+                ]
+            )
+        scores = [[1.0] * num_samples for _ in range(b)]
+        candidates = reconstruct(reactant_mols, matrices, scores, product_smiles_from_be)
+        return [make_step_result(c, num_samples, aggregate="sum") for c in candidates]
 
     @staticmethod
     def _sample_changes(bond_prob: np.ndarray, lone_prob: np.ndarray, size: int, rng: np.random.Generator) -> Changes:

@@ -14,14 +14,14 @@ import torch
 from chem import (
     apply_changes,
     be_matrix_from_smiles,
-    canonical_match_smiles,
     encode_moves,
     extract_changes,
     mol_from_mapped_smiles,
     parse_moves,
-    product_from_be_matrix,
+    product_smiles_from_be,
 )
 from models.base import BaseMechModel, StepResult, make_step_result
+from models.recon import reconstruct
 from models.utils import _pad
 
 _VOCAB_SAMPLE = 20000  #: Number of steps scanned to build the char vocab.
@@ -200,19 +200,23 @@ class MechLM(BaseMechModel):
                 eos_token_id=self.vocab.eos_id,
             )
             generated = generated.view(len(chunk), num_samples, -1)
+            chunk_mols, chunk_matrices, chunk_scores = [], [], []
             for bi, reactant in enumerate(chunk):
                 reactant_mol = mol_from_mapped_smiles(reactant)
                 reactant_be = be_matrix_from_smiles(reactant)
                 size = reactant_be.shape[0]
-                candidates: list[tuple[str, float]] = []
+                matrices, scores = [], []
                 for k in range(num_samples):
                     ids = generated[bi, k].tolist()[prompt_width:]
                     changes = parse_moves(self.vocab.decode(ids))
                     changes.bonds = [(i, j, d) for i, j, d in changes.bonds if i < size and j < size]
                     changes.lone = [(i, d) for i, d in changes.lone if i < size]
-                    smi, valid = product_from_be_matrix(reactant_mol, apply_changes(reactant_be, changes))
-                    key = canonical_match_smiles(smi) if valid else ""
-                    candidates.append((key, float(num_samples - k)))
+                    matrices.append(apply_changes(reactant_be, changes))
+                    scores.append(float(num_samples - k))
+                chunk_mols.append(reactant_mol)
+                chunk_matrices.append(matrices)
+                chunk_scores.append(scores)
+            for candidates in reconstruct(chunk_mols, chunk_matrices, chunk_scores, product_smiles_from_be):
                 results.append(make_step_result(candidates, num_samples, aggregate="max"))
         return results
 
