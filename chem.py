@@ -9,6 +9,8 @@ from dataclasses import dataclass, field
 import numpy as np
 from rdkit import Chem
 from rdkit import RDLogger
+from scipy.sparse import csr_matrix
+from scipy.sparse.csgraph import shortest_path
 
 RDLogger.DisableLog("rdApp.*")
 
@@ -78,6 +80,50 @@ def _lone_pairs(atom: Chem.Atom) -> int:
     return int(valence - charge - bonds - hydrogens)
 
 
+def _traverse_mapped(
+    mol: Chem.Mol, want_scalars: bool
+) -> tuple[np.ndarray, np.ndarray | None, np.ndarray]:
+    """Single pass over a Kekulized, atom-mapped molecule.
+
+    Returns ``(atom_index, atom_scalars, be)`` ordered by ``molAtomMapNumber``.
+    Because the molecule is Kekulized, every bond order is an integer, so the
+    off-diagonal of the BE matrix *is* the bond-order adjacency — graph models
+    read both their ``bond_order`` input and the reactant BE matrix from this one
+    traversal instead of featurising the molecule twice.  ``atom_scalars`` is
+    ``None`` when ``want_scalars`` is False (matrix-only callers skip the six
+    per-atom RDKit property lookups).
+
+    Parameters
+    ----------
+    mol : Chem.Mol
+        Kekulized molecule with contiguous 1-based map numbers.
+    want_scalars : bool
+        Compute the per-atom scalar feature block.
+
+    Returns
+    -------
+    tuple of np.ndarray
+        ``(atom_index, atom_scalars_or_None, be)``.
+    """
+    n = mol.GetNumAtoms()
+    atom_index = np.zeros(n, dtype=np.int64)
+    atom_scalars = np.zeros((n, NUM_ATOM_SCALARS), dtype=np.float32) if want_scalars else None
+    be = np.zeros((n, n), dtype=np.float64)
+    for atom in mol.GetAtoms():
+        idx = atom.GetIntProp("molAtomMapNumber") - 1
+        atom_index[idx] = ATOM_TO_IDX[atom.GetSymbol()]
+        be[idx, idx] = _lone_pairs(atom)
+        if want_scalars:
+            atom_scalars[idx] = _scalars_for_atom(atom)
+    for bond in mol.GetBonds():
+        a1 = bond.GetBeginAtom().GetIntProp("molAtomMapNumber") - 1
+        a2 = bond.GetEndAtom().GetIntProp("molAtomMapNumber") - 1
+        shared = _BOND_TO_ELECTRON[bond.GetBondType()] / 2.0
+        be[a1, a2] = shared
+        be[a2, a1] = shared
+    return atom_index, atom_scalars, be
+
+
 def be_matrix_from_mol(mol: Chem.Mol) -> np.ndarray:
     """Build the BE matrix of a Kekulized, atom-mapped molecule.
 
@@ -92,18 +138,22 @@ def be_matrix_from_mol(mol: Chem.Mol) -> np.ndarray:
         Symmetric ``(N, N)`` float matrix; diagonal = lone pairs, off-diagonal =
         half the bonding electrons.
     """
-    n = mol.GetNumAtoms()
-    matrix = np.zeros((n, n), dtype=np.float64)
-    for atom in mol.GetAtoms():
-        idx = atom.GetIntProp("molAtomMapNumber") - 1
-        matrix[idx, idx] = _lone_pairs(atom)
-    for bond in mol.GetBonds():
-        a1 = bond.GetBeginAtom().GetIntProp("molAtomMapNumber") - 1
-        a2 = bond.GetEndAtom().GetIntProp("molAtomMapNumber") - 1
-        shared = _BOND_TO_ELECTRON[bond.GetBondType()] / 2.0
-        matrix[a1, a2] = shared
-        matrix[a2, a1] = shared
-    return matrix
+    return _traverse_mapped(mol, want_scalars=False)[2]
+
+
+def atom_types_and_be(mol: Chem.Mol) -> tuple[np.ndarray, np.ndarray]:
+    """Return ``(atom_index, be)`` from one traversal (for the FlowER collate)."""
+    atom_index, _, be = _traverse_mapped(mol, want_scalars=False)
+    return atom_index, be
+
+
+def featurize_be(mol: Chem.Mol) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return ``(atom_index, atom_scalars, be)`` from one traversal.
+
+    The graph baselines (Electro, Reactron) derive their ``bond_order`` input by
+    zeroing the BE diagonal, and reuse ``be`` directly as the reactant BE matrix.
+    """
+    return _traverse_mapped(mol, want_scalars=True)
 
 
 def be_matrix_from_smiles(smiles: str) -> np.ndarray:
@@ -124,11 +174,7 @@ def atom_types_from_mol(mol: Chem.Mol) -> np.ndarray:
     np.ndarray
         Integer array of length ``N`` with :data:`ATOM_TO_IDX` indices.
     """
-    n = mol.GetNumAtoms()
-    types = np.zeros(n, dtype=np.int64)
-    for atom in mol.GetAtoms():
-        types[atom.GetIntProp("molAtomMapNumber") - 1] = ATOM_TO_IDX[atom.GetSymbol()]
-    return types
+    return _traverse_mapped(mol, want_scalars=False)[0]
 
 
 def atom_types_from_smiles(smiles: str) -> np.ndarray:
@@ -708,20 +754,9 @@ def featurize_mapped(mol: Chem.Mol) -> tuple[np.ndarray, np.ndarray, np.ndarray]
         ``(N,)``, ``atom_scalars`` has shape ``(N, NUM_ATOM_SCALARS)`` and
         ``bond_order`` has shape ``(N, N)``.
     """
-    n = mol.GetNumAtoms()
-    atom_index = np.zeros(n, dtype=np.int64)
-    atom_scalars = np.zeros((n, NUM_ATOM_SCALARS), dtype=np.float32)
-    bond_order = np.zeros((n, n), dtype=np.float32)
-    for atom in mol.GetAtoms():
-        idx = atom.GetIntProp("molAtomMapNumber") - 1
-        atom_index[idx] = ATOM_TO_IDX[atom.GetSymbol()]
-        atom_scalars[idx] = _scalars_for_atom(atom)
-    for bond in mol.GetBonds():
-        a1 = bond.GetBeginAtom().GetIntProp("molAtomMapNumber") - 1
-        a2 = bond.GetEndAtom().GetIntProp("molAtomMapNumber") - 1
-        order = bond.GetBondTypeAsDouble()
-        bond_order[a1, a2] = order
-        bond_order[a2, a1] = order
+    atom_index, atom_scalars, be = _traverse_mapped(mol, want_scalars=True)
+    bond_order = be.astype(np.float32)
+    np.fill_diagonal(bond_order, 0.0)
     return atom_index, atom_scalars, bond_order
 
 
@@ -796,6 +831,12 @@ def graph_mol(smiles: str, explicit_h: bool = False) -> Chem.Mol:
 def graph_distance(bond_order: np.ndarray, max_dist: int = 8) -> np.ndarray:
     """Bucketed pairwise graph distances for Reactron's path features.
 
+    Uses SciPy's C-level all-pairs unweighted BFS instead of a per-source Python
+    BFS (the data-loading bottleneck of the Reactron collate).  Exact hop counts
+    up to ``max_dist`` are kept; connected pairs beyond it share the
+    ``max_dist + 1`` bucket and disconnected (different-molecule) pairs take the
+    ``max_dist + 2`` sentinel — identical buckets to the former Python BFS.
+
     Parameters
     ----------
     bond_order : np.ndarray
@@ -808,24 +849,15 @@ def graph_distance(bond_order: np.ndarray, max_dist: int = 8) -> np.ndarray:
     np.ndarray
         ``(N, N)`` integer distance buckets in ``[0, max_dist + 2]``.
     """
-    n = bond_order.shape[0]
-    adjacency = bond_order > 0
-    dist = np.full((n, n), max_dist + 2, dtype=np.int64)
-    for source in range(n):
-        dist[source, source] = 0
-        frontier = [source]
-        depth = 0
-        visited = {source}
-        while frontier:
-            depth += 1
-            nxt: list[int] = []
-            for u in frontier:
-                for v in np.nonzero(adjacency[u])[0]:
-                    if v not in visited:
-                        visited.add(int(v))
-                        dist[source, v] = min(depth, max_dist + 1)
-                        nxt.append(int(v))
-            frontier = nxt
+    adjacency = csr_matrix(bond_order > 0)
+    raw = shortest_path(adjacency, method="D", unweighted=True, directed=False)
+    # raw holds true hop counts (np.inf for disconnected, different-molecule
+    # pairs).  Bucket: exact distances up to max_dist, one shared "far" bucket
+    # for connected pairs beyond it, and the sentinel for disconnected pairs.
+    dist = np.full(raw.shape, max_dist + 1, dtype=np.int64)
+    dist[np.isinf(raw)] = max_dist + 2
+    close = raw <= max_dist
+    dist[close] = raw[close].astype(np.int64)
     return dist
 
 

@@ -6,7 +6,7 @@ defaults:
 model_name: ${hydra:runtime.choices.model}
 
 seed: 0
-max_epochs: 1
+max_epochs: 3
 batch_size: 32
 eval_batch_size: 16
 num_workers: 16
@@ -15,7 +15,7 @@ accumulate_grad_batches: 1
 
 data:
   root: data/flower_new_dataset
-  limit: 100000
+  limit: null
 
 outputs_dir: outputs
 

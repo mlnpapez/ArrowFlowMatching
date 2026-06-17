@@ -141,7 +141,12 @@ class MechDataModule(pl.LightningDataModule):
         self.train_ds: MechStepDataset | None = None
         self.val_ds: MechStepDataset | None = None
         self.test_ds: MechStepDataset | None = None
-        self.collate_fn = hydra.utils.instantiate(cfg.model.collate_fn)
+        # Two instances of the same stateless collate: the train/val loaders skip
+        # the eval-only RDKit fields (canonical products, reactant templates/BE
+        # matrices) consumed solely by ``predict``/``test_step``; the test loader
+        # emits the full set.
+        self.collate_train = hydra.utils.instantiate(cfg.model.collate_fn, eval_mode=False)
+        self.collate_eval = hydra.utils.instantiate(cfg.model.collate_fn, eval_mode=True)
 
     def setup(self, stage: str) -> None:
         root = self.cfg.data.root
@@ -169,7 +174,7 @@ class MechDataModule(pl.LightningDataModule):
         return DataLoader(
             self.train_ds,
             batch_sampler=sampler,
-            collate_fn=self.collate_fn,
+            collate_fn=self.collate_train,
             **_loader_kwargs(self.cfg.num_workers),
         )
 
@@ -178,7 +183,7 @@ class MechDataModule(pl.LightningDataModule):
             self.val_ds,
             batch_size=self.cfg.batch_size,
             shuffle=False,
-            collate_fn=self.collate_fn,
+            collate_fn=self.collate_train,
             **_loader_kwargs(self.cfg.num_workers),
         )
 
@@ -191,6 +196,6 @@ class MechDataModule(pl.LightningDataModule):
         return DataLoader(
             self.test_ds,
             batch_sampler=sampler,
-            collate_fn=self.collate_fn,
+            collate_fn=self.collate_eval,
             **_loader_kwargs(self.cfg.num_workers),
         )
