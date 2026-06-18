@@ -6,7 +6,12 @@ defaults:
   - /model/common@_here_
   - _self_
 
+# Follows Bradshaw et al.'s train_electro.py at github.com/john-bradshaw/electro:
+# 4 GGNN propagation steps (num_time_steps=4), plain Adam at lr 1e-3 with no
+# weight decay.  dim is modernised to 256 (the original ties it to the atom
+# feature length with 100-unit action-selector MLPs).
 lr: 1.0e-3
+weight_decay: 0.0
 
 dim: 256
 ggnn_layers: 4

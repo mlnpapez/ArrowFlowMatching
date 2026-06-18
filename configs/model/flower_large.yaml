@@ -6,6 +6,9 @@ defaults:
   - /model/common@_here_
   - _self_
 
+# Paper-faithful FlowER (Joung et al., Nature 2025) for the flower_new_dataset:
+# architecture and optimizer values follow the authors' settings.py
+# (best_large_hyperparam) at github.com/FongMunHong/FlowER.
 emb_dim: 256
 enc_num_layers: 12
 enc_heads: 32
@@ -16,3 +19,10 @@ rbf_low: 0.0
 rbf_high: 12.0
 rbf_gap: 0.1
 ode_steps: 10
+
+# FlowER optimizer overrides (settings.py): NoamLR warmup 30k, AdamW with
+# beta2=0.998, eps=1e-9, weight_decay=1e-2.
+warmup_steps: 30000
+weight_decay: 1.0e-2
+eps: 1.0e-9
+beta2: 0.998

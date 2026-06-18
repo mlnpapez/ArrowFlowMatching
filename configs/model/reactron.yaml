@@ -6,8 +6,15 @@ defaults:
   - /model/common@_here_
   - _self_
 
+# Follows Chen et al. (arXiv:2503.10197): GRU-MPNN hidden 128 with 3 message-
+# passing iterations, reactivity attention repeated 3 times with 4 heads, and an
+# auxiliary loss weight of 0.5 (1.0 for the first epoch).  Trained with AdamW at
+# lr 1e-4 and weight decay 1e-6.
 dim: 128
 mp_iters: 3
 attn_layers: 3
 heads: 4
 aux_weight: 0.5
+
+lr: 1.0e-4
+weight_decay: 1.0e-6

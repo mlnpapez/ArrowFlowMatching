@@ -6,6 +6,10 @@ defaults:
   - /model/common@_here_
   - _self_
 
+# Architecture and optimizer follow Schwaller et al.'s OpenNMT command at
+# github.com/pschwllr/MolecularTransformer (d_model 256, 4+4 layers, 8 heads,
+# transformer_ff 2048, dropout 0.1, Noam warmup 8000, adam_beta2 0.998, no
+# weight decay).
 vocab_size: 1024
 dim: 256
 heads: 8
@@ -16,3 +20,7 @@ dropout: 0.1
 # Generation cap; products reach ~1140 tokens, so 512 truncated them.
 # KV-cached decoding makes a higher cap cheap (O(L), not O(L^2)).
 max_len: 1536
+
+warmup_steps: 8000
+weight_decay: 0.0
+beta2: 0.998

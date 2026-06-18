@@ -6,8 +6,11 @@ defaults:
   - /model/common@_here_
   - _self_
 
+# Matches ChRIMP Table S2 (arXiv:2512.05722): T5 with d_model 512, d_ff 1024,
+# 6 heads, 4 layers.  ChRIMP generates with max_new_tokens=512 (its supervised
+# search), so the cap is raised to match; EOS still stops short move strings.
 d_model: 512
 d_ff: 1024
 num_heads: 6
 num_layers: 4
-max_new_tokens: 128
+max_new_tokens: 512

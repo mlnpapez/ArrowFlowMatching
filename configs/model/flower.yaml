@@ -6,6 +6,10 @@ defaults:
   - /model/common@_here_
   - _self_
 
+# Reduced-size FlowER variant (faster to train than the paper model); use
+# model=flower_large for the paper-faithful 12-layer / 32-head configuration.
+# RBF range, sigma and the optimizer settings still follow the FlowER authors'
+# settings.py so only the transformer capacity is scaled down.
 emb_dim: 256
 enc_num_layers: 6
 enc_heads: 16
@@ -13,6 +17,14 @@ enc_filter_size: 1024
 dropout: 0.0
 sigma: 0.15
 rbf_low: 0.0
-rbf_high: 8.0
+# rbf_high spans the electron-count range of flower_new_dataset (the FlowER
+# large run uses 12 for this dataset; the paper text's 8 is for original USPTO).
+rbf_high: 12.0
 rbf_gap: 0.1
 ode_steps: 10
+
+# FlowER optimizer overrides (settings.py): see flower_large.yaml.
+warmup_steps: 30000
+weight_decay: 1.0e-2
+eps: 1.0e-9
+beta2: 0.998

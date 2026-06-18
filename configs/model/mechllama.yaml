@@ -6,9 +6,12 @@ defaults:
   - /model/common@_here_
   - _self_
 
+# Matches ChRIMP Table S3 (arXiv:2512.05722): LLaMa with hidden 512,
+# intermediate 512, 4 heads, 6 layers, rope_theta 8192.  ChRIMP generates with
+# max_new_tokens=512, so the cap is raised to match; EOS stops short move strings.
 hidden_size: 512
 intermediate_size: 512
 num_attention_heads: 4
 num_hidden_layers: 6
 rope_theta: 8192.0
-max_new_tokens: 128
+max_new_tokens: 512

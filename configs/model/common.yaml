@@ -1,10 +1,15 @@
 # Shared optimizer and training hyper-parameters included by every model config.
+# Defaults follow the AdamW / HuggingFace convention (beta2=0.999), which matches
+# the from-scratch language models (MechT5, MechLLaMa) and the graph baselines
+# (ELECTRO, Reactron).  The OpenNMT transformer-family models (FlowER, Molecular
+# Transformer, Graph2SMILES) override beta2 to 0.998 in their own configs, per
+# their published settings.
 lr: 3.0e-4
 warmup_steps: 4000
 weight_decay: 1.0e-4
 eps: 1.0e-8
 beta1: 0.9
-beta2: 0.98
+beta2: 0.999
 num_eval_samples: 10
 monitor: val_loss
 patience: 10
