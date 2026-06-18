@@ -56,7 +56,7 @@ def main(cfg: DictConfig) -> None:
         precision="bf16-mixed",
         enable_progress_bar=True,
         logger=False,
-        callbacks=TQDMProgressBar(refresh_rate=10),
+        callbacks=TQDMProgressBar(refresh_rate=100),
     )
     trainer.test(model, dm, ckpt_path=cfg.ckpt_path, weights_only=False)
 

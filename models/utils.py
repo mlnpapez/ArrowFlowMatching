@@ -28,6 +28,7 @@ from chem import (
     mol_from_mapped_smiles,
     pad_stack,
     pad_stack_matrix,
+    represent,
 )
 
 _STOP = -1
@@ -288,18 +289,28 @@ class CollateGraph2SMILES(_Collate):
             bond_order=torch.as_tensor(pad_stack_matrix(bond_order), dtype=torch.float),
             lengths=torch.as_tensor(lengths, dtype=torch.long),
         )
+        # Canonical map-free product strings are the decoder targets. Computing
+        # this RDKit representation here (in the worker) keeps it off the main
+        # process's training critical path; only token encoding stays on main.
+        if not self.eval_mode:
+            out["repr_products"] = [represent(p, self.explicit_h) for _, p, _ in steps]
         return out
 
 
 class CollateMolecularTransformer(_Collate):
-    """Pass-through collate for MolecularTransformer: returns raw SMILES strings.
+    """Collate for MolecularTransformer: precomputes the map-free SMILES strings.
 
-    All tokenisation is deferred to the model's ``training_loss`` / ``predict``
-    methods, keeping this collate stateless (no vocabulary required).
+    The RDKit ``represent`` canonicalisation of source/target SMILES runs here in
+    the worker; only the (cheap) token encoding is deferred to the model methods
+    on the main process, keeping this collate stateless (no vocabulary required).
     """
 
     def __call__(self, steps: list[tuple[str, str, str]]) -> dict:
-        return self._strings(steps)
+        out = self._strings(steps)
+        out["repr_reactants"] = [represent(r) for r, _, _ in steps]
+        if not self.eval_mode:
+            out["repr_products"] = [represent(p) for _, p, _ in steps]
+        return out
 
 
 class CollateMechLM(_Collate):
@@ -312,13 +323,12 @@ class CollateMechLM(_Collate):
 
     def __call__(self, steps: list[tuple[str, str, str]]) -> dict:
         out = self._strings(steps)
-        out["move_strings"] = [
-            encode_moves(
-                extract_changes(
-                    be_matrix_from_smiles(r),
-                    be_matrix_from_smiles(r if r == p else p),
-                )
-            )
-            for r, p, _ in steps
-        ]
+        move_strings = []
+        for r, p, _ in steps:
+            # Parse the reactant BE once; a terminating step (r == p) reuses it
+            # as the product BE instead of re-parsing the same SMILES.
+            rbe = be_matrix_from_smiles(r)
+            pbe = rbe if r == p else be_matrix_from_smiles(p)
+            move_strings.append(encode_moves(extract_changes(rbe, pbe)))
+        out["move_strings"] = move_strings
         return out

@@ -80,9 +80,9 @@ class MolecularTransformer(BaseMechModel):
     def training_loss(self, batch: dict) -> torch.Tensor:
         pad = self.vocab.pad_id
         src = _pad(
-            [self.vocab.encode(represent(r), add_bos_eos=False) or [pad] for r in batch["reactants"]], pad
+            [self.vocab.encode(r, add_bos_eos=False) or [pad] for r in batch["repr_reactants"]], pad
         ).to(self.device)
-        tgt = _pad([self.vocab.encode(represent(p)) for p in batch["products"]], pad).to(self.device)
+        tgt = _pad([self.vocab.encode(p) for p in batch["repr_products"]], pad).to(self.device)
         memory, pad_mask = self._encode(src)
         logp = self.decoder(tgt[:, :-1], memory, pad_mask, tgt[:, :-1] == pad)
         return nn.functional.nll_loss(
@@ -93,7 +93,7 @@ class MolecularTransformer(BaseMechModel):
     def predict(self, batch: dict, num_samples: int) -> list[StepResult]:
         pad = self.vocab.pad_id
         src = _pad(
-            [self.vocab.encode(represent(r), add_bos_eos=False) or [pad] for r in batch["reactants"]], pad
+            [self.vocab.encode(r, add_bos_eos=False) or [pad] for r in batch["repr_reactants"]], pad
         ).to(self.device)
         memory, pad_mask = self._encode(src)
         beam = num_samples

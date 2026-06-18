@@ -135,8 +135,14 @@ class Reactron(BaseMechModel):
     def _bond_logits(self, h: torch.Tensor, dist: torch.Tensor) -> torch.Tensor:
         """Score every atom pair into ``(·, N, N, num_classes)`` bond-change logits.
 
-        Materialises the ``(·, N, N, 3*dim)`` pair tensor for the given batch
-        slice only; callers crop to the real atom count to bound memory.
+        The head's first linear over ``[h_i, h_j, dist_emb]`` is factorised: its
+        weight splits into three ``(dim, dim)`` blocks so the per-atom projections
+        ``h W_iᵀ`` and ``h W_jᵀ`` are computed once on the ``(·, N, dim)`` tensor
+        and broadcast into the pair, and only the distance term touches the full
+        ``(·, N, N, dim)`` grid.  This is algebraically identical to concatenating
+        and projecting the ``(·, N, N, 3*dim)`` pair tensor but avoids
+        materialising it, cutting the projection's cost ≈3×.  Callers still crop
+        to the real atom count to bound memory.
 
         Parameters
         ----------
@@ -150,11 +156,16 @@ class Reactron(BaseMechModel):
         torch.Tensor
             ``(·, N, N, num_classes)`` bond-change logits.
         """
-        b, n, d = h.shape
-        hi = h.unsqueeze(2).expand(b, n, n, d)
-        hj = h.unsqueeze(1).expand(b, n, n, d)
-        pair = torch.cat([hi, hj, self.dist_emb(dist)], dim=-1)
-        return self.bond_head(pair)
+        d = h.shape[-1]
+        first, _, last = self.bond_head
+        w_i, w_j, w_d = first.weight.split(d, dim=1)
+        pre = (
+            (h @ w_i.t()).unsqueeze(2)
+            + (h @ w_j.t()).unsqueeze(1)
+            + (self.dist_emb(dist) @ w_d.t())
+            + first.bias
+        )
+        return last(torch.relu(pre))
 
     def _forward(self, batch: dict) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Encode the batch and return head outputs + node mask.

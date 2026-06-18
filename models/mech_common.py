@@ -123,7 +123,7 @@ class MechLM(BaseMechModel):
         for reactant, product, _ in sample:
             texts.append(reactant)
             rbe = be_matrix_from_smiles(reactant)
-            pbe = be_matrix_from_smiles(reactant if reactant == product else product)
+            pbe = rbe if reactant == product else be_matrix_from_smiles(product)
             texts.append(encode_moves(extract_changes(rbe, pbe)))
         self.vocab = CharVocab.from_texts(texts)
         self._init_hf(len(self.vocab))

@@ -55,7 +55,7 @@ def default_callbacks(monitor: str, patience: int, ckpt_dir: Path) -> list:
     """
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     return [
-        TQDMProgressBar(refresh_rate=100),
+        TQDMProgressBar(refresh_rate=10000),
         ModelCheckpoint(
             dirpath=ckpt_dir,
             filename="best",
@@ -129,28 +129,6 @@ def _composition(smiles: str) -> tuple[Counter, Counter, int] | None:
     return heavy, all_atoms, valence - charge
 
 
-def _conservation_flags(reactant_smiles: str, product_smiles: str) -> tuple[bool, bool, bool]:
-    """Return ``(heavy, proton, electron)`` conservation between two molecules.
-
-    Parameters
-    ----------
-    reactant_smiles : str
-        Atom-mapped reactant SMILES.
-    product_smiles : str
-        Canonical predicted product SMILES.
-
-    Returns
-    -------
-    tuple of bool
-        Heavy-atom, all-atom, and electron conservation flags.
-    """
-    reactant = _composition(reactant_smiles)
-    product = _composition(product_smiles)
-    if reactant is None or product is None:
-        return False, False, False
-    return reactant[0] == product[0], reactant[1] == product[1], reactant[2] == product[2]
-
-
 def _rank_of(ranked: list[str], target: str) -> int:
     """Return the 0-based rank of ``target`` in ``ranked`` (or a large sentinel)."""
     return ranked.index(target) if target in ranked else 10 ** 6
@@ -175,25 +153,45 @@ def compute_metrics(evals: list[StepEval], max_k: int = 10) -> dict:
     ranks = [_rank_of(ev.ranked, ev.gt_product) for ev in evals]
     step_acc = [sum(r < k for r in ranks) / len(ranks) for k in range(1, max_k + 1)]
 
-    pathways: dict[str, list[StepEval]] = {}
-    for ev in evals:
-        pathways.setdefault(ev.seq_idx, []).append(ev)
-    pathway_acc = []
-    for k in range(1, max_k + 1):
-        correct = 0
-        for steps in pathways.values():
-            worst = max(_rank_of(ev.ranked, ev.gt_product) for ev in steps)
-            correct += worst < k
-        pathway_acc.append(correct / len(pathways))
+    # A pathway is correct at k iff its worst (largest-rank) step is within k.
+    # Reuse the per-step ranks computed above instead of re-scanning ``ranked``
+    # ``max_k`` times per pathway.
+    pathway_worst: dict[str, int] = {}
+    for ev, rank in zip(evals, ranks):
+        pathway_worst[ev.seq_idx] = max(pathway_worst.get(ev.seq_idx, -1), rank)
+    worst_ranks = list(pathway_worst.values())
+    pathway_acc = [sum(w < k for w in worst_ranks) / len(worst_ranks) for k in range(1, max_k + 1)]
 
     validity = sum(ev.n_valid / max(ev.n_total, 1) for ev in evals) / len(evals)
+
+    # Conservation: parse each molecule's composition at most once across the
+    # whole split (reactants and products recur heavily within a pathway), and
+    # reuse the reactant composition across all of a step's ranked predictions
+    # instead of re-parsing it per prediction.
+    comp_cache: dict[str, tuple | None] = {}
+
+    def _comp(smiles: str) -> tuple | None:
+        if smiles not in comp_cache:
+            comp_cache[smiles] = _composition(smiles)
+        return comp_cache[smiles]
+
     heavy = proton = electron = 0.0
     for ev in evals:
-        flags = [_conservation_flags(ev.reactant, smi) for smi in ev.ranked]
-        if flags:
-            heavy += sum(f[0] for f in flags) / len(flags)
-            proton += sum(f[1] for f in flags) / len(flags)
-            electron += sum(f[2] for f in flags) / len(flags)
+        if not ev.ranked:
+            continue
+        reactant = _comp(ev.reactant)
+        h = p = e = 0
+        for smiles in ev.ranked:
+            product = _comp(smiles)
+            if reactant is None or product is None:
+                continue
+            h += reactant[0] == product[0]
+            p += reactant[1] == product[1]
+            e += reactant[2] == product[2]
+        m = len(ev.ranked)
+        heavy += h / m
+        proton += p / m
+        electron += e / m
     n = len(evals)
     return {
         "step_accuracy": step_acc,

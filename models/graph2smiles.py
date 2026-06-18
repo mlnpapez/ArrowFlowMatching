@@ -123,8 +123,9 @@ class Graph2SMILES(BaseMechModel):
 
     def training_loss(self, batch: dict) -> torch.Tensor:
         memory, pad_mask = self._encode(batch)
+        # ``repr_products`` are the worker-computed map-free target strings.
         tgt = _pad(
-            [self.vocab.encode(represent(p, self.explicit_h)) for p in batch["products"]],
+            [self.vocab.encode(p) for p in batch["repr_products"]],
             self.vocab.pad_id,
         ).to(self.device)
         logp = self.decoder(tgt[:, :-1], memory, pad_mask, tgt[:, :-1] == self.vocab.pad_id)
