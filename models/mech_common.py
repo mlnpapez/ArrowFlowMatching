@@ -25,7 +25,7 @@ from models.recon import reconstruct
 from models.utils import _pad
 
 _VOCAB_SAMPLE = 20000  #: Number of steps scanned to build the char vocab.
-_EVAL_CHUNK = 16       #: Reactants per generate() call; limits beam×batch KV-cache memory.
+_EVAL_CHUNK = 32       #: Reactants per generate() call; limits beam×batch KV-cache memory.
 
 
 class CharVocab:
@@ -205,6 +205,15 @@ class MechLM(BaseMechModel):
                 num_beams=num_samples,
                 num_return_sequences=num_samples,
                 max_new_tokens=self.max_new_tokens,
+                # Stop each beam group once ``num_beams`` finished hypotheses
+                # exist instead of always running to ``max_new_tokens``: move
+                # strings terminate early (EOS), so the default heuristic
+                # (``early_stopping=False``) wastes most of the decode budget
+                # padding already-complete beams.
+                early_stopping=True,
+                # KV-cache is the default but gradient_checkpointing_enable left
+                # the warning path in play; make the fast decode path explicit.
+                use_cache=True,
                 pad_token_id=self.vocab.pad_id,
                 eos_token_id=self.vocab.eos_id,
             )
@@ -234,7 +243,14 @@ class MechLM(BaseMechModel):
     ) -> tuple[torch.Tensor, torch.Tensor, int]:
         sources = [self.vocab.encode(r) for r in reactants]
         device = next(self.model.parameters()).device
+        limit = self.max_seq_len
         if self.is_decoder_only:
+            # Mirror training truncation: bos + src + sep + (<=max_new_tokens
+            # generated) must stay within the trained window. Feeding the full
+            # ~4000-char reactant runs the prompt past the trained positions
+            # (RoPE degrades, the "exceeded max length" warning fires) and pays a
+            # quadratic prefill on tokens the model never saw during training.
+            sources = [src[: limit - self.max_new_tokens - 2] for src in sources]
             prompts = [[self.vocab.bos_id, *src, self.vocab.sep_id] for src in sources]
             width = max(len(p) for p in prompts)
             input_ids = torch.tensor(
@@ -244,6 +260,10 @@ class MechLM(BaseMechModel):
             )
             attention_mask = (input_ids != self.vocab.pad_id).long()
             return input_ids, attention_mask, width
+        # Mirror training truncation of the encoder source (src[: limit - 1] +
+        # eos): the full reactant would otherwise drive an oversized O(L²) eager
+        # encoder pass on tokens the model never saw at train time.
+        sources = [src[: limit - 1] for src in sources]
         width_src = max(len(src) for src in sources)
         input_ids = torch.tensor(
             [

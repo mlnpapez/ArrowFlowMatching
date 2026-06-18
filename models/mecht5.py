@@ -70,6 +70,7 @@ class MechT5(MechLM):
             pad_token_id=self.vocab.pad_id,
             eos_token_id=self.vocab.eos_id,
             decoder_start_token_id=self.vocab.bos_id,
+            tie_word_embeddings=False,
         )
         self.model = T5ForConditionalGeneration(config)
         # Recompute activations during backward instead of storing them;

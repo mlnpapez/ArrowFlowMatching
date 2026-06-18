@@ -17,7 +17,7 @@ MODELS = [
     "mechllama",
 ]
 
-PARTITION = "amdgpu"
+PARTITION = "amdgpulong"
 CPUS = 32
 MEM = "128000"
 
