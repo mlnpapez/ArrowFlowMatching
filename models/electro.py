@@ -78,7 +78,9 @@ class Electro(BaseMechModel):
         super().__init__(**kwargs)
         self.max_path = max_path
         self.encoder = GGNN(dim, ggnn_layers)
-        self.decoder = nn.GRUCell(dim, dim)
+        # nn.GRU instead of GRUCell: the training path runs the full T-step
+        # sequence in one CUDNN kernel, eliminating T Python dispatch calls.
+        self.decoder = nn.GRU(dim, dim)
         self.start_query = nn.Parameter(torch.randn(dim))
         self.stop_vector = nn.Parameter(torch.randn(dim))
         self.query_proj = nn.Linear(dim, dim)
@@ -121,6 +123,10 @@ class Electro(BaseMechModel):
     def training_loss(self, batch: dict) -> torch.Tensor:
         """Cross-entropy over ground-truth electron paths.
 
+        The loop over time steps is replaced by a single nn.GRU call over the
+        T-step sequence followed by a batched einsum for all pointer logits,
+        reducing Python dispatch from O(T) kernel launches to O(1).
+
         Parameters
         ----------
         batch : dict
@@ -134,23 +140,35 @@ class Electro(BaseMechModel):
         h, node_mask = self._node_embeddings(batch)
         b, n, d = h.shape
         path, path_len = batch["path"], batch["path_len"]
-        state = h.mean(dim=1)
-        query = self.start_query.expand(b, d)
-        stop_index = n
-        loss = h.new_zeros(())
-        count = h.new_zeros(())
-        for t in range(path.size(1)):
-            logp = self._pointer_logits(query, h, node_mask)
-            target = path[:, t].clamp(min=0)
-            target = torch.where(path[:, t] == STOP, torch.full_like(target, stop_index), target)
-            active = (t < path_len).float()
-            loss = loss - (logp.gather(1, target.unsqueeze(1)).squeeze(1) * active).sum()
-            count = count + active.sum()
-            chosen = path[:, t].clamp(min=0)
-            prev_emb = h.gather(1, chosen.view(b, 1, 1).expand(b, 1, d)).squeeze(1)
-            state = self.decoder(prev_emb, state)
-            query = state
-        return loss / count.clamp_min(1.0)
+        T = path.size(1)
+
+        # GRU input at step t is h[path[t-1]]; step 0 uses start_query (no GRU).
+        # Build T-1 inputs for steps 1..T-1.
+        path_idx = path.clamp(min=0)                                        # (B, T)
+        gru_inputs = h.gather(1, path_idx[:, :-1].unsqueeze(-1).expand(b, T - 1, d))
+
+        # Single CUDNN RNN call over all T-1 decoder steps.
+        h0 = h.mean(dim=1).unsqueeze(0)                                     # (1, B, d)
+        decoder_out, _ = self.decoder(gru_inputs.transpose(0, 1), h0)       # (T-1, B, d)
+
+        # Queries: start_query at t=0, GRU output at t=1..T-1.
+        start = self.start_query.expand(b, 1, d)
+        all_queries = torch.cat([start, decoder_out.transpose(0, 1)], dim=1)  # (B, T, d)
+
+        # Compute all T pointer distributions in parallel with einsum.
+        q_proj = self.query_proj(all_queries)                               # (B, T, d)
+        atom_scores = torch.einsum("btd,bnd->btn", q_proj, h)               # (B, T, N)
+        atom_scores = atom_scores.masked_fill(~node_mask.unsqueeze(1), -1e9)
+        stop_scores = (q_proj * self.stop_vector).sum(-1, keepdim=True)     # (B, T, 1)
+        logp = torch.log_softmax(
+            torch.cat([atom_scores, stop_scores], dim=-1), dim=-1
+        )                                                                    # (B, T, N+1)
+
+        target = torch.where(path == STOP, torch.full_like(path_idx, n), path_idx)
+        t_idx = torch.arange(T, device=h.device)
+        active = (t_idx.unsqueeze(0) < path_len.unsqueeze(1)).float()       # (B, T)
+        loss = -(logp.gather(2, target.unsqueeze(-1)).squeeze(-1) * active).sum()
+        return loss / active.sum().clamp_min(1.0)
 
     @torch.no_grad()
     def predict(self, batch: dict, num_samples: int) -> list[StepResult]:
@@ -173,7 +191,7 @@ class Electro(BaseMechModel):
         beam = num_samples
         h_exp = h.repeat_interleave(beam, dim=0)
         mask_exp = node_mask.repeat_interleave(beam, dim=0)
-        state = h_exp.mean(dim=1)
+        state = h_exp.mean(dim=1).unsqueeze(0)                              # (1, B*beam, d)
         query = self.start_query.expand(b * beam, d)
         seqs = [[[] for _ in range(beam)] for _ in range(b)]
         scores = torch.zeros(b, beam, device=h.device)
@@ -204,8 +222,10 @@ class Electro(BaseMechModel):
             finished = finished[flat] | (token_idx.view(-1) == n)
             chosen = token_idx.view(-1).clamp(max=n - 1)
             prev_emb = h_exp.gather(1, chosen.view(b * beam, 1, 1).expand(b * beam, 1, d)).squeeze(1)
-            state = self.decoder(prev_emb, state[flat])
-            query = state
+            # Single-step GRU: (1, B*beam, d) input, (1, B*beam, d) hidden.
+            out, state = self.decoder(prev_emb.unsqueeze(0), state[:, flat])
+            state = state                                                    # (1, B*beam, d)
+            query = out.squeeze(0)                                          # (B*beam, d)
             if finished.all():
                 break
 

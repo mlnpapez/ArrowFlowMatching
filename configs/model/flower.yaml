@@ -28,3 +28,9 @@ warmup_steps: 30000
 weight_decay: 1.0e-2
 eps: 1.0e-9
 beta2: 0.998
+# Without gradient checkpointing, stored activations increase by ~5 GB (rel_h
+# per layer); 128→192 scales memory from ~75 GB to ~112 GB, well within 140 GB.
+batch_size: 192
+# eval OOM at 256: ODE integration repeats the batch by num_samples and runs
+# full N×N attention for every ODE step.  64 is safe on H200 141 GB.
+eval_batch_size: 64

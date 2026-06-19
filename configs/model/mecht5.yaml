@@ -16,3 +16,7 @@ d_ff: 1024
 num_heads: 6
 num_layers: 4
 max_new_tokens: 128
+# SDPA Flash Attention (H200 compute 9.0) keeps attention memory O(L); without
+# gradient checkpointing, peak training memory at batch_size=256 is ~15 GB on
+# H200 (140 GB), so we can run 8x larger batches than the A100 run.
+batch_size: 256

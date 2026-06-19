@@ -184,9 +184,10 @@ class MechDataModule(pl.LightningDataModule):
             )
 
     def train_dataloader(self) -> DataLoader:
+        batch_size = self.cfg.model.get("batch_size", self.cfg.batch_size)
         sampler = BucketBatchSampler(
             self.train_ds.lengths,
-            self.cfg.batch_size,
+            batch_size,
             shuffle=True,
             seed=self.cfg.seed,
         )
@@ -200,7 +201,7 @@ class MechDataModule(pl.LightningDataModule):
     def val_dataloader(self) -> DataLoader:
         return DataLoader(
             self.val_ds,
-            batch_size=self.cfg.batch_size,
+            batch_size=self.cfg.model.get("batch_size", self.cfg.batch_size),
             shuffle=False,
             collate_fn=self.collate_train,
             **_loader_kwargs(self.cfg.num_workers),
@@ -209,7 +210,7 @@ class MechDataModule(pl.LightningDataModule):
     def test_dataloader(self) -> DataLoader:
         sampler = BucketBatchSampler(
             self.test_ds.lengths,
-            self.cfg.eval_batch_size,
+            self.cfg.model.get("eval_batch_size", self.cfg.eval_batch_size),
             shuffle=False,
         )
         return DataLoader(

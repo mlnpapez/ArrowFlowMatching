@@ -1,9 +1,5 @@
 """FlowER: flow matching for electron redistribution (Joung et al., Nature 2025).
 
-Bug fix vs original: gradient checkpointing is applied to each RelAttentionLayer
-in FlowEREncoder.forward().  Without it the (B, H, N, dh, N) relative-attention
-intermediate exhausted 39 GB of GPU memory at batch_size=32 with 6 layers.
-
 https://arxiv.org/pdf/2502.12979
 https://github.com/FongMunHong/FlowER
 
@@ -16,7 +12,6 @@ import math
 import numpy as np
 import torch
 import torch.nn.functional as F
-import torch.utils.checkpoint as ckpt
 from torch import nn
 
 from chem import (
@@ -223,13 +218,7 @@ class FlowEREncoder(nn.Module):
 
         x = self.embed_atoms(atom_ids) if atom_emb is None else atom_emb
         for layer in self.layers:
-            # Gradient checkpointing: recompute activations during backward
-            # instead of storing them, halving peak memory at the cost of
-            # one extra forward pass per layer.
-            if self.training:
-                x = ckpt.checkpoint(layer, x, pad_mask, rel, use_reentrant=False)
-            else:
-                x = layer(x, pad_mask, rel)
+            x = layer(x, pad_mask, rel)
         x = self.norm(x)
 
         diag_scores = torch.matmul(self.q_diag(x), self.k_diag(x).transpose(1, 2)) / math.sqrt(self.dim)

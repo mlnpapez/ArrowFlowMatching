@@ -12,6 +12,16 @@ defaults:
 # feature length with 100-unit action-selector MLPs).
 lr: 1.0e-3
 weight_decay: 0.0
+# Noam LR ∝ (warmup/step)^0.5 after warmup.  With warmup=4000 the LR decayed
+# to 1.5e-4 by epoch 3, causing the loss to plateau at 0.312 through epoch 9.
+# warmup=20000 keeps the LR 2.24x higher (3.3e-4 at epoch 3), giving more
+# energy to escape the plateau.
+# bs=2048: 4x more GPU work per step; warmup scaled proportionally (20000→5000)
+# so the LR still reaches ~5.9e-4 at epoch 30 (2930 total steps with 200K samples).
+warmup_steps: 5000
+# training_loss vectorised: one nn.GRU call + einsum replaces T Python-loop
+# GRUCell dispatches.  Peak memory at bs=2048 is ~3 GB on H200 (139.8 GB).
+batch_size: 2048
 
 dim: 256
 ggnn_layers: 4

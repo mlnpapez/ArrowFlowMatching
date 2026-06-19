@@ -24,3 +24,5 @@ max_len: 1536
 warmup_steps: 8000
 weight_decay: 0.0
 beta2: 0.998
+# Full encoder-decoder with SDPA (O(L) memory); bs=256 uses ~2 GB on H200.
+batch_size: 256

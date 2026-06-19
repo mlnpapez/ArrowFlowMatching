@@ -1,9 +1,5 @@
 """MechLLaMa: a LLaMa decoder that predicts mechanisms as MechSMILES (ChRIMP).
 
-Bug fix vs original: ``self.model.gradient_checkpointing_enable()`` is called in
-``_init_hf``.  Without it the LLaMa SDPA attention OOMed on long sequences
-(``torch.OutOfMemoryError`` in ``sdpa_attention_forward``).
-
 https://arxiv.org/pdf/2512.05722
 https://github.com/schwallergroup/ChRIMP
 
@@ -56,7 +52,7 @@ class MechLlama(MechLM):
         return "mechllama"
 
     def _init_hf(self, vocab_size: int) -> None:
-        """Instantiate the LLaMa backbone and enable gradient checkpointing.
+        """Instantiate the LLaMa backbone with SDPA attention.
 
         Parameters
         ----------
@@ -75,6 +71,3 @@ class MechLlama(MechLM):
         )
         # SDPA gives flash-attention kernels: O(L) memory and faster than eager.
         self.model = LlamaForCausalLM._from_config(config, attn_implementation="sdpa")
-        # Recompute activations during backward instead of storing them;
-        # halves peak memory at the cost of one extra forward pass per layer.
-        self.model.gradient_checkpointing_enable()

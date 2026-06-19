@@ -17,9 +17,10 @@ MODELS = [
     "mechllama",
 ]
 
-PARTITION = "amdgpulong"
-CPUS = 32
+PARTITION = "h200"
+CPUS = 16
 MEM = "128000"
+
 
 def submit(model: str) -> None:
     """Submit a train-then-eval job for ``model``.

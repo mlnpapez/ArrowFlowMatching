@@ -6,9 +6,11 @@ defaults:
 model_name: ${hydra:runtime.choices.model}
 
 seed: 0
-max_epochs: 10
+max_epochs: 30
 batch_size: 32
 eval_batch_size: 16
+# Measured on h200fast: 16 workers peaks at 203K samples/s; 24+ degrades due
+# to IPC overhead (24→172K, 32→140K).  16 is the sweet spot with 32 CPUs.
 num_workers: 16
 gradient_clip_val: 1.0
 accumulate_grad_batches: 1

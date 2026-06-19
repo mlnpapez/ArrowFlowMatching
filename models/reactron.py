@@ -1,10 +1,5 @@
 """Reactron: graph electron-flow model (Chen et al., 2025).
 
-Bug fix vs original: gradient checkpointing is applied to the TransformerEncoder
-(reactive-attention stack).  Without it, the full self-attention over large
-molecule batches caused CUBLAS_STATUS_NOT_INITIALIZED during backward, which
-is the secondary failure mode of a CUDA OOM that corrupts the cuBLAS handle.
-
 https://arxiv.org/pdf/2503.10197
 
 """
@@ -13,7 +8,6 @@ from __future__ import annotations
 
 import numpy as np
 import torch
-import torch.utils.checkpoint as ckpt
 from torch import nn
 
 from chem import (
@@ -123,13 +117,7 @@ class Reactron(BaseMechModel):
         n = batch["atom_index"].size(1)
         node_mask = torch.arange(n, device=lengths.device)[None, :] < lengths[:, None]
         h = self.encoder(batch["atom_index"], batch["atom_scalars"], batch["bond_order"], node_mask)
-        # Gradient checkpointing for the reactive-attention stack prevents
-        # CUBLAS_STATUS_NOT_INITIALIZED which surfaces as a secondary crash
-        # after the forward-pass OOM corrupts the CUDA cuBLAS context.
-        if self.training:
-            h = ckpt.checkpoint(self.attention, h, None, ~node_mask, use_reentrant=False)
-        else:
-            h = self.attention(h, src_key_padding_mask=~node_mask)
+        h = self.attention(h, src_key_padding_mask=~node_mask)
         return h, node_mask
 
     def _bond_logits(self, h: torch.Tensor, dist: torch.Tensor) -> torch.Tensor:

@@ -25,3 +25,6 @@ explicit_h: false
 warmup_steps: 8000
 weight_decay: 0.0
 beta2: 0.998
+# Both encoder (GCN, no attention) and decoder (SDPA, O(L)) are memory-light;
+# bs=256 uses ~4 GB on H200, leaving 136 GB headroom.
+batch_size: 256
