@@ -16,7 +16,9 @@ d_ff: 1024
 num_heads: 6
 num_layers: 4
 max_new_tokens: 128
-# SDPA Flash Attention (H200 compute 9.0) keeps attention memory O(L); without
-# gradient checkpointing, peak training memory at batch_size=256 is ~15 GB on
-# H200 (140 GB), so we can run 8x larger batches than the A100 run.
+# T5's relative-position bias is a dense (B,H,L,L) float tensor passed as
+# attn_mask to SDPA; this forces the O(L²) math backend (not flash attention).
+# At L=2048 and bs=256: 4 enc layers × 256×6×2048²×2 bytes = 51 GiB for
+# attention matrices → OOM.  Gradient checkpointing (enabled in _init_hf)
+# keeps only 1 layer's matrix in memory at once (~13 GiB), fitting bs=256.
 batch_size: 256

@@ -18,6 +18,8 @@ aux_weight: 0.5
 
 lr: 1.0e-4
 weight_decay: 1.0e-6
-# 788K-param MPNN + 3-layer transformer; bs=256 used <500 MB — far below H200
-# budget. bs=1024 still has 4000-step warmup reaching peak before epoch 21.
-batch_size: 1024
+# 788K-param MPNN + 3-layer transformer; bs=1024 OOM-killed by the Linux kernel
+# (128 GB SLURM --mem limit) because 16 DataLoader workers × 2 prefetch =
+# 32 batches of (1024, N_max, N_max) tensors in CPU RAM exceeded 128 GB.
+# bs=256 keeps peak CPU RAM well under the limit.
+batch_size: 256

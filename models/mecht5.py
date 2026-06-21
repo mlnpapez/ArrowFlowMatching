@@ -159,3 +159,7 @@ class MechT5(MechLM):
             tie_word_embeddings=False,
         )
         self.model = T5ForConditionalGeneration(config)
+        # T5 relative-position bias forces SDPA to materialise a dense (B,H,L,L)
+        # attention matrix (O(L²) memory) even on H200.  Gradient checkpointing
+        # reduces the peak from num_layers × B×H×L² to 1 layer at a time.
+        self.model.gradient_checkpointing_enable()
