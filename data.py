@@ -8,8 +8,12 @@ functions in ``models/utils.py`` and is configured per-model via the Hydra
 
 from __future__ import annotations
 
+import hashlib
+import multiprocessing as mp
 import os
+import pickle
 import random
+from typing import Callable
 
 import hydra
 import numpy as np
@@ -74,6 +78,97 @@ def load_split(
         rng = random.Random(seed)
         steps = rng.sample(steps, subsample)
     return MechStepDataset(steps)
+
+
+# ---------------------------------------------------------------------------
+# Featurization cache
+# ---------------------------------------------------------------------------
+
+def _cache_path(root: str, split: str, tag: str, key: tuple) -> str:
+    """Return the on-disk cache file for one (split, collate, slicing) combination."""
+    digest = hashlib.md5(repr(key).encode()).hexdigest()[:12]
+    return os.path.join(root, "cache", f"{split}_{tag}_{digest}.pkl")
+
+
+def _build_cache(
+    steps: list[tuple[str, str, str]],
+    featurize: Callable[[tuple[str, str, str]], dict],
+    cache_path: str,
+    num_workers: int,
+) -> list[dict]:
+    """Featurize all steps once (in parallel) and persist the records to disk.
+
+    The per-step featurisation is deterministic, so it is computed a single time
+    and reloaded on every subsequent epoch and run.  This is what removes the
+    RDKit parse cost — previously paid in the DataLoader workers on every batch
+    of every epoch — from the training hot loop.
+
+    Parameters
+    ----------
+    steps : list of (reactant, product, seq_idx)
+        Raw dataset steps.
+    featurize : callable
+        A ``Collate*.featurize`` method (stateless, picklable).
+    cache_path : str
+        Destination ``.pkl`` file.
+    num_workers : int
+        Worker processes for the one-off featurisation.
+
+    Returns
+    -------
+    list of dict
+        One cacheable record per step.
+    """
+    if os.path.exists(cache_path):
+        with open(cache_path, "rb") as handle:
+            return pickle.load(handle)
+    workers = max(1, int(num_workers))
+    with mp.get_context("fork").Pool(workers) as pool:
+        records = pool.map(featurize, steps, chunksize=512)
+    os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+    tmp = cache_path + ".tmp"
+    with open(tmp, "wb") as handle:
+        pickle.dump(records, handle, protocol=pickle.HIGHEST_PROTOCOL)
+    os.replace(tmp, cache_path)
+    return records
+
+
+class FeaturizedDataset(Dataset):
+    """Dataset of precomputed, cached per-step featurization records.
+
+    Returns the cached record for each step; the cheap per-batch stacking is done
+    by the collate's :meth:`~models.utils._Collate.collate`.
+
+    Parameters
+    ----------
+    steps : list of (reactant, product, seq_idx)
+        Raw dataset steps (already sliced/subsampled).
+    featurize : callable
+        The ``Collate*.featurize`` method to apply.
+    cache_path : str
+        On-disk cache location.
+    num_workers : int
+        Worker processes for the one-off cache build.
+    """
+
+    def __init__(
+        self,
+        steps: list[tuple[str, str, str]],
+        featurize: Callable[[tuple[str, str, str]], dict],
+        cache_path: str,
+        num_workers: int,
+    ):
+        self.lengths = np.array(
+            [len(tokenize_smiles(r)) for r, _, _ in steps], dtype=np.int64
+        )
+        self.steps = steps
+        self.records = _build_cache(steps, featurize, cache_path, num_workers)
+
+    def __len__(self) -> int:
+        return len(self.records)
+
+    def __getitem__(self, idx: int) -> dict:
+        return self.records[idx]
 
 
 # ---------------------------------------------------------------------------
@@ -167,16 +262,23 @@ class MechDataModule(pl.LightningDataModule):
         self.collate_train = hydra.utils.instantiate(cfg.model.collate_fn, eval_mode=False)
         self.collate_eval = hydra.utils.instantiate(cfg.model.collate_fn, eval_mode=True)
 
+    def _featurized(self, split: str, steps: list[tuple[str, str, str]], key: tuple) -> FeaturizedDataset:
+        """Wrap raw steps in a disk-cached, featurized dataset for the warm collate."""
+        tag = type(self.collate_train).__name__ + ("_h" if getattr(self.collate_train, "explicit_h", False) else "")
+        path = _cache_path(self.cfg.data.root, split, tag, (tag, *key))
+        return FeaturizedDataset(steps, self.collate_train.featurize, path, self.cfg.num_workers)
+
     def setup(self, stage: str) -> None:
         root = self.cfg.data.root
         if stage == "fit":
-            self.train_ds = load_split(
-                os.path.join(root, "train.txt"),
-                limit=self.cfg.data.get("limit"),
-                subsample=self.cfg.data.get("subsample"),
-                seed=self.cfg.seed,
-            )
-            self.val_ds = load_split(os.path.join(root, "val.txt"))
+            limit = self.cfg.data.get("limit")
+            subsample = self.cfg.data.get("subsample")
+            train_steps = load_split(
+                os.path.join(root, "train.txt"), limit=limit, subsample=subsample, seed=self.cfg.seed,
+            ).steps
+            val_steps = load_split(os.path.join(root, "val.txt")).steps
+            self.train_ds = self._featurized("train", train_steps, (limit, subsample, self.cfg.seed))
+            self.val_ds = self._featurized("val", val_steps, ())
         if stage == "test":
             self.test_ds = load_split(
                 os.path.join(root, "test.txt"),
@@ -194,7 +296,7 @@ class MechDataModule(pl.LightningDataModule):
         return DataLoader(
             self.train_ds,
             batch_sampler=sampler,
-            collate_fn=self.collate_train,
+            collate_fn=self.collate_train.collate,
             **_loader_kwargs(self.cfg.num_workers),
         )
 
@@ -203,7 +305,7 @@ class MechDataModule(pl.LightningDataModule):
             self.val_ds,
             batch_size=self.cfg.model.get("batch_size", self.cfg.batch_size),
             shuffle=False,
-            collate_fn=self.collate_train,
+            collate_fn=self.collate_train.collate,
             **_loader_kwargs(self.cfg.num_workers),
         )
 

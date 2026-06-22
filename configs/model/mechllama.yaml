@@ -17,6 +17,7 @@ num_attention_heads: 4
 num_hidden_layers: 6
 rope_theta: 8192.0
 max_new_tokens: 128
-# SDPA Flash Attention (H200 compute 9.0); without gradient checkpointing,
-# peak training memory at batch_size=256 is ~13 GB on H200 (140 GB).
-batch_size: 256
+# SDPA Flash Attention (H200 compute 9.0). The atom-level tokenizer cut the O(L)
+# attention/activation footprint ~3.3×, so the per-batch budget doubles from 256
+# to 512 with headroom to spare on the H200 (140 GB).
+batch_size: 512

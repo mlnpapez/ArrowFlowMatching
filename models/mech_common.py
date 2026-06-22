@@ -19,72 +19,78 @@ from chem import (
     mol_from_mapped_smiles,
     parse_moves,
     product_smiles_from_be,
+    tokenize_smiles,
 )
 from models.base import BaseMechModel, StepResult, make_step_result
 from models.recon import reconstruct
 from models.utils import _pad
 
-_VOCAB_SAMPLE = 20000  #: Number of steps scanned to build the char vocab.
+_VOCAB_SAMPLE = 20000  #: Number of steps scanned to build the token vocab.
 _EVAL_CHUNK = 32       #: Reactants per generate() call; limits beam×batch KV-cache memory.
 
 
-class CharVocab:
-    """Character-level vocabulary for mapped SMILES and move strings.
+class MechVocab:
+    """Atom-level vocabulary for mapped SMILES reactants and move strings.
+
+    Replaces the former character-level vocabulary.  Reactants are split with the
+    Schwaller SMILES tokenizer (:func:`chem.tokenize_smiles`), so a whole mapped
+    atom such as ``[C:39]`` is a single token instead of seven characters; this
+    shortens reactant sequences ~3.3× (measured), which cuts the per-step encode
+    cost and — for the eager-attention T5 whose memory grows with ``L²`` —
+    collapses the attention footprint enough to drop gradient checkpointing.
+    Move strings are whitespace-tokenised (``B 12 40 -1`` → four tokens) and
+    reproduced verbatim by :meth:`decode_moves`, so :func:`chem.parse_moves`
+    inverts them unchanged.
 
     Parameters
     ----------
-    chars : list of str
-        Sorted unique content characters.
+    tokens : list of str
+        Sorted unique content tokens.
     """
 
     PAD, BOS, EOS, SEP = "<pad>", "<bos>", "<eos>", "<sep>"
 
-    def __init__(self, chars: list[str]):
-        self.itos = [self.PAD, self.BOS, self.EOS, self.SEP, *chars]
-        self.stoi = {c: i for i, c in enumerate(self.itos)}
+    def __init__(self, tokens: list[str]):
+        self.itos = [self.PAD, self.BOS, self.EOS, self.SEP, *tokens]
+        self.stoi = {t: i for i, t in enumerate(self.itos)}
         self.pad_id, self.bos_id, self.eos_id, self.sep_id = 0, 1, 2, 3
 
     def __len__(self) -> int:
         return len(self.itos)
 
     @classmethod
-    def from_texts(cls, texts) -> "CharVocab":
-        """Build a vocabulary from an iterable of strings."""
-        chars: set[str] = set()
-        for text in texts:
-            chars.update(text)
-        return cls(sorted(chars))
+    def from_steps(cls, reactants, move_strings) -> "MechVocab":
+        """Build a vocabulary from reactant SMILES and move strings."""
+        tokens: set[str] = set()
+        for reactant in reactants:
+            tokens.update(tokenize_smiles(reactant))
+        for moves in move_strings:
+            tokens.update(moves.split())
+        return cls(sorted(tokens))
 
-    def encode(self, text: str) -> list[int]:
-        """Encode a string to character ids (no special tokens).
+    def encode_smiles(self, smiles: str) -> list[int]:
+        """Encode a reactant SMILES to atom-level token ids (no special tokens)."""
+        return [self.stoi[t] for t in tokenize_smiles(smiles) if t in self.stoi]
 
-        Parameters
-        ----------
-        text : str
-            Input string.
+    def encode_moves(self, moves: str) -> list[int]:
+        """Encode a move string to token ids (no special tokens)."""
+        return [self.stoi[t] for t in moves.split() if t in self.stoi]
 
-        Returns
-        -------
-        list of int
-            Character ids for known characters.
-        """
-        return [self.stoi[c] for c in text if c in self.stoi]
-
-    def decode(self, ids: list[int]) -> str:
-        """Decode ids back to a string, dropping special tokens.
+    def decode_moves(self, ids: list[int]) -> str:
+        """Decode ids back to a space-joined move string, dropping special tokens.
 
         Parameters
         ----------
         ids : list of int
-            Character ids.
+            Token ids.
 
         Returns
         -------
         str
-            Decoded string.
+            Decoded move string (whitespace-separated tokens).
         """
         specials = {self.pad_id, self.bos_id, self.eos_id, self.sep_id}
-        return "".join(self.itos[i] for i in ids if i not in specials)
+        return " ".join(self.itos[i] for i in ids if i not in specials)
 
 
 class MechLM(BaseMechModel):
@@ -102,15 +108,16 @@ class MechLM(BaseMechModel):
     """
 
     is_decoder_only: bool = False
-    #: Hard cap on character-level sequence length. Reactants reach ~4000
-    #: chars; this bounds the O(L) (Llama/SDPA) or O(L²) (T5/eager) attention
-    #: cost of outlier batches. Subclasses with flash attention raise it.
-    max_seq_len: int = 1024
+    #: Hard cap on atom-level token sequence length. With the atom-level
+    #: tokenizer the longest reactant is ~1600 tokens, so this cap effectively
+    #: never truncates while still bounding the O(L) (Llama/SDPA) or O(L²)
+    #: (T5/eager) attention cost of any outlier batch.
+    max_seq_len: int = 2048
 
     def __init__(self, max_new_tokens: int = 128, **kwargs):
         super().__init__(**kwargs)
         self.max_new_tokens = max_new_tokens
-        self.vocab: CharVocab | None = None
+        self.vocab: MechVocab | None = None
         self.model = None
 
     @abc.abstractmethod
@@ -119,13 +126,13 @@ class MechLM(BaseMechModel):
 
     def build_vocab(self, steps: list[tuple[str, str, str]]) -> None:
         sample = steps[:_VOCAB_SAMPLE]
-        texts = []
+        reactants, move_strings = [], []
         for reactant, product, _ in sample:
-            texts.append(reactant)
+            reactants.append(reactant)
             rbe = be_matrix_from_smiles(reactant)
             pbe = rbe if reactant == product else be_matrix_from_smiles(product)
-            texts.append(encode_moves(extract_changes(rbe, pbe)))
-        self.vocab = CharVocab.from_texts(texts)
+            move_strings.append(encode_moves(extract_changes(rbe, pbe)))
+        self.vocab = MechVocab.from_steps(reactants, move_strings)
         self._init_hf(len(self.vocab))
 
     def extra_state(self) -> dict:
@@ -139,12 +146,12 @@ class MechLM(BaseMechModel):
         state : dict
             State dict from :meth:`extra_state`.
         """
-        self.vocab = CharVocab(state["vocab_itos"][4:])
+        self.vocab = MechVocab(state["vocab_itos"][4:])
         self._init_hf(len(self.vocab))
 
     def training_loss(self, batch: dict) -> torch.Tensor:
-        sources = [self.vocab.encode(r) for r in batch["reactants"]]
-        targets = [self.vocab.encode(ms) for ms in batch["move_strings"]]
+        sources = [self.vocab.encode_smiles(r) for r in batch["reactants"]]
+        targets = [self.vocab.encode_moves(ms) for ms in batch["move_strings"]]
         limit = self.max_seq_len
         if self.is_decoder_only:
             # Truncate the reactant *source*, never the target: a reactant longer
@@ -226,7 +233,7 @@ class MechLM(BaseMechModel):
                 matrices, scores = [], []
                 for k in range(num_samples):
                     ids = generated[bi, k].tolist()[prompt_width:]
-                    changes = parse_moves(self.vocab.decode(ids))
+                    changes = parse_moves(self.vocab.decode_moves(ids))
                     # Generated move strings can name atom indices outside the
                     # reactant; keep only valid (non-negative, in-range) atoms so
                     # apply_changes never indexes the BE matrix out of bounds.
@@ -244,7 +251,7 @@ class MechLM(BaseMechModel):
     def _generation_inputs(
         self, reactants: list[str]
     ) -> tuple[torch.Tensor, torch.Tensor, int]:
-        sources = [self.vocab.encode(r) for r in reactants]
+        sources = [self.vocab.encode_smiles(r) for r in reactants]
         device = next(self.model.parameters()).device
         limit = self.max_seq_len
         if self.is_decoder_only:

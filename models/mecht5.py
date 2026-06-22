@@ -159,7 +159,12 @@ class MechT5(MechLM):
             tie_word_embeddings=False,
         )
         self.model = T5ForConditionalGeneration(config)
-        # T5 relative-position bias forces SDPA to materialise a dense (B,H,L,L)
-        # attention matrix (O(L²) memory) even on H200.  Gradient checkpointing
-        # reduces the peak from num_layers × B×H×L² to 1 layer at a time.
-        self.model.gradient_checkpointing_enable()
+        # Gradient checkpointing is intentionally NOT enabled.  The dense
+        # (B,H,L,L) relative-position bias still forces SDPA's O(L²) math kernel,
+        # but the atom-level tokenizer cut sequence length ~3.3× (and so the
+        # attention footprint ~11×), which fits the un-checkpointed forward in
+        # H200 memory.  Dropping checkpointing removes the backward-pass
+        # recomputation that made T5 ~2× slower than the Llama decoder.
+        # (torch.compile is not used: the bucketed dynamic shapes trip Inductor's
+        # recompile limit, and the models are data-bound — the featurization cache,
+        # not kernel fusion, is what removes the bottleneck.)

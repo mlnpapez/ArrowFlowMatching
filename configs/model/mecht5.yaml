@@ -16,9 +16,9 @@ d_ff: 1024
 num_heads: 6
 num_layers: 4
 max_new_tokens: 128
-# T5's relative-position bias is a dense (B,H,L,L) float tensor passed as
-# attn_mask to SDPA; this forces the O(L²) math backend (not flash attention).
-# At L=2048 and bs=256: 4 enc layers × 256×6×2048²×2 bytes = 51 GiB for
-# attention matrices → OOM.  Gradient checkpointing (enabled in _init_hf)
-# keeps only 1 layer's matrix in memory at once (~13 GiB), fitting bs=256.
-batch_size: 256
+# T5's relative-position bias still forces SDPA's O(L²) math backend, but the
+# atom-level tokenizer cut sequence length ~3.3× (so the dense (B,H,L,L)
+# attention ~11×), which both lets the un-checkpointed forward fit and lets the
+# per-batch budget double from 256 to 512 on the H200.  The BucketBatchSampler
+# token budget (batch_size × p95-length) shrinks long-molecule batches in step.
+batch_size: 512

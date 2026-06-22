@@ -161,6 +161,53 @@ def be_matrix_from_smiles(smiles: str) -> np.ndarray:
     return be_matrix_from_mol(mol_from_mapped_smiles(smiles))
 
 
+def be_to_sparse(be: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Compress a symmetric BE matrix to its nonzero upper triangle.
+
+    Only the upper triangle (including the lone-pair diagonal) is stored: the
+    matrix is symmetric, so the lower triangle is redundant.  This is the on-disk
+    form of the featurization cache — a dense ``(N, N)`` BE matrix would cost
+    ``O(N²)`` per step (hundreds of GB over the dataset), whereas the bond/lone
+    structure is ``O(N)``.  All BE values (0, ½, 1, 1½, 2, … and integer lone
+    pairs) are exactly representable in float16, so the round-trip is lossless.
+
+    Parameters
+    ----------
+    be : np.ndarray
+        Symmetric ``(N, N)`` BE matrix.
+
+    Returns
+    -------
+    tuple of np.ndarray
+        ``(rows, cols, vals)`` for the nonzero upper-triangular entries.
+    """
+    iu, ju = np.triu_indices(be.shape[0])
+    vals = be[iu, ju]
+    nz = vals != 0.0
+    return iu[nz].astype(np.int16), ju[nz].astype(np.int16), vals[nz].astype(np.float16)
+
+
+def sparse_to_be(n: int, rows: np.ndarray, cols: np.ndarray, vals: np.ndarray) -> np.ndarray:
+    """Rebuild a dense symmetric BE matrix from :func:`be_to_sparse` output.
+
+    Parameters
+    ----------
+    n : int
+        Number of atoms.
+    rows, cols, vals : np.ndarray
+        Nonzero upper-triangular entries.
+
+    Returns
+    -------
+    np.ndarray
+        Dense ``(N, N)`` float64 BE matrix.
+    """
+    be = np.zeros((n, n), dtype=np.float64)
+    be[rows, cols] = vals
+    be[cols, rows] = vals
+    return be
+
+
 def atom_types_from_mol(mol: Chem.Mol) -> np.ndarray:
     """Return per-atom element indices ordered by ``molAtomMapNumber``.
 

@@ -70,4 +70,7 @@ class MechLlama(MechLM):
             eos_token_id=self.vocab.eos_id,
         )
         # SDPA gives flash-attention kernels: O(L) memory and faster than eager.
+        # (torch.compile is not used: Inductor's C++ codegen conflicts with the
+        # cluster's gcc 14.3 headers, and the model is data-bound — the
+        # featurization cache, not kernel fusion, removes the bottleneck.)
         self.model = LlamaForCausalLM._from_config(config, attn_implementation="sdpa")
