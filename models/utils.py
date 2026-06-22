@@ -40,14 +40,23 @@ _DELTA_RANGE = 2  # bond-order changes span [-2, +2]
 # ---------------------------------------------------------------------------
 
 def _loader_kwargs(num_workers: int) -> dict:
-    """Return DataLoader kwargs that maximise feeding throughput.
+    """Return DataLoader kwargs that feed the GPU without exhausting host RAM.
 
-    With ``num_workers > 0`` we keep workers alive across epochs
-    (``persistent_workers=True``) — this avoids paying CPython + numpy
-    re-import cost at every epoch boundary.  ``prefetch_factor=4`` lets each
-    worker queue four batches ahead so the GPU never waits on the CPU side.
-    ``pin_memory`` enables async host→GPU copies.  When ``num_workers == 0``
-    these flags are not valid and are omitted.
+    The RDKit-heavy collates emit large dense ``(B, N, N)`` matrices and, over
+    a run, the worker processes accumulate unreclaimed RDKit/NumPy arena memory.
+    Two settings keep the host footprint bounded:
+
+    * ``persistent_workers=False`` respawns the workers at every epoch boundary,
+      returning their leaked arenas to the OS.  Keeping them alive across epochs
+      (the previous setting) let that memory grow without bound until the SLURM
+      ``--mem`` cap OOM-killed the job mid-run.  The respawn cost is negligible
+      against multi-minute epochs.
+    * ``prefetch_factor=2`` queues two batches per worker instead of four,
+      halving the number of in-flight padded matrices (the largest of which —
+      the longest-molecule batches — dominate peak RAM).
+
+    ``pin_memory`` still enables async host→GPU copies.  When ``num_workers ==
+    0`` the worker-only flags are invalid and are omitted.
 
     Parameters
     ----------
@@ -62,8 +71,8 @@ def _loader_kwargs(num_workers: int) -> dict:
     if int(num_workers) > 0:
         return {
             "num_workers": int(num_workers),
-            "persistent_workers": True,
-            "prefetch_factor": 4,
+            "persistent_workers": False,
+            "prefetch_factor": 2,
             "pin_memory": torch.cuda.is_available(),
         }
     return {

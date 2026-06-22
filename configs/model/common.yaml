@@ -5,7 +5,12 @@
 # Transformer, Graph2SMILES) override beta2 to 0.998 in their own configs, per
 # their published settings.
 lr: 3.0e-4
-warmup_steps: 4000
+# Short warmup: the cosine schedule holds the rate near its peak instead of
+# collapsing it (as Noam's inverse-sqrt did), so the long warmups the baselines
+# used to compensate for that collapse are no longer needed and only delayed
+# convergence. A 1000-step ramp was the fastest-converging setting in the sweep
+# for every from-scratch model; larger models override it.
+warmup_steps: 1000
 weight_decay: 1.0e-4
 eps: 1.0e-8
 beta1: 0.9
@@ -13,3 +18,9 @@ beta2: 0.999
 num_eval_samples: 10
 monitor: val_loss
 patience: 10
+# Linear-warmup + cosine-decay-to-floor schedule. Replaces the Noam inverse-sqrt
+# decay, whose rate collapsed to a small fraction of the peak within a few
+# warmup-lengths and kept falling, under-training the transformers and letting
+# ELECTRO drift late. ``min_lr_ratio`` is the cosine floor as a fraction of lr.
+schedule: cosine
+min_lr_ratio: 0.1

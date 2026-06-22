@@ -403,7 +403,16 @@ def electron_path(changes: Changes) -> list[int] | None:
 
 
 def path_to_changes(path: list[int]) -> Changes:
-    """Invert electron_path: build Changes from an atom path.
+    """Invert electron_path: build full Changes from an atom path.
+
+    The bond deltas are in the same electron units as :func:`extract_changes`
+    and :func:`apply_changes` (i.e. ``+/-2`` per alternating remove/add edge, not
+    ``+/-1`` bond-order steps).  Breaking or forming a bond relocates that bond's
+    pair of electrons, so the per-atom change in bonding electrons is compensated
+    by an equal and opposite lone-pair change; for an alternating chain only the
+    two path endpoints carry a net change.  Emitting these endpoint lone pairs is
+    what makes the reconstructed product BE matrix (and hence the formal charges)
+    correct — without them every non-trivial decoded path is invalid.
 
     Parameters
     ----------
@@ -413,15 +422,19 @@ def path_to_changes(path: list[int]) -> Changes:
     Returns
     -------
     Changes
-        Bond-order changes implied by the alternating path.
+        Bond and lone-pair changes implied by the alternating path.
     """
     bonds: list[tuple[int, int, int]] = []
-    sign = -1
+    bond_sum: dict[int, int] = {}
+    sign = -2
     for a, b in zip(path[:-1], path[1:]):
         i, j = (a, b) if a < b else (b, a)
         bonds.append((i, j, sign))
+        bond_sum[i] = bond_sum.get(i, 0) + sign
+        bond_sum[j] = bond_sum.get(j, 0) + sign
         sign = -sign
-    return Changes(bonds=bonds)
+    lone = [(i, -s) for i, s in bond_sum.items() if s != 0]
+    return Changes(bonds=bonds, lone=lone)
 
 
 def encode_moves(changes: Changes) -> str:

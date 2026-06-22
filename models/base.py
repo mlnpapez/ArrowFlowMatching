@@ -91,6 +91,40 @@ def noam_lambda(step: int, warmup: int) -> float:
     return min(step ** -0.5, step * warmup ** -1.5) * warmup ** 0.5
 
 
+def warmup_cosine(step: int, warmup: int, total: int, min_ratio: float) -> float:
+    """Linear-warmup then cosine-decay learning-rate multiplier.
+
+    Unlike :func:`noam_lambda` (whose inverse-sqrt decay collapses the rate to a
+    small fraction of its peak within a few warmup-lengths and keeps falling),
+    this schedule holds the rate near its peak through the warmup, then decays
+    smoothly to ``min_ratio`` of the peak exactly at the final step.  The slower
+    mid-training decay is what accelerates convergence for the from-scratch
+    transformers, and the fixed floor curbs the late-training divergence seen on
+    ELECTRO.
+
+    Parameters
+    ----------
+    step : int
+        Current optimizer step (1-based).
+    warmup : int
+        Number of linear-warmup steps.
+    total : int
+        Total number of optimizer steps over the whole run.
+    min_ratio : float
+        Final multiplier as a fraction of the peak (the cosine floor).
+
+    Returns
+    -------
+    float
+        Learning-rate multiplier in ``[min_ratio, 1]``.
+    """
+    step = max(step, 1)
+    if step < warmup:
+        return step / warmup
+    progress = min((step - warmup) / max(total - warmup, 1), 1.0)
+    return min_ratio + 0.5 * (1.0 - min_ratio) * (1.0 + math.cos(math.pi * progress))
+
+
 class BaseMechModel(pl.LightningModule, abc.ABC):
     """Abstract LightningModule for all mechanistic step-prediction models.
 
@@ -116,6 +150,11 @@ class BaseMechModel(pl.LightningModule, abc.ABC):
         Metric to monitor for early stopping and checkpointing.
     patience : int
         Early stopping patience in epochs.
+    schedule : str
+        Learning-rate schedule: ``"cosine"`` (linear warmup then cosine decay to
+        ``min_lr_ratio``) or ``"noam"`` (warmup then inverse-sqrt decay).
+    min_lr_ratio : float
+        Cosine-schedule floor as a fraction of the peak learning rate.
     """
 
     def __init__(
@@ -129,6 +168,8 @@ class BaseMechModel(pl.LightningModule, abc.ABC):
         num_eval_samples: int = 10,
         monitor: str = "val_loss",
         patience: int = 10,
+        schedule: str = "cosine",
+        min_lr_ratio: float = 0.1,
         **kwargs
     ):
         super().__init__()
@@ -286,7 +327,7 @@ class BaseMechModel(pl.LightningModule, abc.ABC):
         self.log("test_electron", metrics["electron"], prog_bar=True)
 
     def configure_optimizers(self) -> dict:
-        """Configure AdamW optimizer with Noam learning-rate schedule.
+        """Configure AdamW with the per-step warmup+cosine (or Noam) schedule.
 
         Returns
         -------
@@ -301,10 +342,13 @@ class BaseMechModel(pl.LightningModule, abc.ABC):
             eps=hp.eps,
             weight_decay=hp.weight_decay,
         )
-        scheduler = torch.optim.lr_scheduler.LambdaLR(
-            optimizer,
-            lambda step: noam_lambda(step, hp.warmup_steps),
+        total_steps = int(self.trainer.estimated_stepping_batches)
+        lr_lambda = (
+            (lambda step: warmup_cosine(step, hp.warmup_steps, total_steps, hp.min_lr_ratio))
+            if hp.schedule == "cosine"
+            else (lambda step: noam_lambda(step, hp.warmup_steps))
         )
+        scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
         return {
             "optimizer": optimizer,
             "lr_scheduler": {"scheduler": scheduler, "interval": "step"},

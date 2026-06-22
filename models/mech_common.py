@@ -227,8 +227,11 @@ class MechLM(BaseMechModel):
                 for k in range(num_samples):
                     ids = generated[bi, k].tolist()[prompt_width:]
                     changes = parse_moves(self.vocab.decode(ids))
-                    changes.bonds = [(i, j, d) for i, j, d in changes.bonds if i < size and j < size]
-                    changes.lone = [(i, d) for i, d in changes.lone if i < size]
+                    # Generated move strings can name atom indices outside the
+                    # reactant; keep only valid (non-negative, in-range) atoms so
+                    # apply_changes never indexes the BE matrix out of bounds.
+                    changes.bonds = [(i, j, d) for i, j, d in changes.bonds if 0 <= i < size and 0 <= j < size]
+                    changes.lone = [(i, d) for i, d in changes.lone if 0 <= i < size]
                     matrices.append(apply_changes(reactant_be, changes))
                     scores.append(float(num_samples - k))
                 chunk_mols.append(reactant_mol)

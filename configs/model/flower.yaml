@@ -23,8 +23,14 @@ rbf_high: 12.0
 rbf_gap: 0.1
 ode_steps: 10
 
-# FlowER optimizer overrides (settings.py): see flower_large.yaml.
-warmup_steps: 30000
+# FlowER optimizer overrides (settings.py): see flower_large.yaml.  FlowER's
+# 30000-step Noam warmup is dropped for a shorter cosine warmup: this model
+# already converges, but the probe showed the cosine ramp reaching 0.0023 by
+# step 500 where the long Noam warmup was still at 0.0058, with the same final
+# loss — so the shorter warmup converges faster at no cost.  Kept at 4000 (above
+# the global 1000) since FlowER is the largest model and benefits from a longer
+# ramp than the small from-scratch models.
+warmup_steps: 4000
 weight_decay: 1.0e-2
 eps: 1.0e-9
 beta2: 0.998

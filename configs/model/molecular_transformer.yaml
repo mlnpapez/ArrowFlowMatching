@@ -21,7 +21,12 @@ dropout: 0.1
 # KV-cached decoding makes a higher cap cheap (O(L), not O(L^2)).
 max_len: 1536
 
-warmup_steps: 8000
+# The OpenNMT recipe's lr 3e-4 + Noam warmup 8000 left this model barely out of
+# warmup at step 4000 (probe loss 1.23) and still falling at epoch 30.  The
+# sweep improved monotonically with peak rate: warmup+cosine at 5x (1.5e-3) with
+# a 1000-step warmup cut the 4000-step probe loss from 1.23 to 0.43.
+lr: 1.5e-3
+warmup_steps: 1000
 weight_decay: 0.0
 beta2: 0.998
 # Full encoder-decoder with SDPA (O(L) memory); bs=256 uses ~2 GB on H200.

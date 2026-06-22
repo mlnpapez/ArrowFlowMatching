@@ -22,7 +22,13 @@ dropout: 0.3
 max_len: 1536
 explicit_h: false
 
-warmup_steps: 8000
+# The G2S recipe's lr 3e-4 + Noam warmup 8000 left this model barely out of
+# warmup at step 4000 (probe loss 1.14) and still falling at epoch 30.  As for
+# the Molecular Transformer, the sweep improved monotonically with peak rate:
+# warmup+cosine at 5x (1.5e-3) with a 1000-step warmup cut the 4000-step probe
+# loss from 1.14 to 0.39.
+lr: 1.5e-3
+warmup_steps: 1000
 weight_decay: 0.0
 beta2: 0.998
 # Both encoder (GCN, no attention) and decoder (SDPA, O(L)) are memory-light;
