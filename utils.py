@@ -56,12 +56,19 @@ def default_callbacks(monitor: str, patience: int, ckpt_dir: Path) -> list:
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     return [
         TQDMProgressBar(refresh_rate=10000),
+        # enable_version_counter=False makes the callback overwrite best.ckpt /
+        # last.ckpt every run.  With the default counter a re-run whose directory
+        # already held a best.ckpt wrote best-v1.ckpt instead, leaving the *stale*
+        # best.ckpt in place — and eval.py always loads the fixed name best.ckpt,
+        # so it silently evaluated an earlier run's model (catastrophic once the
+        # MechLM vocab changed char->atom level between runs).
         ModelCheckpoint(
             dirpath=ckpt_dir,
             filename="best",
             monitor=monitor,
             mode="min",
             save_last=True,
+            enable_version_counter=False,
         ),
         EarlyStopping(monitor=monitor, patience=patience, mode="min"),
     ]

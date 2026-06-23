@@ -17,7 +17,7 @@ beta1: 0.9
 beta2: 0.999
 num_eval_samples: 10
 monitor: val_loss
-patience: 10
+patience: 25
 # Linear-warmup + cosine-decay-to-floor schedule. Replaces the Noam inverse-sqrt
 # decay, whose rate collapsed to a small fraction of the peak within a few
 # warmup-lengths and kept falling, under-training the transformers and letting

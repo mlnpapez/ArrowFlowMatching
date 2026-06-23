@@ -6,7 +6,7 @@ defaults:
 model_name: ${hydra:runtime.choices.model}
 
 seed: 0
-max_epochs: 30
+max_epochs: 50
 batch_size: 32
 eval_batch_size: 16
 # Measured on h200fast: 16 workers peaks at 203K samples/s; 24+ degrades due

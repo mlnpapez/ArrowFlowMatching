@@ -145,15 +145,21 @@ class Electro(BaseMechModel):
         # GRU input at step t is h[path[t-1]]; step 0 uses start_query (no GRU).
         # Build T-1 inputs for steps 1..T-1.
         path_idx = path.clamp(min=0)                                        # (B, T)
-        gru_inputs = h.gather(1, path_idx[:, :-1].unsqueeze(-1).expand(b, T - 1, d))
+        start = self.start_query.expand(b, 1, d)                           # (B, 1, d)
 
-        # Single CUDNN RNN call over all T-1 decoder steps.
-        h0 = h.mean(dim=1).unsqueeze(0)                                     # (1, B, d)
-        decoder_out, _ = self.decoder(gru_inputs.transpose(0, 1), h0)       # (T-1, B, d)
-
-        # Queries: start_query at t=0, GRU output at t=1..T-1.
-        start = self.start_query.expand(b, 1, d)
-        all_queries = torch.cat([start, decoder_out.transpose(0, 1)], dim=1)  # (B, T, d)
+        # A batch of only terminating steps (reactant == product) pads to
+        # max_path == 1, so there are zero decoder steps. CUDNN's GRU rejects a
+        # length-0 sequence, so skip it: the lone query is then the start query
+        # and every target is STOP.
+        if T > 1:
+            gru_inputs = h.gather(1, path_idx[:, :-1].unsqueeze(-1).expand(b, T - 1, d))
+            # Single CUDNN RNN call over all T-1 decoder steps.
+            h0 = h.mean(dim=1).unsqueeze(0)                                 # (1, B, d)
+            decoder_out, _ = self.decoder(gru_inputs.transpose(0, 1), h0)   # (T-1, B, d)
+            # Queries: start_query at t=0, GRU output at t=1..T-1.
+            all_queries = torch.cat([start, decoder_out.transpose(0, 1)], dim=1)  # (B, T, d)
+        else:
+            all_queries = start                                            # (B, 1, d)
 
         # Compute all T pointer distributions in parallel with einsum.
         q_proj = self.query_proj(all_queries)                               # (B, T, d)

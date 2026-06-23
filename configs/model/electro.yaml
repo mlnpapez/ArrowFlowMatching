@@ -20,6 +20,12 @@ weight_decay: 0.0
 # 1e-3 is kept and only the warmup is shortened: w1000 cut the probe loss from
 # 0.436 to 0.378.
 warmup_steps: 1000
+# Even with the cosine schedule, val loss still oscillated in a ~0.345-0.376 band
+# for ~100 epochs without settling, because common's 0.1 floor pins the late rate
+# at 1e-4 — high enough to keep bouncing out of the minimum.  Dropping the floor
+# to 0.01 (late rate 1e-5) anneals the oscillation so the run converges into its
+# ~0.345 minimum instead of drifting above it.
+min_lr_ratio: 0.01
 # training_loss vectorised: one nn.GRU call + einsum replaces T Python-loop
 # GRUCell dispatches.  Peak memory at bs=2048 is ~3 GB on H200 (139.8 GB).
 batch_size: 2048

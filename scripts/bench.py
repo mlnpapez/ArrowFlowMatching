@@ -66,7 +66,12 @@ def main() -> None:
     parser.add_argument("--subsample", type=int, default=150000)
     args = parser.parse_args()
 
-    overrides = [f"model={args.model}", f"+data.subsample={args.subsample}", "max_epochs=1000"]
+    # subsample <= 0 means "use the full train set": this both stresses the
+    # real host-memory footprint (the cache forked across workers) and builds the
+    # exact cache the production submit_all runs reuse (matching cache key).
+    overrides = [f"model={args.model}", "max_epochs=1000"]
+    if args.subsample > 0:
+        overrides.append(f"+data.subsample={args.subsample}")
     with initialize(config_path="../configs", version_base=None):
         cfg = compose(config_name="default_train", overrides=overrides)
 

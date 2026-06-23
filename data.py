@@ -95,13 +95,22 @@ def _build_cache(
     featurize: Callable[[tuple[str, str, str]], dict],
     cache_path: str,
     num_workers: int,
-) -> list[dict]:
-    """Featurize all steps once (in parallel) and persist the records to disk.
+) -> tuple[np.ndarray, np.ndarray]:
+    """Featurize all steps once (in parallel) and persist them to disk.
 
     The per-step featurisation is deterministic, so it is computed a single time
     and reloaded on every subsequent epoch and run.  This is what removes the
     RDKit parse cost — previously paid in the DataLoader workers on every batch
     of every epoch — from the training hot loop.
+
+    The records are stored **not** as a Python list of millions of dicts but as a
+    single contiguous ``uint8`` byte blob plus an ``int64`` offsets index (one
+    pickled record per ``offsets[i]:offsets[i+1]`` slice).  A list of ~1.9M dicts
+    forks into the DataLoader workers as ~30 GB of live Python objects, and
+    CPython's per-object refcount writes copy-on-write-duplicate their pages
+    across all 16 workers until the host OOMs (this is what killed Reactron, the
+    largest cache).  Two NumPy arrays carry no per-record Python objects, so the
+    forked workers share the blob's pages read-only with no COW growth.
 
     Parameters
     ----------
@@ -116,21 +125,41 @@ def _build_cache(
 
     Returns
     -------
-    list of dict
-        One cacheable record per step.
+    blob : ndarray of uint8
+        Concatenated pickled records.
+    offsets : ndarray of int64
+        ``len(steps) + 1`` record boundaries into ``blob``.
     """
     if os.path.exists(cache_path):
         with open(cache_path, "rb") as handle:
             return pickle.load(handle)
     workers = max(1, int(num_workers))
     with mp.get_context("fork").Pool(workers) as pool:
-        records = pool.map(featurize, steps, chunksize=512)
+        blobs = pool.map(_pickle_record(featurize), steps, chunksize=512)
+    offsets = np.zeros(len(blobs) + 1, dtype=np.int64)
+    offsets[1:] = np.cumsum([len(b) for b in blobs])
+    blob = np.frombuffer(b"".join(blobs), dtype=np.uint8)
     os.makedirs(os.path.dirname(cache_path), exist_ok=True)
     tmp = cache_path + ".tmp"
     with open(tmp, "wb") as handle:
-        pickle.dump(records, handle, protocol=pickle.HIGHEST_PROTOCOL)
+        pickle.dump((blob, offsets), handle, protocol=pickle.HIGHEST_PROTOCOL)
     os.replace(tmp, cache_path)
-    return records
+    return blob, offsets
+
+
+class _pickle_record:
+    """Picklable ``featurize`` wrapper that serialises each record to bytes.
+
+    Defined at module scope (not a lambda/closure) so ``mp`` fork workers can
+    pickle it; serialising inside the worker keeps the parent's memory flat
+    during the one-off cache build.
+    """
+
+    def __init__(self, featurize: Callable[[tuple[str, str, str]], dict]):
+        self.featurize = featurize
+
+    def __call__(self, step: tuple[str, str, str]) -> bytes:
+        return pickle.dumps(self.featurize(step), protocol=pickle.HIGHEST_PROTOCOL)
 
 
 class FeaturizedDataset(Dataset):
@@ -162,13 +191,13 @@ class FeaturizedDataset(Dataset):
             [len(tokenize_smiles(r)) for r, _, _ in steps], dtype=np.int64
         )
         self.steps = steps
-        self.records = _build_cache(steps, featurize, cache_path, num_workers)
+        self.blob, self.offsets = _build_cache(steps, featurize, cache_path, num_workers)
 
     def __len__(self) -> int:
-        return len(self.records)
+        return len(self.offsets) - 1
 
     def __getitem__(self, idx: int) -> dict:
-        return self.records[idx]
+        return pickle.loads(self.blob[self.offsets[idx] : self.offsets[idx + 1]].tobytes())
 
 
 # ---------------------------------------------------------------------------
@@ -301,10 +330,16 @@ class MechDataModule(pl.LightningDataModule):
         )
 
     def val_dataloader(self) -> DataLoader:
+        batch_size = self.cfg.model.get("batch_size", self.cfg.batch_size)
+        sampler = BucketBatchSampler(
+            self.val_ds.lengths,
+            batch_size,
+            shuffle=False,
+            seed=self.cfg.seed,
+        )
         return DataLoader(
             self.val_ds,
-            batch_size=self.cfg.model.get("batch_size", self.cfg.batch_size),
-            shuffle=False,
+            batch_sampler=sampler,
             collate_fn=self.collate_train.collate,
             **_loader_kwargs(self.cfg.num_workers),
         )

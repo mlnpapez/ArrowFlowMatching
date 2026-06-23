@@ -42,7 +42,7 @@ cd {ROOT}
 source ~/.bashrc
 export PYTHONPATH=.
 export PYTORCH_ALLOC_CONF=expandable_segments:True
-python scripts/bench.py {model} --warmup 50 --measure 150 --subsample 150000
+python scripts/bench.py {model} --warmup 50 --measure 150 --subsample 0
 """
     result = subprocess.run(["sbatch", "--parsable"], input=job, capture_output=True, text=True)
     print(f"{model:24s} -> {result.stdout.strip() or result.stderr.strip()}")

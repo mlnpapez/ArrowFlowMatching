@@ -26,11 +26,22 @@ explicit_h: false
 # warmup at step 4000 (probe loss 1.14) and still falling at epoch 30.  As for
 # the Molecular Transformer, the sweep improved monotonically with peak rate:
 # warmup+cosine at 5x (1.5e-3) with a 1000-step warmup cut the 4000-step probe
-# loss from 1.14 to 0.39.
-lr: 1.5e-3
+# loss from 1.14 to 0.39.  The bs 256→1024 bump (below) is paired with the
+# square-root LR rule (1.5e-3 → 3.0e-3) to hold the per-update noise scale, so
+# convergence is preserved while throughput rises.
+lr: 3.0e-3
 warmup_steps: 1000
-weight_decay: 0.0
+# The G2S recipe uses no weight decay, but at lr 3e-3 this model overfits: val
+# loss bottomed at ~0.021 (epoch ~18) and then climbed monotonically to ~0.077
+# while train loss kept falling — a textbook divergence that dropout 0.3 alone
+# did not curb (the graph encoder, absent in the otherwise-similar Molecular
+# Transformer which does not overfit, is the memoriser).  A 1e-3 AdamW decay
+# regularises the encoder so training can push the minimum below 0.021 instead of
+# diverging past it.
+weight_decay: 1.0e-3
 beta2: 0.998
-# Both encoder (GCN, no attention) and decoder (SDPA, O(L)) are memory-light;
-# bs=256 uses ~4 GB on H200, leaving 136 GB headroom.
-batch_size: 256
+# Both encoder (GCN, no attention) and decoder (SDPA, O(L)) are memory-light, so
+# bs=256 left the H200 at ~14 GB / 27% util — badly starved.  bs=1024 fills the
+# GPU (still well under 140 GB) and amortises the per-step launch overhead that
+# dominated this small model.
+batch_size: 1024
