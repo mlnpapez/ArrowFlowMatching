@@ -47,6 +47,7 @@ from chem import (
     pad_stack_matrix,
     represent,
     sparse_to_be,
+    tokenize_smiles,
 )
 
 _STOP = -1
@@ -400,4 +401,10 @@ class CollateMechLM(_Collate):
     def collate(self, records: list[dict]) -> dict:
         out = self._strings(records)
         out["move_strings"] = [r["move_string"] for r in records]
+        # Tokenise the reactant SMILES here (in the DataLoader workers) rather than
+        # in the model's training_loss on the main process: the regex tokenizer ran
+        # synchronously before every forward, stalling the GPU.  Running it in the
+        # collate overlaps it with GPU compute via the workers' prefetch.  The split
+        # is vocabulary-free, so the model only does cheap stoi lookups.
+        out["reactant_tokens"] = [tokenize_smiles(r["reactant"]) for r in records]
         return out

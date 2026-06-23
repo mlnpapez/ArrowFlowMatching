@@ -66,18 +66,28 @@ class MechStepDataset(Dataset):
         return self.steps[idx]
 
 
+def load_steps(
+    path: str,
+    limit: int | None = None,
+    subsample: int | None = None,
+    seed: int = 0,
+) -> list[tuple[str, str, str]]:
+    """Read a split's raw steps, optionally truncated or subsampled."""
+    steps = read_steps(path, limit=limit)
+    if subsample is not None and subsample < len(steps):
+        rng = random.Random(seed)
+        steps = rng.sample(steps, subsample)
+    return steps
+
+
 def load_split(
     path: str,
     limit: int | None = None,
     subsample: int | None = None,
     seed: int = 0,
 ) -> MechStepDataset:
-    """Load a dataset split, optionally truncated or subsampled."""
-    steps = read_steps(path, limit=limit)
-    if subsample is not None and subsample < len(steps):
-        rng = random.Random(seed)
-        steps = rng.sample(steps, subsample)
-    return MechStepDataset(steps)
+    """Load a dataset split as a length-indexed dataset (used by the test loader)."""
+    return MechStepDataset(load_steps(path, limit=limit, subsample=subsample, seed=seed))
 
 
 # ---------------------------------------------------------------------------
@@ -147,6 +157,34 @@ def _build_cache(
     return blob, offsets
 
 
+def _cached_lengths(steps: list[tuple[str, str, str]], cache_path: str) -> np.ndarray:
+    """Return the reactant token lengths, caching them next to the blob cache.
+
+    The reactant tokenisation is deterministic per split/slicing, so the
+    ``BucketBatchSampler``'s length array is computed once and reloaded on every
+    subsequent run instead of re-tokenising ~2M reactants at every startup.
+
+    Parameters
+    ----------
+    steps : list of (reactant, product, seq_idx)
+        Raw dataset steps.
+    cache_path : str
+        The blob cache path; the length sidecar lives beside it.
+
+    Returns
+    -------
+    ndarray of int64
+        Reactant token length per step.
+    """
+    lengths_path = cache_path + ".lengths.npy"
+    if os.path.exists(lengths_path):
+        return np.load(lengths_path)
+    lengths = np.array([len(tokenize_smiles(r)) for r, _, _ in steps], dtype=np.int64)
+    os.makedirs(os.path.dirname(lengths_path), exist_ok=True)
+    np.save(lengths_path, lengths)
+    return lengths
+
+
 class _pickle_record:
     """Picklable ``featurize`` wrapper that serialises each record to bytes.
 
@@ -187,10 +225,8 @@ class FeaturizedDataset(Dataset):
         cache_path: str,
         num_workers: int,
     ):
-        self.lengths = np.array(
-            [len(tokenize_smiles(r)) for r, _, _ in steps], dtype=np.int64
-        )
         self.steps = steps
+        self.lengths = _cached_lengths(steps, cache_path)
         self.blob, self.offsets = _build_cache(steps, featurize, cache_path, num_workers)
 
     def __len__(self) -> int:
@@ -302,10 +338,10 @@ class MechDataModule(pl.LightningDataModule):
         if stage == "fit":
             limit = self.cfg.data.get("limit")
             subsample = self.cfg.data.get("subsample")
-            train_steps = load_split(
+            train_steps = load_steps(
                 os.path.join(root, "train.txt"), limit=limit, subsample=subsample, seed=self.cfg.seed,
-            ).steps
-            val_steps = load_split(os.path.join(root, "val.txt")).steps
+            )
+            val_steps = load_steps(os.path.join(root, "val.txt"))
             self.train_ds = self._featurized("train", train_steps, (limit, subsample, self.cfg.seed))
             self.val_ds = self._featurized("val", val_steps, ())
         if stage == "test":

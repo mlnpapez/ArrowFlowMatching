@@ -126,11 +126,15 @@ class Reactron(BaseMechModel):
         The head's first linear over ``[h_i, h_j, dist_emb]`` is factorised: its
         weight splits into three ``(dim, dim)`` blocks so the per-atom projections
         ``h W_iᵀ`` and ``h W_jᵀ`` are computed once on the ``(·, N, dim)`` tensor
-        and broadcast into the pair, and only the distance term touches the full
-        ``(·, N, N, dim)`` grid.  This is algebraically identical to concatenating
-        and projecting the ``(·, N, N, 3*dim)`` pair tensor but avoids
-        materialising it, cutting the projection's cost ≈3×.  Callers still crop
-        to the real atom count to bound memory.
+        and broadcast into the pair.  The distance term ``dist_emb(dist) W_dᵀ`` is
+        collapsed onto the ``_MAX_DIST_BUCKET`` distinct buckets: the
+        ``(buckets, dim)`` projection table ``dist_emb.weight W_dᵀ`` is formed once
+        and gathered by ``dist``, so the full ``(·, N, N, dim)`` embedding grid and
+        its matmul are never materialised — only the gathered pre-activation grid
+        is.  This is algebraically identical to concatenating and projecting the
+        ``(·, N, N, 3*dim)`` pair tensor but avoids materialising it, cutting both
+        the projection's cost ≈3× and the bond-head's peak memory.  Callers still
+        crop to the real atom count to bound memory.
 
         Parameters
         ----------
@@ -147,10 +151,11 @@ class Reactron(BaseMechModel):
         d = h.shape[-1]
         first, _, last = self.bond_head
         w_i, w_j, w_d = first.weight.split(d, dim=1)
+        dist_proj = self.dist_emb.weight @ w_d.t()
         pre = (
             (h @ w_i.t()).unsqueeze(2)
             + (h @ w_j.t()).unsqueeze(1)
-            + (self.dist_emb(dist) @ w_d.t())
+            + dist_proj[dist]
             + first.bias
         )
         return last(torch.relu(pre))

@@ -11,8 +11,11 @@ defaults:
 # strings are short, so 128 character tokens cover the distribution and EOS
 # stops generation earlier still; ChRIMP's 512 cap is for its longer multi-step
 # supervised search and only inflates beam-search decode time here.
+# intermediate_size 512->1088 scales the MLP to reach ~20M params, matching the
+# largest model (MechT5, 19.7M); the ChRIMP Table S3 hidden/heads/layers are kept
+# so only the feed-forward width grows. SDPA flash attention keeps memory O(L).
 hidden_size: 512
-intermediate_size: 512
+intermediate_size: 1088
 num_attention_heads: 4
 num_hidden_layers: 6
 rope_theta: 8192.0

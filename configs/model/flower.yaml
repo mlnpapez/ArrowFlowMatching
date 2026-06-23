@@ -10,10 +10,15 @@ defaults:
 # model=flower_large for the paper-faithful 12-layer / 32-head configuration.
 # RBF range, sigma and the optimizer settings still follow the FlowER authors'
 # settings.py so only the transformer capacity is scaled down.
-emb_dim: 256
+# Scaled to ~20.6M params to match the largest model (MechT5): emb_dim 256->512
+# and filter 1024->2048 quadruple capacity (per-layer ~ 4*dim^2 + 2*dim*ff).
+# This doubles the O(B*N^2*dim) relative-attention footprint, so batch_size is
+# halved below to stay within memory; the wider matmuls also raise H200 occupancy
+# on what was the most launch-bound model.
+emb_dim: 512
 enc_num_layers: 6
 enc_heads: 16
-enc_filter_size: 1024
+enc_filter_size: 2048
 dropout: 0.0
 sigma: 0.15
 rbf_low: 0.0
@@ -34,9 +39,10 @@ warmup_steps: 4000
 weight_decay: 1.0e-2
 eps: 1.0e-9
 beta2: 0.998
-# Without gradient checkpointing, stored activations increase by ~5 GB (rel_h
-# per layer); 128→192 scales memory from ~75 GB to ~112 GB, well within 140 GB.
-batch_size: 192
-# eval OOM at 256: ODE integration repeats the batch by num_samples and runs
-# full N×N attention for every ODE step.  64 is safe on H200 141 GB.
-eval_batch_size: 64
+# emb_dim 256->512 doubles the O(B*N^2*dim) relative-attention activations, so
+# the bs=192 that filled ~112 GB at dim 256 is halved to 96 to hold the same
+# footprint (~112 GB) on the H200's 141 GB.
+batch_size: 96
+# eval OOM at 256 even at dim 256 (ODE integration repeats the batch by
+# num_samples and runs full N×N attention per ODE step); halved with the width.
+eval_batch_size: 32

@@ -23,6 +23,7 @@ from models.recon import canonicalize
 from models.utils import _pad
 
 _EVAL_CHUNK = 64  #: inputs per cached beam-search call; bounds the KV-cache footprint
+_VOCAB_SAMPLE = 50000  #: steps scanned to build the SMILES vocab (the token alphabet saturates long before this, so a sample replaces the multi-minute RDKit pass over all ~2M steps at startup)
 
 
 class GraphEncoder(nn.Module):
@@ -102,7 +103,7 @@ class Graph2SMILES(BaseMechModel):
 
     def build_vocab(self, steps: list[tuple[str, str, str]]) -> None:
         texts = []
-        for reactant, product, _ in steps:
+        for reactant, product, _ in steps[:_VOCAB_SAMPLE]:
             texts.append(represent(reactant, self.explicit_h))
             texts.append(represent(product, self.explicit_h))
         self.vocab = SmilesVocab.from_smiles_iter(t for t in texts if t)

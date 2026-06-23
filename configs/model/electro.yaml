@@ -30,6 +30,11 @@ min_lr_ratio: 0.01
 # GRUCell dispatches.  Peak memory at bs=2048 is ~3 GB on H200 (139.8 GB).
 batch_size: 2048
 
-dim: 256
+# Scaled to ~19.7M params to match the largest model (MechT5): the GGNN shares
+# one message+GRU cell across all propagation steps, so only the width — not
+# ggnn_layers — grows the parameter count; dim=1180 (14*dim^2 dominant terms)
+# lands at 19.6M. The decoder/encoder are O(dim^2) so the per-step compute rises
+# but electro's epoch was the fastest by far (0:43), leaving ample headroom.
+dim: 1180
 ggnn_layers: 4
 max_path: 10

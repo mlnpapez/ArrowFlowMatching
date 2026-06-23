@@ -9,10 +9,14 @@ defaults:
 # Follows Chen et al. (arXiv:2503.10197): GRU-MPNN hidden 128 with 3 message-
 # passing iterations, reactivity attention repeated 3 times with 4 heads, and an
 # auxiliary loss weight of 0.5 (1.0 for the first epoch).
-dim: 128
+# Scaled to ~19.4M params to match the largest model (MechT5). The MPNN shares
+# one message+GRU cell across iterations (mp_iters adds no params), so capacity
+# is added through the reactive-attention stack: dim 128->384 with 10 attention
+# layers reaches 19.4M.
+dim: 384
 mp_iters: 3
-attn_layers: 3
-heads: 4
+attn_layers: 10
+heads: 8
 aux_weight: 0.5
 
 # The paper's lr 1e-4 left the loss crawling (0.042->0.031 over 6 epochs). The
@@ -20,8 +24,10 @@ aux_weight: 0.5
 # warmup+cosine schedule cut the 4000-step probe loss from 0.058 to 0.038.
 lr: 5.0e-4
 weight_decay: 1.0e-6
-# 788K-param MPNN + 3-layer transformer; bs=1024 OOM-killed by the Linux kernel
-# (128 GB SLURM --mem limit) because 16 DataLoader workers × 2 prefetch =
-# 32 batches of (1024, N_max, N_max) tensors in CPU RAM exceeded 128 GB.
-# bs=256 keeps peak CPU RAM well under the limit.
-batch_size: 256
+# The pairwise bond head materialises a (B, N, N, dim) pre-activation grid; with
+# dim=384 a full bs=256 batch of high-atom molecules (N~370) needs several
+# ~27 GB grids and OOM-killed the H200 (job 11087383). The token-length budget in
+# BucketBatchSampler bounds B*L, not B*N^2*dim, so it cannot catch this — the cap
+# is on batch_size directly. bs=96 keeps the worst-case grids (~10 GB each) well
+# within 141 GB even for the largest molecules.
+batch_size: 96

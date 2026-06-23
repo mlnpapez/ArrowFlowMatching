@@ -68,9 +68,13 @@ class MechVocab:
             tokens.update(moves.split())
         return cls(sorted(tokens))
 
+    def encode_tokens(self, tokens: list[str]) -> list[int]:
+        """Map pre-split atom-level tokens to ids (no special tokens)."""
+        return [self.stoi[t] for t in tokens if t in self.stoi]
+
     def encode_smiles(self, smiles: str) -> list[int]:
         """Encode a reactant SMILES to atom-level token ids (no special tokens)."""
-        return [self.stoi[t] for t in tokenize_smiles(smiles) if t in self.stoi]
+        return self.encode_tokens(tokenize_smiles(smiles))
 
     def encode_moves(self, moves: str) -> list[int]:
         """Encode a move string to token ids (no special tokens)."""
@@ -150,7 +154,7 @@ class MechLM(BaseMechModel):
         self._init_hf(len(self.vocab))
 
     def training_loss(self, batch: dict) -> torch.Tensor:
-        sources = [self.vocab.encode_smiles(r) for r in batch["reactants"]]
+        sources = [self.vocab.encode_tokens(t) for t in batch["reactant_tokens"]]
         targets = [self.vocab.encode_moves(ms) for ms in batch["move_strings"]]
         limit = self.max_seq_len
         if self.is_decoder_only:

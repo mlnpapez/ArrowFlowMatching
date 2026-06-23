@@ -10,12 +10,17 @@ defaults:
 # github.com/pschwllr/MolecularTransformer (d_model 256, 4+4 layers, 8 heads,
 # transformer_ff 2048, dropout 0.1, Noam warmup 8000, adam_beta2 0.998, no
 # weight decay).
+# Scaled to ~19.7M params to match the largest model (MechT5): 4->6 encoder and
+# 4->6 decoder layers with d_ff 2048->2304 (the embeddings are tiny for the ~40-
+# token SMILES vocab, so capacity must come from depth/width). SDPA keeps
+# attention memory O(L), so the deeper stack still leaves the bs=1024 batch with
+# headroom on the H200.
 vocab_size: 1024
 dim: 256
 heads: 8
-enc_layers: 4
-dec_layers: 4
-d_ff: 2048
+enc_layers: 6
+dec_layers: 6
+d_ff: 2304
 dropout: 0.1
 # Generation cap; products reach ~1140 tokens, so 512 truncated them.
 # KV-cached decoding makes a higher cap cheap (O(L), not O(L^2)).
