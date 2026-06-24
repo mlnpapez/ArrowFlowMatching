@@ -30,4 +30,11 @@ weight_decay: 1.0e-6
 # BucketBatchSampler bounds B*L, not B*N^2*dim, so it cannot catch this — the cap
 # is on batch_size directly. bs=96 keeps the worst-case grids (~10 GB each) well
 # within 141 GB even for the largest molecules.
+#
+# Reactron used to be catastrophic — ~0.9 it/s, ~6 h/epoch — because that grid
+# ran eager, every broadcast/gather/ReLU a separate memory-bound kernel.
+# ``torch.compile`` (in reactron.py) fuses them: a 2026-06-23 benchmark measured
+# bs=96 jump from 86 to 2500 samples/s (29x) -> ~13 min/epoch, under the 15-min
+# target.  bs=96 also benchmarked fastest (vs 48 and 192), so it is unchanged.
 batch_size: 96
+budget_size: 96

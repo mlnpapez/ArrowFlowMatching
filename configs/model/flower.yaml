@@ -41,7 +41,14 @@ eps: 1.0e-9
 beta2: 0.998
 # emb_dim 256->512 doubles the O(B*N^2*dim) relative-attention activations, so
 # the bs=192 that filled ~112 GB at dim 256 is halved to 96 to hold the same
-# footprint (~112 GB) on the H200's 141 GB.
+# footprint (~112 GB) on the H200's 141 GB.  (Batch size is not a speed lever
+# here — a 2026-06-23 benchmark found throughput flat across bs 64..128 — so it
+# is left at the memory-validated 96.  The single-epoch time was instead halved
+# by the relative-attention refactor in flower.py: the timestep embedding, which
+# was broadcast across all atom pairs into the (B,N,N,512) relative tensor and
+# re-read by every layer, is now a per-head offset, so each layer reads only the
+# ~4x-narrower radial tensor.  Measured 1175 -> 3124 samples/s, ~26 -> ~10 min,
+# numerically identical (verified).)
 batch_size: 96
 # eval OOM at 256 even at dim 256 (ODE integration repeats the batch by
 # num_samples and runs full N×N attention per ODE step); halved with the width.

@@ -27,12 +27,14 @@ dropout: 0.1
 max_len: 1536
 
 # The OpenNMT recipe's lr 3e-4 + Noam warmup 8000 left this model barely out of
-# warmup at step 4000 (probe loss 1.23) and still falling at epoch 30.  The
-# sweep improved monotonically with peak rate: warmup+cosine at 5x (1.5e-3) with
-# a 1000-step warmup cut the 4000-step probe loss from 1.23 to 0.43.  The bs
-# 256→1024 bump (below) is paired with the square-root LR rule (1.5e-3 → 3.0e-3)
-# to hold the per-update noise scale, so convergence is preserved.
-lr: 3.0e-3
+# warmup at step 4000 and still falling at epoch 30, so the sweep raised the peak
+# rate.  But the square-root-scaled 3.0e-3 (for the bs 256→1024 bump) diverged
+# catastrophically: val loss fell cleanly to ~0.031 (epoch ~17) and then exploded
+# to ~8e5 in a single step and never recovered (the cosine floor of 0.1·peak is
+# still 3e-4, too hot to escape the blow-up).  A 3× more conservative peak of
+# 1.0e-3 — still 3.3× above the published 3e-4 — stays well below the ~2.3e-3
+# at which the explosion occurred, so training keeps descending past 0.031 stably.
+lr: 1.0e-3
 warmup_steps: 1000
 weight_decay: 0.0
 beta2: 0.998

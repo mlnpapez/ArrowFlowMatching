@@ -95,28 +95,50 @@ class Reactron(BaseMechModel):
         self.lone_head = nn.Sequential(nn.Linear(dim, dim), nn.ReLU(), nn.Linear(dim, _NUM_CLASSES))
         self.source_head = nn.Linear(dim, 1)
         self.sink_head = nn.Linear(dim, 1)
+        # The bond head materialises a dense (B, N, N, dim) pre-activation grid;
+        # in eager mode its broadcasts, distance gather and ReLU each launch a
+        # separate memory-bound kernel over that grid, which dominated the step
+        # time (one epoch ran for hours).  Compiling the training forward fuses
+        # them — mirroring FlowER.  Only the **tensor-only** ``_forward_t`` is
+        # wrapped (not ``_forward``, which carries the batch dict): dynamo guards
+        # on ``len(batch['products'])`` and would recompile on every distinct
+        # batch size, thrashing the recompile limit.  ``dynamic=True`` marks the
+        # tensor shapes dynamic so the BucketBatchSampler's many molecule sizes
+        # share one kernel.  Wrapping a method (not a submodule) leaves the
+        # checkpoint state-dict keys unchanged; ``predict`` keeps its eager path.
+        self._forward_t = torch.compile(self._forward_t, dynamic=True)
 
     @property
     def model_name(self) -> str:
         return "reactron"
 
-    def _encode(self, batch: dict) -> tuple[torch.Tensor, torch.Tensor]:
-        """Encode a batch into contextual atom embeddings + node mask.
+    def _encode(
+        self,
+        atom_index: torch.Tensor,
+        atom_scalars: torch.Tensor,
+        bond_order: torch.Tensor,
+        lengths: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Encode graph tensors into contextual atom embeddings + node mask.
+
+        Takes explicit tensors (not the batch dict) so the compiled
+        :meth:`_forward_t` traces a pure-tensor graph with no Python-object guards.
 
         Parameters
         ----------
-        batch : dict
-            Collated on-device batch.
+        atom_index, atom_scalars, bond_order : torch.Tensor
+            Collated graph tensors.
+        lengths : torch.Tensor
+            ``(B,)`` true atom counts.
 
         Returns
         -------
         tuple
             ``(h, node_mask)`` with ``h`` of shape ``(B, N, dim)``.
         """
-        lengths = batch["lengths"]
-        n = batch["atom_index"].size(1)
+        n = atom_index.size(1)
         node_mask = torch.arange(n, device=lengths.device)[None, :] < lengths[:, None]
-        h = self.encoder(batch["atom_index"], batch["atom_scalars"], batch["bond_order"], node_mask)
+        h = self.encoder(atom_index, atom_scalars, bond_order, node_mask)
         h = self.attention(h, src_key_padding_mask=~node_mask)
         return h, node_mask
 
@@ -161,7 +183,7 @@ class Reactron(BaseMechModel):
         return last(torch.relu(pre))
 
     def _forward(self, batch: dict) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Encode the batch and return head outputs + node mask.
+        """Unpack the batch dict and dispatch to the compiled tensor core.
 
         Parameters
         ----------
@@ -173,8 +195,34 @@ class Reactron(BaseMechModel):
         tuple
             ``(bond_logits, lone_logits, source_logit, sink_logit, node_mask)``
         """
-        h, node_mask = self._encode(batch)
-        bond_logits = self._bond_logits(h, batch["dist"])
+        return self._forward_t(
+            batch["atom_index"], batch["atom_scalars"], batch["bond_order"], batch["dist"], batch["lengths"]
+        )
+
+    def _forward_t(
+        self,
+        atom_index: torch.Tensor,
+        atom_scalars: torch.Tensor,
+        bond_order: torch.Tensor,
+        dist: torch.Tensor,
+        lengths: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Tensor-only forward (the ``torch.compile`` target).
+
+        Parameters
+        ----------
+        atom_index, atom_scalars, bond_order, dist : torch.Tensor
+            Collated graph tensors.
+        lengths : torch.Tensor
+            ``(B,)`` true atom counts.
+
+        Returns
+        -------
+        tuple
+            ``(bond_logits, lone_logits, source_logit, sink_logit, node_mask)``
+        """
+        h, node_mask = self._encode(atom_index, atom_scalars, bond_order, lengths)
+        bond_logits = self._bond_logits(h, dist)
         lone_logits = self.lone_head(h)
         return bond_logits, lone_logits, self.source_head(h).squeeze(-1), self.sink_head(h).squeeze(-1), node_mask
 
@@ -224,7 +272,9 @@ class Reactron(BaseMechModel):
         list of StepResult
             One result per step.
         """
-        h, _ = self._encode(batch)
+        h, _ = self._encode(
+            batch["atom_index"], batch["atom_scalars"], batch["bond_order"], batch["lengths"]
+        )
         lone_logits = self.lone_head(h)
         reactant_mols = batch["reactant_mols"]
         reactant_be = batch["reactant_be"]

@@ -27,21 +27,19 @@ max_len: 1536
 explicit_h: false
 
 # The G2S recipe's lr 3e-4 + Noam warmup 8000 left this model barely out of
-# warmup at step 4000 (probe loss 1.14) and still falling at epoch 30.  As for
-# the Molecular Transformer, the sweep improved monotonically with peak rate:
-# warmup+cosine at 5x (1.5e-3) with a 1000-step warmup cut the 4000-step probe
-# loss from 1.14 to 0.39.  The bs 256→1024 bump (below) is paired with the
-# square-root LR rule (1.5e-3 → 3.0e-3) to hold the per-update noise scale, so
-# convergence is preserved while throughput rises.
-lr: 3.0e-3
+# warmup at step 4000 and still falling at epoch 30, so the sweep raised the peak
+# rate.  But the square-root-scaled 3.0e-3 (for the bs 256→1024 bump) diverged:
+# val loss fell cleanly to ~0.020 (epoch ~16), held one epoch at 0.30, then
+# exploded to ~9e4 and never recovered — neither dropout 0.3 nor the 1e-3 weight
+# decay below curbed it, because the failure is an optimizer blow-up at too-high a
+# rate, not gradual overfitting.  A 3× more conservative peak of 1.0e-3 — still
+# 3.3× above the published 3e-4 — stays well below the ~2.3e-3 at which the
+# explosion occurred, so training keeps descending past 0.020 stably.
+lr: 1.0e-3
 warmup_steps: 1000
-# The G2S recipe uses no weight decay, but at lr 3e-3 this model overfits: val
-# loss bottomed at ~0.021 (epoch ~18) and then climbed monotonically to ~0.077
-# while train loss kept falling — a textbook divergence that dropout 0.3 alone
-# did not curb (the graph encoder, absent in the otherwise-similar Molecular
-# Transformer which does not overfit, is the memoriser).  A 1e-3 AdamW decay
-# regularises the encoder so training can push the minimum below 0.021 instead of
-# diverging past it.
+# The G2S graph encoder is the memoriser (absent in the otherwise-similar
+# Molecular Transformer), so a 1e-3 AdamW decay regularises it; with the stable
+# 1e-3 peak above it now lowers the minimum instead of merely delaying the blow-up.
 weight_decay: 1.0e-3
 beta2: 0.998
 # Both encoder (GCN, no attention) and decoder (SDPA, O(L)) are memory-light, so

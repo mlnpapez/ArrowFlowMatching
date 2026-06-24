@@ -114,8 +114,18 @@ class RelAttentionLayer(nn.Module):
         self.ff = nn.Sequential(nn.Linear(dim, d_ff), nn.GELU(), nn.Dropout(dropout), nn.Linear(d_ff, dim))
         self.dropout = nn.Dropout(dropout)
 
-    def forward(self, x: torch.Tensor, pad_mask: torch.Tensor, rel: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, x: torch.Tensor, pad_mask: torch.Tensor, rbf_pad: torch.Tensor, time_hd: torch.Tensor
+    ) -> torch.Tensor:
         """Apply pre-norm relative self-attention and feed-forward to ``x``.
+
+        The additive relative bias ``bd = (q+w)·cat([rbf, time])`` is computed as
+        two terms.  The radial term depends on the atom pair, so it is contracted
+        against ``rbf_pad`` — only the heads spanned by the radial block.  The
+        timestep term is identical for every key, so it reduces to a per-(head,
+        query) offset broadcast across keys, computed in O(B·N·dim) instead of
+        being materialised into the O(B·N²·dim) grid.  Their sum is exactly the
+        bias the concatenated relative tensor would have produced.
 
         Parameters
         ----------
@@ -123,8 +133,11 @@ class RelAttentionLayer(nn.Module):
             ``(B, N, dim)`` node features.
         pad_mask : torch.Tensor
             ``(B, 1, N)`` boolean mask, ``True`` where keys are padding.
-        rel : torch.Tensor
-            ``(B, N, N, dim)`` relative-position embedding.
+        rbf_pad : torch.Tensor
+            ``(B, N, N, rbf_heads*dh)`` radial relative tensor, zero-padded to a
+            whole number of heads.
+        time_hd : torch.Tensor
+            ``(B, heads, dh)`` per-head timestep vector (zero on the radial dims).
         """
         b, n, d = x.shape
         h, dh = self.heads, self.dim_per_head
@@ -137,12 +150,17 @@ class RelAttentionLayer(nn.Module):
         q = q / math.sqrt(dh)
         u = self.u.view(1, h, 1, dh)
         w = self.w.view(1, h, 1, dh)
-        # Relative-position term as an additive attention bias; the content term
-        # (q+u)·kᵀ is left to scaled_dot_product_attention with scale=1 (q is
-        # already scaled), which fuses softmax and the value matmul into one
-        # memory-efficient kernel instead of materialising the score matrix.
-        rel_h = rel.view(b, n, n, h, dh).permute(0, 3, 1, 4, 2)
-        bd = torch.matmul((q + w).unsqueeze(-2), rel_h).squeeze(-2)
+        qw = q + w
+        # Timestep term: constant across keys -> per-(head, query) offset.
+        bd_time = (qw * time_hd.unsqueeze(2)).sum(-1)
+        # Radial term: contracted only over the heads the radial block spans.
+        rbf_heads = rbf_pad.shape[-1] // dh
+        rbf_h = rbf_pad.view(b, n, n, rbf_heads, dh).permute(0, 3, 1, 4, 2)
+        bd_rbf = torch.matmul(qw[:, :rbf_heads].unsqueeze(-2), rbf_h).squeeze(-2)
+        bd = F.pad(bd_rbf, (0, 0, 0, 0, 0, h - rbf_heads)) + bd_time.unsqueeze(-1)
+        # The content term (q+u)·kᵀ is left to scaled_dot_product_attention with
+        # scale=1 (q is already scaled), which fuses softmax and the value matmul
+        # into one memory-efficient kernel instead of materialising the scores.
         bias = bd.masked_fill(pad_mask.unsqueeze(1), float("-inf"))
         context = F.scaled_dot_product_attention(q + u, k, v, attn_mask=bias, scale=1.0)
         context = context.transpose(1, 2).contiguous().view(b, n, d)
@@ -164,6 +182,8 @@ class FlowEREncoder(nn.Module):
     def __init__(self, dim, layers, heads, d_ff, dropout, rbf_low, rbf_high, rbf_gap):
         super().__init__()
         self.dim = dim
+        self.heads = heads
+        self.dim_per_head = dim // heads
         self.atom_embedding = nn.Embedding(len(ELEM_LIST), dim, padding_idx=0)
         self.rbf = RBFExpansion(rbf_low, rbf_high, rbf_gap)
         self.time_dim = dim - self.rbf.dim
@@ -207,18 +227,28 @@ class FlowEREncoder(nn.Module):
             ``(B, N, N)`` predicted ΔBE (symmetric, zero-summed).
         """
         b, n = atom_ids.shape
+        dh = self.dim_per_head
         node_mask = torch.arange(n, device=lengths.device)[None, :] < lengths[:, None]
         pad_mask = ~node_mask.unsqueeze(1)
         matrix_mask = ~(node_mask.unsqueeze(1) & node_mask.unsqueeze(2))
 
+        # The relative bias is ``cat([rbf, time])``: the radial term ``rbf`` varies
+        # per atom pair, but the timestep term is identical for every pair.  Rather
+        # than broadcast ``time`` into the O(B·N²·dim) grid and re-read it in every
+        # layer, keep ``rbf`` as the only pairwise tensor (zero-padded to a whole
+        # number of heads) and hand the layers a per-head ``time`` vector laid into
+        # the dims after the radial block — algebraically identical, but each layer
+        # reads only the ~4×-narrower ``rbf_pad`` instead of the full relative grid.
         time = self.time_embed(timestep_embedding(timestep, self.time_dim))
-        time = time.view(b, 1, 1, self.time_dim).expand(b, n, n, self.time_dim)
         rbf = self.rbf_proj(self.rbf(matrix, matrix_mask))
-        rel = torch.cat([rbf, time], dim=-1)
+        rbf_dim = rbf.shape[-1]
+        rbf_heads = -(-rbf_dim // dh)
+        rbf_pad = F.pad(rbf, (0, rbf_heads * dh - rbf_dim))
+        time_hd = F.pad(time, (rbf_dim, 0)).view(b, self.heads, dh)
 
         x = self.embed_atoms(atom_ids) if atom_emb is None else atom_emb
         for layer in self.layers:
-            x = layer(x, pad_mask, rel)
+            x = layer(x, pad_mask, rbf_pad, time_hd)
         x = self.norm(x)
 
         diag_scores = torch.matmul(self.q_diag(x), self.k_diag(x).transpose(1, 2)) / math.sqrt(self.dim)
@@ -227,7 +257,12 @@ class FlowEREncoder(nn.Module):
         diag = self.diag_out(diag_context).squeeze(-1)
 
         off = torch.matmul(self.q_off(x), self.k_off(x).transpose(1, 2)) / math.sqrt(self.dim)
-        off = off + self.rel_out(rel).squeeze(-1)
+        # rel_out(cat([rbf, time])) split the same way: the radial part is pairwise,
+        # the timestep part a per-batch scalar broadcast across all pairs.
+        w_ro = self.rel_out.weight
+        rbf_term = F.linear(rbf, w_ro[:, :rbf_dim]).squeeze(-1)
+        time_term = (F.linear(time, w_ro[:, rbf_dim:]) + self.rel_out.bias).view(b, 1, 1)
+        off = off + rbf_term + time_term
         out = torch.diagonal_scatter(off, diag, dim1=-2, dim2=-1)
         out = out.masked_fill(matrix_mask, 0.0)
         out = _zero_center(out, (~matrix_mask).float())

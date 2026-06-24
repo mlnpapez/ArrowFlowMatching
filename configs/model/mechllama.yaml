@@ -20,6 +20,11 @@ num_attention_heads: 4
 num_hidden_layers: 6
 rope_theta: 8192.0
 max_new_tokens: 128
+# Val loss descends cleanly to ~0.0635 then drifts back up to ~0.066 over the last
+# epochs while train loss keeps falling — mild late overfitting.  Raising AdamW
+# weight decay from the 1e-4 default to 1e-2 (the value FlowER uses) regularises
+# the from-scratch decoder so the minimum is held instead of drifting past it.
+weight_decay: 1.0e-2
 # SDPA Flash Attention (H200 compute 9.0). The atom-level tokenizer cut the O(L)
 # attention/activation footprint ~3.3×, so the per-batch budget doubles from 256
 # to 512 with headroom to spare on the H200 (140 GB).
