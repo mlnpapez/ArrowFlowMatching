@@ -63,7 +63,7 @@ def main(cfg: DictConfig) -> None:
     )
 
     trainer = pl.Trainer(
-        max_epochs=cfg.max_epochs,
+        max_epochs=cfg.model.get("max_epochs", cfg.max_epochs),
         accelerator="gpu",
         devices=1,
         precision="bf16-mixed",

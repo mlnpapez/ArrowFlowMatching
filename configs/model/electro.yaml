@@ -30,6 +30,15 @@ min_lr_ratio: 0.01
 # GRUCell dispatches.  Peak memory at bs=2048 is ~3 GB on H200 (139.8 GB).
 batch_size: 2048
 
+# Horizon experiment (max_epochs 120) backfired and was reverted to the global
+# 50-epoch schedule.  Stretching the cosine over 120 epochs keeps the rate hotter
+# at every comparable epoch, and electro is rate-sensitive, so the early descent
+# destabilised (val spiked to ~2.3 at epoch 30, vs 0.85 in the 50-epoch run) and
+# the best val reached only 0.538 — worse than the 50-epoch run's clean 0.438.
+# The 50-epoch cosine is electro's proven best.  Note the loss/accuracy gap: val
+# 0.438 vs 0.538 both yield Top-1 ~0.51, so the ceiling here is exact path-match
+# difficulty, not the optimiser — LR/horizon tuning has no remaining headroom.
+
 # Scaled to ~19.7M params to match the largest model (MechT5): the GGNN shares
 # one message+GRU cell across all propagation steps, so only the width — not
 # ggnn_layers — grows the parameter count; dim=1180 (14*dim^2 dominant terms)

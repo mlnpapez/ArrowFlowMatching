@@ -16,6 +16,20 @@ d_ff: 1024
 num_heads: 6
 num_layers: 4
 max_new_tokens: 128
+
+# MechT5 is the worst model (Top-1 0.380): its val loss plateaus hard at ~0.36
+# from epoch ~34, even though its sibling MechLLaMa — same task, same CollateMechLM
+# move-string target, same ~20M budget — reaches val 0.059.  The plateau is NOT a
+# too-low peak rate: raising the peak to 6e-4 (with warmup 2000) made it strictly
+# worse — the descent slowed and the best val rose to 0.493 (Top-1 collapsed to
+# 0.155).  At 3e-4 the run descends smoothly with no instability and simply
+# converges into a basin, so the 6x gap to MechLLaMa is the encoder-decoder split
+# (4+4 layers) under-using the budget vs the 6-layer decoder-only sibling — a
+# capacity-allocation limit the optimiser cannot move.  Reverted the peak to the
+# common 3e-4 and warmup to 1000; the only retained change is the cosine floor
+# 0.1->0.01 (late rate 3e-6), the one low-risk lever to settle the flat 0.36 tail
+# a little deeper rather than leaving it pinned by common's 3e-5 floor.
+min_lr_ratio: 0.01
 # T5's relative-position bias still forces SDPA's O(L²) math backend, but the
 # atom-level tokenizer cut sequence length ~3.3× (so the dense (B,H,L,L)
 # attention ~11×), which both lets the un-checkpointed forward fit and lets the

@@ -20,11 +20,15 @@ num_attention_heads: 4
 num_hidden_layers: 6
 rope_theta: 8192.0
 max_new_tokens: 128
-# Val loss descends cleanly to ~0.0635 then drifts back up to ~0.066 over the last
-# epochs while train loss keeps falling — mild late overfitting.  Raising AdamW
-# weight decay from the 1e-4 default to 1e-2 (the value FlowER uses) regularises
-# the from-scratch decoder so the minimum is held instead of drifting past it.
-weight_decay: 1.0e-2
+# Val loss descends cleanly to ~0.0589 (epoch ~24) then drifts back up to ~0.068
+# over the last epochs while train loss keeps falling — late overfitting that the
+# earlier 1e-2 weight decay slowed but did not stop.  Push the regularisation
+# further: raise AdamW decay 1e-2 -> 2e-2, and drop the cosine floor from common's
+# 0.1 to 0.01 so the late rate (3e-6) anneals the tail instead of leaving it hot
+# enough to keep climbing out of the 0.0589 minimum.  (best.ckpt already captures
+# that minimum, so this aims to deepen it, not just stop the drift.)
+weight_decay: 2.0e-2
+min_lr_ratio: 0.01
 # SDPA Flash Attention (H200 compute 9.0). The atom-level tokenizer cut the O(L)
 # attention/activation footprint ~3.3×, so the per-batch budget doubles from 256
 # to 512 with headroom to spare on the H200 (140 GB).

@@ -32,11 +32,20 @@ explicit_h: false
 # val loss fell cleanly to ~0.020 (epoch ~16), held one epoch at 0.30, then
 # exploded to ~9e4 and never recovered — neither dropout 0.3 nor the 1e-3 weight
 # decay below curbed it, because the failure is an optimizer blow-up at too-high a
-# rate, not gradual overfitting.  A 3× more conservative peak of 1.0e-3 — still
-# 3.3× above the published 3e-4 — stays well below the ~2.3e-3 at which the
-# explosion occurred, so training keeps descending past 0.020 stably.
-lr: 1.0e-3
-warmup_steps: 1000
+# rate, not gradual overfitting.
+# At 1.0e-3 it no longer explodes but the val loss *oscillates* violently the whole
+# run (0.027 .. 0.15, no settling) and reaches only Top-1 0.584 — whereas the
+# near-identical Molecular Transformer (same 1e-3 peak, but no graph encoder)
+# descends smoothly to 0.006 / Top-1 0.847.  The graph encoder makes 1e-3 too hot
+# here.  Halving the peak to 5e-4 + dropping the cosine floor to 0.01 already
+# helped (min val 0.027->0.021, Top-1 0.584->0.648), and the descent monotonically
+# improves as the rate comes down — but a mid-run spike remains (val jumps to
+# ~0.061 near epoch 40).  Push one notch further: peak 5e-4->4e-4 to damp the
+# residual oscillation, and lengthen the warmup 1000->2000 so the graph encoder
+# ramps in more gently, edging toward the smooth shape of the good models.
+lr: 4.0e-4
+warmup_steps: 2000
+min_lr_ratio: 0.01
 # The G2S graph encoder is the memoriser (absent in the otherwise-similar
 # Molecular Transformer), so a 1e-3 AdamW decay regularises it; with the stable
 # 1e-3 peak above it now lowers the minimum instead of merely delaying the blow-up.

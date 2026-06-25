@@ -17,12 +17,26 @@ dim: 384
 mp_iters: 3
 attn_layers: 10
 heads: 8
-aux_weight: 0.5
+# Auxiliary source/sink BCE losses are down-weighted from 0.5 to 0.25.  Reactron's
+# Top-1 is exact-match over the whole bond+lone-pair change grid, while its loss is
+# per-element cross-entropy plus aux_weight*(source+sink); the val loss is already
+# fully converged (flat ~0.030 from epoch ~10) yet Top-1 sits at 0.588, so the gap
+# is exact-match difficulty, not under-optimisation — pushing the peak rate 5e-4->
+# 7e-4 confirmed this (val 0.0291->0.0296, Top-1 unchanged at 0.588).  The one
+# remaining lever that targets the Top-1 objective is the loss balance: halving the
+# aux weight shifts gradient onto the bond/lone-pair change prediction that the
+# exact-match metric actually scores, while the source/sink heads still provide
+# enough electron-flow signal at 0.25.
+aux_weight: 0.25
 
-# The paper's lr 1e-4 left the loss crawling (0.042->0.031 over 6 epochs). The
+# The paper's lr 1e-4 left the loss crawling (0.042->0.031 over 6 epochs).  The
 # schedule sweep improved monotonically with peak rate up to 5x; 5e-4 with the
-# warmup+cosine schedule cut the 4000-step probe loss from 0.058 to 0.038.
+# warmup+cosine schedule cut the 4000-step probe loss from 0.058 to 0.038 and is
+# kept (7e-4 gave no gain — see the aux_weight note above).  The cosine floor is
+# dropped from common's 0.1 to 0.02 so the late rate (1e-5) anneals the run into
+# the minimum instead of bouncing in the band.
 lr: 5.0e-4
+min_lr_ratio: 0.02
 weight_decay: 1.0e-6
 # The pairwise bond head materialises a (B, N, N, dim) pre-activation grid; with
 # dim=384 a full bs=256 batch of high-atom molecules (N~370) needs several
