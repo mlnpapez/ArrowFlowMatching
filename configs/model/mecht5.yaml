@@ -6,29 +6,35 @@ defaults:
   - /model/common@_here_
   - _self_
 
-# Matches ChRIMP Table S2 (arXiv:2512.05722): T5 with d_model 512, d_ff 1024,
-# 6 heads, 4 layers.  Elementary-step move strings are short, so 128 character
-# tokens cover the distribution and EOS stops generation earlier still; ChRIMP's
-# 512 cap is for its longer multi-step supervised search and only inflates
-# beam-search decode time here.
+# Base width from ChRIMP Table S2 (arXiv:2512.05722): d_model 512, d_ff 1024.
+# Elementary-step move strings are short, so 128 character tokens cover the
+# distribution and EOS stops generation earlier still; ChRIMP's 512 cap is for its
+# longer multi-step supervised search and only inflates beam-search decode time.
 d_model: 512
 d_ff: 1024
 num_heads: 6
-num_layers: 4
 max_new_tokens: 128
 
-# MechT5 is the worst model (Top-1 0.380): its val loss plateaus hard at ~0.36
-# from epoch ~34, even though its sibling MechLLaMa — same task, same CollateMechLM
-# move-string target, same ~20M budget — reaches val 0.059.  The plateau is NOT a
-# too-low peak rate: raising the peak to 6e-4 (with warmup 2000) made it strictly
-# worse — the descent slowed and the best val rose to 0.493 (Top-1 collapsed to
-# 0.155).  At 3e-4 the run descends smoothly with no instability and simply
-# converges into a basin, so the 6x gap to MechLLaMa is the encoder-decoder split
-# (4+4 layers) under-using the budget vs the 6-layer decoder-only sibling — a
-# capacity-allocation limit the optimiser cannot move.  Reverted the peak to the
-# common 3e-4 and warmup to 1000; the only retained change is the cosine floor
-# 0.1->0.01 (late rate 3e-6), the one low-risk lever to settle the flat 0.36 tail
-# a little deeper rather than leaving it pinned by common's 3e-5 floor.
+# Capacity reallocation (was a symmetric 4-encoder / 4-decoder split).  MechT5
+# plateaus at val ~0.36 (Top-1 0.380->0.409) while its sibling MechLLaMa — same
+# task, same CollateMechLM move-string target, same ~20M budget — reaches val
+# 0.059 with a 6-layer decoder-only stack.  Optimiser sweeps confirmed the gap is
+# NOT under-optimisation: raising the peak to 6e-4 made it strictly worse (val
+# 0.493, Top-1 0.155), and at 3e-4 it descends smoothly into a basin.  The gap is
+# capacity allocation — half the layers (the encoder) never generate, leaving only
+# 4 decoder layers vs MechLLaMa's 6.  Match the winning decoder depth: 3 encoder +
+# 6 decoder layers.  The two extra decoder layers are funded by trimming the
+# attention head dim d_kv 64->48 (inner dim 384->288, the least-critical lever —
+# the bottleneck is generation depth, not attention width); a lean 3-layer encoder
+# still reads the reactants (MechLLaMa reads its prompt with causal attention and
+# wins with no separate encoder at all).  Net ~20.2M, in the model band.
+num_layers: 3            # encoder
+num_decoder_layers: 6    # decoder — matches MechLLaMa's depth
+d_kv: 48
+
+# Optimiser: common 3e-4 peak + warmup 1000 (6e-4/warmup 2000 regressed it).  The
+# one retained schedule change is the cosine floor 0.1->0.01 (late rate 3e-6), to
+# settle the tail deeper than common's 3e-5 floor would allow.
 min_lr_ratio: 0.01
 # T5's relative-position bias still forces SDPA's O(L²) math backend, but the
 # atom-level tokenizer cut sequence length ~3.3× (so the dense (B,H,L,L)

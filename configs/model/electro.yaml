@@ -45,5 +45,12 @@ batch_size: 2048
 # lands at 19.6M. The decoder/encoder are O(dim^2) so the per-step compute rises
 # but electro's epoch was the fastest by far (0:43), leaving ample headroom.
 dim: 1180
-ggnn_layers: 4
+# Top-1 is exact path-match, so the pointer decoder must select every atom on the
+# electron path correctly — its choices are only as good as the node embeddings the
+# GGNN produces.  Because the GGNN reuses one message+GRU cell across propagation
+# steps, depth costs no parameters, so doubling it 4->8 lets each atom integrate a
+# wider graph neighbourhood (electron paths reach across the molecule) before the
+# pointer scores it — more structural context for the exact-match decision for
+# free, with epoch time (0:43, the fastest model) leaving ample headroom.
+ggnn_layers: 8
 max_path: 10

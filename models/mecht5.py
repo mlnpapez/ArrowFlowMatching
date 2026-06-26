@@ -109,8 +109,11 @@ class MechT5(MechLM):
 
     Parameters
     ----------
-    d_model, d_ff, num_heads, num_layers : int
-        T5 architecture hyperparameters.
+    d_model, d_ff, num_heads, d_kv : int
+        T5 width hyperparameters (``num_heads * d_kv`` is the attention inner dim).
+    num_layers, num_decoder_layers : int
+        Encoder and decoder depth.  Splitting them lets the budget be shifted onto
+        the decoder, where generation happens, mirroring the decoder-only sibling.
     max_new_tokens : int
         Maximum number of generated move-string tokens.
     """
@@ -125,7 +128,9 @@ class MechT5(MechLM):
         d_model: int = 512,
         d_ff: int = 1024,
         num_heads: int = 6,
+        d_kv: int = 64,
         num_layers: int = 4,
+        num_decoder_layers: int = 4,
         max_new_tokens: int = 128,
         **kwargs,
     ):
@@ -133,7 +138,9 @@ class MechT5(MechLM):
         self._d_model = d_model
         self._d_ff = d_ff
         self._num_heads = num_heads
+        self._d_kv = d_kv
         self._num_layers = num_layers
+        self._num_decoder_layers = num_decoder_layers
 
     @property
     def model_name(self) -> str:
@@ -151,7 +158,9 @@ class MechT5(MechLM):
             d_model=self._d_model,
             d_ff=self._d_ff,
             num_heads=self._num_heads,
+            d_kv=self._d_kv,
             num_layers=self._num_layers,
+            num_decoder_layers=self._num_decoder_layers,
             vocab_size=vocab_size,
             pad_token_id=self.vocab.pad_id,
             eos_token_id=self.vocab.eos_id,
