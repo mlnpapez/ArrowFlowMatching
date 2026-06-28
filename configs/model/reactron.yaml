@@ -15,26 +15,26 @@ defaults:
 # layers reaches 19.4M.
 dim: 384
 # Top-1 is exact-match over the whole bond+lone-pair grid, so every per-atom pair
-# must be scored correctly at once.  Doubling message-passing depth 3->6 (free,
-# shared cell) to feed the heads richer atom embeddings did nothing — Top-1
-# 0.591->0.584 against an already fully-converged val (flat ~0.021).  Together with
-# the failed lr (5e-4->7e-4) and aux-weight sweeps, this confirms reactron is at
-# its exact-match-grid ceiling: the per-element CE loss is tiny but the joint grid
-# match is saturated, so no representation/optimiser lever moves it.  Reverted to
-# the proven best 3-iteration config (default).
+# must be scored correctly at once.  The earlier representation/optimiser sweeps
+# (mp_iters 3->6, lr 5e-4->7e-4) all left Top-1 flat at ~0.59 against an apparently
+# "converged" val (~0.021): ~99% of the N*N bond pairs are class-0 no-change, so the
+# mean cross-entropy is dominated by trivially-correct pairs while the rare +/-1/+/-2
+# changes that define the reaction (and the exact-match metric) contribute little.
+# The only param-preserving knob that re-aims gradient at those scored changes is the
+# loss balance (see aux_weight below).  mp_iters left at the proven 3 (default).
 attn_layers: 10
 heads: 8
-# Auxiliary source/sink BCE losses are down-weighted from 0.5 to 0.25.  Reactron's
-# Top-1 is exact-match over the whole bond+lone-pair change grid, while its loss is
-# per-element cross-entropy plus aux_weight*(source+sink); the val loss is already
-# fully converged (flat ~0.030 from epoch ~10) yet Top-1 sits at 0.588, so the gap
-# is exact-match difficulty, not under-optimisation — pushing the peak rate 5e-4->
-# 7e-4 confirmed this (val 0.0291->0.0296, Top-1 unchanged at 0.588).  The one
-# remaining lever that targets the Top-1 objective is the loss balance: halving the
-# aux weight shifts gradient onto the bond/lone-pair change prediction that the
-# exact-match metric actually scores, while the source/sink heads still provide
-# enough electron-flow signal at 0.25.
-aux_weight: 0.25
+# Auxiliary source/sink BCE losses.  Reactron's loss is bond+lone CE plus
+# aux_weight*(source+sink); the bond/lone heads are what the exact-match Top-1
+# scores, the source/sink heads are only electron-flow scaffolding.  The val loss is
+# fully converged (flat ~0.030 from epoch ~10) yet Top-1 sits at ~0.591, and the peak
+# rate (5e-4->7e-4) and mp_iters sweeps confirmed the gap is the grid exact-match, not
+# under-optimisation.  The one param-preserving lever that targets the scored heads is
+# the loss balance: 0.5->0.25 nudged Top-1 0.588->0.591, so push further to 0.1 — this
+# concentrates ~90% of the gradient on the bond/lone change prediction the metric
+# grades, while 0.1*(source+sink) still keeps enough flow scaffolding to locate where
+# changes occur (dropping it to 0 would remove that guidance entirely).
+aux_weight: 0.1
 
 # The paper's lr 1e-4 left the loss crawling (0.042->0.031 over 6 epochs).  The
 # schedule sweep improved monotonically with peak rate up to 5x; 5e-4 with the

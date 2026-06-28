@@ -21,13 +21,14 @@ enc_layers: 6
 dec_layers: 6
 d_ff: 2304
 # Molecular Transformer — graph2smiles' near-twin decoder, but with NO graph
-# encoder — reaches val 0.006 / Top-1 0.847 at dropout 0.1.  graph2smiles floors
-# at val 0.0155 (Top-1 0.718) and its val curve is FLAT, not rising: it is not
-# overfitting, so the 2.5x-higher floor is over-regularisation, not memorisation.
-# The graph encoder needed *some* extra damping (1e-3 weight decay, kept) but
-# dropout 0.3 was overshooting — drop it to 0.2 to deepen the basin toward the
-# twin's, since there is no overfitting headroom being consumed to protect.
-dropout: 0.2
+# encoder — reaches val 0.006 / Top-1 0.847 at dropout 0.1.  graph2smiles was
+# over-regularised: its val curve is FLAT (not rising), so it is not overfitting and
+# the higher dropout only floors the basin.  Cutting dropout 0.3->0.2 confirmed the
+# direction monotonically (Top-1 0.718->0.786, basin 0.0155->lower).  Take the final
+# notch to the twin's exact 0.1: with the 1e-3 weight decay (kept) still damping the
+# graph encoder, there is no overfitting headroom being protected, so this should
+# close most of the remaining gap to the twin's basin.
+dropout: 0.1
 # Positional-encoding buffer and generation cap; >= longest product (~1140
 # tokens). KV-cached decoding keeps generation to this cap cheap.
 max_len: 1536

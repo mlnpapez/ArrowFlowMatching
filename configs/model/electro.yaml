@@ -27,8 +27,18 @@ warmup_steps: 1000
 # ~0.345 minimum instead of drifting above it.
 min_lr_ratio: 0.01
 # training_loss vectorised: one nn.GRU call + einsum replaces T Python-loop
-# GRUCell dispatches.  Peak memory at bs=2048 is ~3 GB on H200 (139.8 GB).
-batch_size: 2048
+# GRUCell dispatches.  Peak memory at bs=512 is ~1 GB on H200 (139.8 GB).
+#
+# bs cut 2048->512.  At bs=2048 electro saw only ~200 optimiser steps/epoch — by
+# far the fewest of any model (the others run thousands) — so for the same 50-epoch
+# cosine it takes ~4x fewer gradient updates.  Its val loss converges (0.438) but
+# exact-path-match needs sharply-separated pointer logits, and that sharpening comes
+# from more (and noisier) updates, not from a lower mean loss.  bs=512 quadruples the
+# updates to ~800/epoch and adds zero-mean gradient noise that pushes toward flatter,
+# better-generalising minima — a param-free, schedule-preserving lever never tried
+# (lr 1e-3 is electro's stable peak, so the extra noise does not run it hot).  The
+# fast 0:43 epoch leaves ample room for the 4x step count.
+batch_size: 512
 
 # Horizon experiment (max_epochs 120) backfired and was reverted to the global
 # 50-epoch schedule.  Stretching the cosine over 120 epochs keeps the rate hotter
@@ -46,12 +56,10 @@ batch_size: 2048
 # but electro's epoch was the fastest by far (0:43), leaving ample headroom.
 dim: 1180
 # Top-1 is exact path-match, so the pointer decoder must select every atom on the
-# electron path correctly.  Doubling GGNN propagation depth 4->8 (free, shared
-# cell) was tried to enrich the node embeddings, but it backfired: the deeper
-# unrolled propagation is harder to optimise, so at 50 epochs val was still falling
-# (0.477 and dropping) — strictly WORSE than the proven 4-layer run's converged
-# 0.438 — while Top-1 did not move (0.515 vs 0.517).  Combined with the earlier
-# failed lr/horizon/floor sweeps, this confirms electro is at its exact-path-match
-# ceiling: the per-step optimisation lowers val loss but the joint exact-match
-# metric is saturated.  Reverted to the proven best 4-layer config (default).
+# electron path correctly.  Enriching the node embeddings via deeper GGNN
+# propagation (4->8) backfired (undertrained at 50 epochs), and the lr/horizon/floor
+# sweeps were flat — the val loss converges but the exact-match metric stays stuck.
+# The remaining param-preserving lever is the optimiser-step count (see batch_size
+# above): more, noisier updates sharpen the pointer logits without touching the
+# parameter count or the schedule.  ggnn_layers left at the proven 4.
 max_path: 10
