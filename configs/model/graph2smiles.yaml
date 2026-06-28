@@ -20,7 +20,14 @@ heads: 8
 enc_layers: 6
 dec_layers: 6
 d_ff: 2304
-dropout: 0.3
+# Molecular Transformer — graph2smiles' near-twin decoder, but with NO graph
+# encoder — reaches val 0.006 / Top-1 0.847 at dropout 0.1.  graph2smiles floors
+# at val 0.0155 (Top-1 0.718) and its val curve is FLAT, not rising: it is not
+# overfitting, so the 2.5x-higher floor is over-regularisation, not memorisation.
+# The graph encoder needed *some* extra damping (1e-3 weight decay, kept) but
+# dropout 0.3 was overshooting — drop it to 0.2 to deepen the basin toward the
+# twin's, since there is no overfitting headroom being consumed to protect.
+dropout: 0.2
 # Positional-encoding buffer and generation cap; >= longest product (~1140
 # tokens). KV-cached decoding keeps generation to this cap cheap.
 max_len: 1536
@@ -41,13 +48,12 @@ explicit_h: false
 # the basin and Top-1 monotonically: 1e-3 (osc, 0.584) -> 5e-4+floor 0.01 (min val
 # 0.021, 0.648) -> 4e-4+warmup 2000 (min val 0.0155, 0.718).  At 4e-4 the mid-run
 # spike is finally gone — val descends smoothly and settles flat at ~0.0155 by
-# epoch 45 (epochs to spare), so the run is stable, not undertrained.  But 0.0155
-# is still 2.5x the Molecular Transformer's 0.006, i.e. real loss headroom rather
-# than a metric ceiling, and the descent keeps deepening as the rate drops.  Take
-# the next notch down the proven taper: peak 4e-4->3e-4 (warmup 2000 kept — it
-# already removed the spike) to settle into a lower basin and close the gap to the
-# graph-encoder-free twin.  50 epochs still suffice (4e-4 converged by ~45).
-lr: 3.0e-4
+# epoch 45 (epochs to spare), so the run is stable, not undertrained.  The rate
+# response turned out to be NON-monotone: 5e-4 -> 0.648, 4e-4 -> 0.718, 3e-4 ->
+# 0.693.  4e-4 is the optimum — 3e-4 overshot the taper (too cold) and regressed.
+# Revert to the proven 4e-4 peak; the lr lever is exhausted.  The remaining gap to
+# the twin is the over-regularised loss floor, addressed via dropout above.
+lr: 4.0e-4
 warmup_steps: 2000
 min_lr_ratio: 0.01
 # The G2S graph encoder is the memoriser (absent in the otherwise-similar

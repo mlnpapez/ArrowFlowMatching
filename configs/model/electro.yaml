@@ -46,11 +46,12 @@ batch_size: 2048
 # but electro's epoch was the fastest by far (0:43), leaving ample headroom.
 dim: 1180
 # Top-1 is exact path-match, so the pointer decoder must select every atom on the
-# electron path correctly — its choices are only as good as the node embeddings the
-# GGNN produces.  Because the GGNN reuses one message+GRU cell across propagation
-# steps, depth costs no parameters, so doubling it 4->8 lets each atom integrate a
-# wider graph neighbourhood (electron paths reach across the molecule) before the
-# pointer scores it — more structural context for the exact-match decision for
-# free, with epoch time (0:43, the fastest model) leaving ample headroom.
-ggnn_layers: 8
+# electron path correctly.  Doubling GGNN propagation depth 4->8 (free, shared
+# cell) was tried to enrich the node embeddings, but it backfired: the deeper
+# unrolled propagation is harder to optimise, so at 50 epochs val was still falling
+# (0.477 and dropping) — strictly WORSE than the proven 4-layer run's converged
+# 0.438 — while Top-1 did not move (0.515 vs 0.517).  Combined with the earlier
+# failed lr/horizon/floor sweeps, this confirms electro is at its exact-path-match
+# ceiling: the per-step optimisation lowers val loss but the joint exact-match
+# metric is saturated.  Reverted to the proven best 4-layer config (default).
 max_path: 10

@@ -15,14 +15,13 @@ defaults:
 # layers reaches 19.4M.
 dim: 384
 # Top-1 is exact-match over the whole bond+lone-pair grid, so every per-atom pair
-# must be scored correctly at once — the metric is bottlenecked by the quality of
-# the atom embeddings the heads read, not the optimiser (lr/aux sweeps barely moved
-# it: 0.588->0.591).  The shared message+GRU cell means message-passing depth is
-# entirely free of parameters, so doubling it 3->6 lets information propagate
-# across larger reactive substructures (most molecules span >3 bonds) before the
-# attention stack and pairwise head decide each change — strictly more graph
-# context for the exact-match prediction at zero parameter cost.
-mp_iters: 6
+# must be scored correctly at once.  Doubling message-passing depth 3->6 (free,
+# shared cell) to feed the heads richer atom embeddings did nothing — Top-1
+# 0.591->0.584 against an already fully-converged val (flat ~0.021).  Together with
+# the failed lr (5e-4->7e-4) and aux-weight sweeps, this confirms reactron is at
+# its exact-match-grid ceiling: the per-element CE loss is tiny but the joint grid
+# match is saturated, so no representation/optimiser lever moves it.  Reverted to
+# the proven best 3-iteration config (default).
 attn_layers: 10
 heads: 8
 # Auxiliary source/sink BCE losses are down-weighted from 0.5 to 0.25.  Reactron's

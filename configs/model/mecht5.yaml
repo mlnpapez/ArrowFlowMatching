@@ -6,31 +6,33 @@ defaults:
   - /model/common@_here_
   - _self_
 
-# Base width from ChRIMP Table S2 (arXiv:2512.05722): d_model 512, d_ff 1024.
+# Base width from ChRIMP Table S2 (arXiv:2512.05722): d_model 512.
 # Elementary-step move strings are short, so 128 character tokens cover the
 # distribution and EOS stops generation earlier still; ChRIMP's 512 cap is for its
 # longer multi-step supervised search and only inflates beam-search decode time.
 d_model: 512
-d_ff: 1024
 num_heads: 6
 max_new_tokens: 128
 
-# Capacity reallocation (was a symmetric 4-encoder / 4-decoder split).  MechT5
-# plateaus at val ~0.36 (Top-1 0.380->0.409) while its sibling MechLLaMa — same
-# task, same CollateMechLM move-string target, same ~20M budget — reaches val
-# 0.059 with a 6-layer decoder-only stack.  Optimiser sweeps confirmed the gap is
-# NOT under-optimisation: raising the peak to 6e-4 made it strictly worse (val
-# 0.493, Top-1 0.155), and at 3e-4 it descends smoothly into a basin.  The gap is
-# capacity allocation — half the layers (the encoder) never generate, leaving only
-# 4 decoder layers vs MechLLaMa's 6.  Match the winning decoder depth: 3 encoder +
-# 6 decoder layers.  The two extra decoder layers are funded by trimming the
-# attention head dim d_kv 64->48 (inner dim 384->288, the least-critical lever —
-# the bottleneck is generation depth, not attention width); a lean 3-layer encoder
-# still reads the reactants (MechLLaMa reads its prompt with causal attention and
-# wins with no separate encoder at all).  Net ~20.2M, in the model band.
-num_layers: 3            # encoder
-num_decoder_layers: 6    # decoder — matches MechLLaMa's depth
+# Capacity reallocation toward the decoder (was a symmetric 4-encoder/4-decoder
+# split).  MechT5 plateaued at val ~0.36 (Top-1 0.380) while its sibling MechLLaMa
+# — same task, same CollateMechLM move-string target, same ~20M budget — reaches
+# val 0.059 with a 6-layer decoder-only stack.  Optimiser sweeps confirmed the gap
+# is NOT under-optimisation (peak 6e-4 made it strictly worse; at 3e-4 it descends
+# smoothly).  The gap is capacity allocation: the encoder never generates, so every
+# layer spent on it is wasted depth.  Going 4-dec -> 6-dec (with a lean 3-layer
+# encoder, d_kv 64->48) already paid off big: val 0.36 -> 0.267, Top-1 0.409 ->
+# 0.568.  Push the same proven lever further — 8 decoder layers, 2-layer encoder.
+# The two extra decoder layers cost no FFN budget: the total decoder feed-forward
+# width is held EXACTLY constant (8*768 == 6*1024 == 6144), just redistributed
+# over more depth, so this is pure depth-for-width within the generating stack —
+# the lever the data rewards.  The encoder drops 3->2 (MechLLaMa reads its prompt
+# with causal attention and wins with no separate encoder at all, so 2 layers
+# amply read the reactants).  d_kv 48 kept.  Param-verified ~20.3M, in band.
+num_layers: 2            # encoder
+num_decoder_layers: 8    # decoder — 2 beyond MechLLaMa's depth
 d_kv: 48
+d_ff: 768                # 8*768 == the previous 6*1024 total decoder FFN budget
 
 # Optimiser: common 3e-4 peak + warmup 1000 (6e-4/warmup 2000 regressed it).  The
 # one retained schedule change is the cosine floor 0.1->0.01 (late rate 3e-6), to
