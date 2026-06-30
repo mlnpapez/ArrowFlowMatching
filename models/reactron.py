@@ -6,6 +6,8 @@ https://arxiv.org/pdf/2503.10197
 
 from __future__ import annotations
 
+import heapq
+
 import numpy as np
 import torch
 from torch import nn
@@ -23,6 +25,7 @@ from models.recon import reconstruct
 _DELTA_RANGE = 2  #: Bond-order changes span [-2, +2] -> 5 classes.
 _NUM_CLASSES = 2 * _DELTA_RANGE + 1
 _MAX_DIST_BUCKET = 11  #: 0..8 plus far-same-molecule (9) and different-molecule (10).
+_DECODE_CAP = 256  #: Max cell-flip subsets explored per step while seeking conserving decodes.
 
 
 class MPNN(nn.Module):
@@ -46,7 +49,10 @@ class MPNN(nn.Module):
 
     def forward(self, atom_index, atom_scalars, bond_order, node_mask):
         """Return contextualized ``(B, N, dim)`` atom embeddings."""
-        adjacency = (bond_order > 0).float()
+        # Bond-order-weighted adjacency (not binary): messages scale with bond order
+        # so the encoder sees the current orders it must predict changes to.
+        # Binarising discarded that information.  Diagonal is already zero.
+        adjacency = bond_order
         h = self.atom_emb(atom_index) + self.scalar(atom_scalars)
         b, n, d = h.shape
         for _ in range(self.iters):
@@ -84,7 +90,6 @@ class Reactron(BaseMechModel):
     ):
         super().__init__(**kwargs)
         self.aux_weight = aux_weight
-        self._rng = np.random.default_rng(0)
         self.encoder = MPNN(dim, mp_iters)
         layer = nn.TransformerEncoderLayer(
             dim, heads, dim * 4, 0.1, batch_first=True, norm_first=True
@@ -281,31 +286,45 @@ class Reactron(BaseMechModel):
         dist = batch["dist"]
         b = len(batch["reactants"])
         sizes = batch["lengths"].tolist()
-        seeds = self._rng.integers(2**31, size=b)
-        rngs = [np.random.default_rng(int(s)) for s in seeds]
 
         # Score the pairwise bond head one molecule at a time, cropped to its real
         # atom count, so the full padded (B, N, N, 3*dim) pair tensor is never
         # materialised — that allocation is what OOM-killed large-N batches.
+        # Decode the K most-probable redistributions exactly (k-best over the
+        # independent per-cell categoricals) and rank them by joint log-probability.
+        # make_step_result drops the invalid ones, so Top-1 becomes the
+        # most-probable *valid* redistribution: when the raw argmax (MAP) emits a
+        # non-conserving, invalid product, a slightly-less-probable valid neighbour
+        # takes its place.  The earlier per-cell stochastic sampling flipped
+        # near-certain no-change cells at random and wrecked validity/conservation.
         matrices = []
+        cand_scores = []
         for bi in range(b):
             size = sizes[bi]
             bond_logits = self._bond_logits(h[bi : bi + 1, :size], dist[bi : bi + 1, :size, :size])
             bond_prob = torch.softmax(bond_logits[0], dim=-1).cpu().numpy()
             lone_prob = torch.softmax(lone_logits[bi, :size], dim=-1).cpu().numpy()
-            matrices.append(
-                [
-                    apply_changes(reactant_be[bi], self._sample_changes(bond_prob, lone_prob, size, rngs[bi]))
-                    for _ in range(num_samples)
-                ]
-            )
-        scores = [[1.0] * num_samples for _ in range(b)]
-        candidates = reconstruct(reactant_mols, matrices, scores, product_smiles_from_be)
-        return [make_step_result(c, num_samples, aggregate="sum") for c in candidates]
+            decoded = self._topk_changes(bond_prob, lone_prob, size, num_samples)
+            matrices.append([apply_changes(reactant_be[bi], changes) for changes, _ in decoded])
+            cand_scores.append([score for _, score in decoded])
+        candidates = reconstruct(reactant_mols, matrices, cand_scores, product_smiles_from_be)
+        return [make_step_result(c, len(c), aggregate="max") for c in candidates]
 
     @staticmethod
-    def _sample_changes(bond_prob: np.ndarray, lone_prob: np.ndarray, size: int, rng: np.random.Generator) -> Changes:
-        """Sample a discrete electron redistribution via vectorised inverse-CDF.
+    def _topk_changes(
+        bond_prob: np.ndarray, lone_prob: np.ndarray, size: int, k: int
+    ) -> list[tuple[Changes, float]]:
+        """Enumerate the ``k`` most-probable electron redistributions exactly.
+
+        The bond/lone heads define independent per-cell categoricals, so the joint
+        log-probability of a redistribution is the sum of the chosen cells' log
+        probabilities.  The most probable joint assignment is the per-cell argmax
+        (MAP); every other assignment flips some cells to a lower-ranked class at an
+        additive cost.  Restricting each cell to its single best alternative, the
+        ``k`` highest-probability assignments are the ``k`` lowest-cost subsets of
+        flips, enumerated in increasing total cost with a heap (the classic
+        k-smallest-subset-sum recurrence).  Only the upper-triangular bond pairs are
+        decoded since the BE matrix is symmetric.
 
         Parameters
         ----------
@@ -315,27 +334,63 @@ class Reactron(BaseMechModel):
             ``(N, num_classes)`` lone-pair-change probabilities.
         size : int
             Number of atoms in this molecule.
-        rng : np.random.Generator
-            Per-sample RNG (caller guarantees no cross-thread sharing).
+        k : int
+            Number of redistributions to return.
 
         Returns
         -------
-        Changes
-            Sampled discrete electron redistribution.
+        list of (Changes, float)
+            Up to ``k`` electron-conserving redistributions (net BE change zero, as a
+            mechanistic step requires) in decreasing joint log-probability, so Top-1
+            is the most-probable conserving redistribution.  Falls back to the raw
+            MAP if no conserving redistribution is found within the search budget.
         """
-        # Bond changes: draw one categorical sample per (i, j) pair in one call.
-        flat = bond_prob[:size, :size].reshape(size * size, -1)
-        cdf = flat.cumsum(-1)
-        u = rng.random(size * size)
-        bond_idx = np.argmax(u[:, None] < cdf, axis=-1).reshape(size, size) - _DELTA_RANGE
         ii, jj = np.triu_indices(size, k=1)
-        d = bond_idx[ii, jj]
-        nz = d != 0
-        bonds = list(zip(ii[nz].tolist(), jj[nz].tolist(), d[nz].tolist()))
+        n_bond = ii.size
+        logp = np.log(np.concatenate([bond_prob[:size, :size][ii, jj], lone_prob[:size]], axis=0) + 1e-12)
+        rows = np.arange(logp.shape[0])
+        best = logp.argmax(1)
+        runner = logp.copy()
+        runner[rows, best] = -np.inf
+        second = runner.argmax(1)
+        cost = logp[rows, best] - logp[rows, second]
+        order = rows[np.isfinite(cost)][np.argsort(cost[np.isfinite(cost)])]
+        c = cost[order]
+        map_logp = float(logp[rows, best].sum())
 
-        # Lone-pair changes: same inverse-CDF trick over atoms.
-        cdf_l = lone_prob[:size].cumsum(-1)
-        u_l = rng.random(size)
-        lone_delta = np.argmax(u_l[:, None] < cdf_l, axis=-1) - _DELTA_RANGE
-        lone = [(int(i), int(d)) for i, d in enumerate(lone_delta) if d != 0]
-        return Changes(bonds=bonds, lone=lone)
+        # Enumerate cell-flip subsets (MAP cell -> its runner-up) in increasing cost,
+        # i.e. decreasing joint probability, with a heap driving the classic
+        # k-smallest-subset-sum recurrence (the empty subset is the MAP).  Keep only
+        # electron-conserving redistributions: a mechanistic step conserves electrons,
+        # so the net BE change must be zero.  They surface in decreasing-probability
+        # order, so Top-1 is the most-probable conserving redistribution.
+        kept: list[tuple[float, tuple[int, ...]]] = []
+        if int((best - _DELTA_RANGE).sum()) == 0:
+            kept.append((map_logp, ()))
+        heap: list[tuple[float, tuple[int, ...]]] = [(float(c[0]), (0,))] if order.size else []
+        explored = 0
+        while heap and len(kept) < k and explored < _DECODE_CAP:
+            total, idxs = heapq.heappop(heap)
+            explored += 1
+            cls = best.copy()
+            cls[order[list(idxs)]] = second[order[list(idxs)]]
+            if int((cls - _DELTA_RANGE).sum()) == 0:
+                kept.append((map_logp - total, idxs))
+            nxt = idxs[-1] + 1
+            if nxt < order.size:
+                heapq.heappush(heap, (total - float(c[idxs[-1]]) + float(c[nxt]), idxs[:-1] + (nxt,)))
+                heapq.heappush(heap, (total + float(c[nxt]), idxs + (nxt,)))
+
+        # Fall back to the MAP if no conserving redistribution was found in budget.
+        kept = kept or [(map_logp, ())]
+        out = []
+        for score, idxs in kept:
+            cls = best.copy()
+            cls[order[list(idxs)]] = second[order[list(idxs)]]
+            delta = cls - _DELTA_RANGE
+            bond_delta, lone_delta = delta[:n_bond], delta[n_bond:]
+            nz = bond_delta != 0
+            bonds = list(zip(ii[nz].tolist(), jj[nz].tolist(), bond_delta[nz].tolist()))
+            lone = [(int(a), int(d)) for a, d in enumerate(lone_delta) if d != 0]
+            out.append((Changes(bonds=bonds, lone=lone), score))
+        return out

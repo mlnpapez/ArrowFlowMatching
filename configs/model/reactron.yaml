@@ -29,12 +29,11 @@ heads: 8
 # scores, the source/sink heads are only electron-flow scaffolding.  The val loss is
 # fully converged (flat ~0.030 from epoch ~10) yet Top-1 sits at ~0.591, and the peak
 # rate (5e-4->7e-4) and mp_iters sweeps confirmed the gap is the grid exact-match, not
-# under-optimisation.  The one param-preserving lever that targets the scored heads is
-# the loss balance: 0.5->0.25 nudged Top-1 0.588->0.591, so push further to 0.1 — this
-# concentrates ~90% of the gradient on the bond/lone change prediction the metric
-# grades, while 0.1*(source+sink) still keeps enough flow scaffolding to locate where
-# changes occur (dropping it to 0 would remove that guidance entirely).
-aux_weight: 0.1
+# under-optimisation.  The loss-balance lever is now exhausted: 0.5->0.25 nudged Top-1
+# 0.588->0.591, but 0.25->0.1 (job 11096126) gave NO further gain (0.588), so 0.25 is
+# the best aux_weight and is restored here.  The remaining lever is regularisation of
+# the early-converged grid (see weight_decay below).
+aux_weight: 0.25
 
 # The paper's lr 1e-4 left the loss crawling (0.042->0.031 over 6 epochs).  The
 # schedule sweep improved monotonically with peak rate up to 5x; 5e-4 with the
@@ -44,6 +43,9 @@ aux_weight: 0.1
 # the minimum instead of bouncing in the band.
 lr: 5.0e-4
 min_lr_ratio: 0.02
+# weight_decay kept near zero.  A 1e-4 decay sweep left val flat at the same ~0.021
+# and Top-1 unmoved (~0.59), and pairing it with lr 3e-4 did not help either — at
+# the 19.4M size, regularisation is not the bottleneck, so 1e-6 is restored.
 weight_decay: 1.0e-6
 # The pairwise bond head materialises a (B, N, N, dim) pre-activation grid; with
 # dim=384 a full bs=256 batch of high-atom molecules (N~370) needs several

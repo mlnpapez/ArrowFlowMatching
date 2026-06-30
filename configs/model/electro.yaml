@@ -11,6 +11,9 @@ defaults:
 # weight decay.  dim is modernised to 256 (the original ties it to the atom
 # feature length with 100-unit action-selector MLPs).
 lr: 1.0e-3
+# weight_decay kept at the paper's 0.0.  A decoupled-decay sweep (wd 1e-4 -> Top-1
+# 0.528 ~= noise vs 0.517 but val WORSE 0.456 vs 0.438; wd 3e-4 -> 0.481) showed
+# regularisation does not help this pointer net — reverted to 0.0.
 weight_decay: 0.0
 # The long warmup here was a Noam band-aid: the inverse-sqrt decay collapsed the
 # rate so fast the loss plateaued (~0.34) and then *diverged* (up to 0.37 by
@@ -27,18 +30,16 @@ warmup_steps: 1000
 # ~0.345 minimum instead of drifting above it.
 min_lr_ratio: 0.01
 # training_loss vectorised: one nn.GRU call + einsum replaces T Python-loop
-# GRUCell dispatches.  Peak memory at bs=512 is ~1 GB on H200 (139.8 GB).
+# GRUCell dispatches.  Peak memory at bs=2048 is ~4 GB on H200 (139.8 GB).
 #
-# bs cut 2048->512.  At bs=2048 electro saw only ~200 optimiser steps/epoch — by
-# far the fewest of any model (the others run thousands) — so for the same 50-epoch
-# cosine it takes ~4x fewer gradient updates.  Its val loss converges (0.438) but
-# exact-path-match needs sharply-separated pointer logits, and that sharpening comes
-# from more (and noisier) updates, not from a lower mean loss.  bs=512 quadruples the
-# updates to ~800/epoch and adds zero-mean gradient noise that pushes toward flatter,
-# better-generalising minima — a param-free, schedule-preserving lever never tried
-# (lr 1e-3 is electro's stable peak, so the extra noise does not run it hot).  The
-# fast 0:43 epoch leaves ample room for the 4x step count.
-batch_size: 512
+# bs=2048 is the proven setting (val 0.438 / Top-1 0.517).  The step-starvation
+# theory that smaller batches would sharpen the pointer logits was tested and
+# decisively REFUTED: bs=512 (job 11096125) made val loss OSCILLATE the whole run
+# (1.2 .. 1.41 .. 0.60 .. 0.73, never settling) and end at 0.734 — far worse than
+# 0.438 — dropping Top-1 0.517->0.451.  electro is rate/noise-sensitive (the lr
+# sweep already showed 5x destabilised it), so it needs LARGE, clean-gradient
+# batches, not noisier small ones.  Reverted to 2048.
+batch_size: 2048
 
 # Horizon experiment (max_epochs 120) backfired and was reverted to the global
 # 50-epoch schedule.  Stretching the cosine over 120 epochs keeps the rate hotter
@@ -63,3 +64,14 @@ dim: 1180
 # above): more, noisier updates sharpen the pointer logits without touching the
 # parameter count or the schedule.  ggnn_layers left at the proven 4.
 max_path: 10
+# Beam re-ranking exponent (decode-only, no params/training touched).  Beam search
+# ranks candidates by summed log-prob, which is biased toward SHORTER electron
+# paths (fewer negative terms), so the correct longer path is often in the beam
+# (high Top-10) but not ranked #1 (low Top-1).  Dividing each candidate's score by
+# (path_len + 1) ** length_penalty counteracts that bias; 0.0 is the raw ranking.
+length_penalty: 0.0
+# Beam-candidate aggregation (decode-only).  "max" ranks each product by its best
+# single path; "sum" marginalises the probability over every beam path that
+# reaches the same product, which rewards products reachable by several electron
+# paths.  The correct product is often in the beam (high Top-10) but not ranked #1.
+score_aggregate: max

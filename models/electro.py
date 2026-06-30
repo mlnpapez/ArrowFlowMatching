@@ -13,6 +13,8 @@ https://github.com/john-bradshaw/electro
 
 from __future__ import annotations
 
+import math
+
 import torch
 from torch import nn
 
@@ -51,7 +53,12 @@ class GGNN(nn.Module):
 
     def forward(self, atom_index, atom_scalars, bond_order, node_mask):
         """Return ``(B, N, dim)`` node embeddings for the batch of graphs."""
-        adjacency = (bond_order > 0).float()
+        # Bond-order-weighted adjacency (not binary): the message a node receives
+        # along a bond scales with that bond's order, so a double/triple bond passes
+        # a stronger message than a single bond.  Binarising it discarded the bond
+        # order entirely — the one feature an electron-flow model most needs, since
+        # it predicts changes to those very orders.  Diagonal is already zero.
+        adjacency = bond_order
         h = self.atom_emb(atom_index) + self.scalar(atom_scalars)
         b, n, d = h.shape
         for _ in range(self.layers):
@@ -72,11 +79,19 @@ class Electro(BaseMechModel):
         Number of GGNN propagation steps.
     max_path : int
         Maximum number of atoms in a decoded path.
+    length_penalty : float
+        Beam re-ranking exponent.  Final candidates are ranked by
+        ``summed_logprob / (path_len + 1) ** length_penalty``; ``0.0`` recovers
+        the raw summed-log-prob ranking, larger values counteract beam search's
+        bias toward shorter paths (which accumulate fewer negative log-probs).
     """
 
-    def __init__(self, dim: int = 256, ggnn_layers: int = 4, max_path: int = 10, **kwargs):
+    def __init__(self, dim: int = 256, ggnn_layers: int = 4, max_path: int = 10,
+                 length_penalty: float = 0.0, score_aggregate: str = "max", **kwargs):
         super().__init__(**kwargs)
         self.max_path = max_path
+        self.length_penalty = length_penalty
+        self.score_aggregate = score_aggregate
         self.encoder = GGNN(dim, ggnn_layers)
         # nn.GRU instead of GRUCell: the training path runs the full T-step
         # sequence in one CUDNN kernel, eliminating T Python dispatch calls.
@@ -244,6 +259,15 @@ class Electro(BaseMechModel):
             ]
             for bi in range(b)
         ]
-        cand_scores = [[float(scores[bi, k]) for k in range(beam)] for bi in range(b)]
+        # Length-penalised path scores, then exponentiated to per-molecule
+        # probabilities (stabilised by subtracting each molecule's max).  The exp
+        # is monotonic so ``"max"`` aggregation ranks identically to the raw
+        # log-prob ranking, while ``"sum"`` aggregation marginalises the
+        # probability over every beam path that decodes to the same product.
+        norm = [
+            [float(scores[bi, k]) / (len(seqs[bi][k]) + 1) ** self.length_penalty for k in range(beam)]
+            for bi in range(b)
+        ]
+        cand_scores = [[math.exp(s - max(norm[bi])) for s in norm[bi]] for bi in range(b)]
         candidates = reconstruct(reactant_mols, matrices, cand_scores, product_smiles_from_be)
-        return [make_step_result(candidates[bi], beam, aggregate="max") for bi in range(b)]
+        return [make_step_result(candidates[bi], beam, aggregate=self.score_aggregate) for bi in range(b)]
