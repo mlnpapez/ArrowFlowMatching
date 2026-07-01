@@ -321,6 +321,61 @@ class CollateReactron(_MolEvalMixin, _Collate):
         return out
 
 
+class CollateReactronFaithful(_MolEvalMixin, _Collate):
+    """Featurize a faithful-Reactron batch with electron-path endpoint targets.
+
+    Produces the graph tensors shared with :class:`CollateReactron` plus, per step,
+    the electron path's source/sink atom indices (the arrow endpoints predicted by
+    :class:`models.reactron.ReactronFaithful`).  A terminating step (``reactant ==
+    product``) or a step whose electron flow is not a single alternating chain has
+    no path and is marked null with ``source == sink == -1``.
+    """
+
+    def featurize(self, step: tuple[str, str, str]) -> dict:
+        reactant, product, _ = step
+        atom_index, atom_scalars, rbe = featurize_be(mol_from_mapped_smiles(reactant))
+        path = (
+            None
+            if reactant == product
+            else electron_path(extract_changes(rbe, be_matrix_from_smiles(product)))
+        )
+        source, sink = (path[0], path[-1]) if path is not None else (-1, -1)
+        record = self._record(step)
+        record.update(
+            atom_index=atom_index.astype(np.int16),
+            atom_scalars=atom_scalars,
+            n=len(atom_index),
+            rbe=be_to_sparse(rbe),
+            source=source,
+            sink=sink,
+        )
+        return record
+
+    def collate(self, records: list[dict]) -> dict:
+        atom_index, atom_scalars, bond_order, dist, lengths = [], [], [], [], []
+        for r in records:
+            bo = _bond_order(sparse_to_be(r["n"], *r["rbe"]))
+            atom_index.append(r["atom_index"])
+            atom_scalars.append(r["atom_scalars"])
+            bond_order.append(bo)
+            dist.append(graph_distance(bo))
+            lengths.append(r["n"])
+        out = self._strings(records)
+        out.update(
+            atom_index=torch.as_tensor(
+                pad_stack([a[:, None] for a in atom_index])[:, :, 0], dtype=torch.long
+            ),
+            atom_scalars=torch.as_tensor(pad_stack(atom_scalars), dtype=torch.float),
+            bond_order=torch.as_tensor(pad_stack_matrix(bond_order), dtype=torch.float),
+            dist=torch.as_tensor(pad_stack_matrix(dist), dtype=torch.long),
+            lengths=torch.as_tensor(lengths, dtype=torch.long),
+            gt_source=torch.as_tensor([r["source"] for r in records], dtype=torch.long),
+            gt_sink=torch.as_tensor([r["sink"] for r in records], dtype=torch.long),
+            is_null=torch.as_tensor([r["source"] < 0 for r in records], dtype=torch.bool),
+        )
+        return out
+
+
 class CollateGraph2SMILES(_Collate):
     """Featurize a Graph2SMILES batch: graph encoder tensors + target strings.
 

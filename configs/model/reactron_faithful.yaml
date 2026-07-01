@@ -1,0 +1,34 @@
+_target_: models.reactron.ReactronFaithful
+collate_fn:
+  _target_: models.utils.CollateReactronFaithful
+
+defaults:
+  - /model/common@_here_
+  - _self_
+
+# Faithful reimplementation of Reactron (Chen et al., arXiv:2503.10197) following
+# the paper's actual prediction mechanism (reactive pooling + electron-path
+# prediction), in contrast to the BE-matrix-delta variant in `reactron.yaml`.
+#   - GRU-MPNN atom encoder: hidden 128, 3 message-passing iterations (Eq. 1).
+#   - reactive pooling keeps the top-k=8 source and sink atoms (Eqs. 4-5).
+#   - k^2 source x sink path candidates with graph-distance buckets (Eqs. 6-7).
+#   - 3 reactive-attention layers, 4 heads, LocalTransform gated skip (Eq. 8).
+#   - k^2+1 path classifier; the null class signals "stop" (Eqs. 9-10).
+#   - loss CE(path) + lambda*(CE(source)+CE(sink)) with lambda=1 on the first
+#     epoch then aux_weight, plus 0.01 path label smoothing (Eq. 11).
+dim: 128
+mp_iters: 3
+attn_layers: 3
+heads: 4
+pool_k: 8
+aux_weight: 0.5
+label_smoothing: 0.01
+max_path_bonds: 3
+
+# Reactive pooling caps the candidate set at k^2=64, so the model carries no
+# O(N^2*dim) pairwise grid (unlike the BE-delta Reactron) and is light: a large
+# batch fits comfortably and no torch.compile is needed.
+lr: 1.0e-4
+weight_decay: 1.0e-6
+batch_size: 64
+eval_batch_size: 32
