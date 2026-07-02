@@ -18,9 +18,8 @@ from torch import nn
 
 from chem import ELEM_LIST, NUM_ATOM_SCALARS, SmilesVocab, represent
 from models.base import BaseMechModel, StepResult, make_step_result
-from models.layers import SmilesDecoder, cached_beam_search
 from models.recon import canonicalize
-from models.utils import _pad
+from models.utils import SmilesDecoder, _pad, cached_beam_search
 
 _EVAL_CHUNK = 64  #: inputs per cached beam-search call; bounds the KV-cache footprint
 _VOCAB_SAMPLE = 50000  #: steps scanned to build the SMILES vocab (the token alphabet saturates long before this, so a sample replaces the multi-minute RDKit pass over all ~2M steps at startup)

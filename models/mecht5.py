@@ -19,7 +19,7 @@ from transformers.cache_utils import EncoderDecoderCache
 from transformers.models.t5 import T5Config, T5ForConditionalGeneration
 from transformers.models.t5.modeling_t5 import T5Attention
 
-from models.mech_common import MechLM
+from models.utils import MechLM
 
 
 def _t5_sdpa_forward(

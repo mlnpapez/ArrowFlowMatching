@@ -24,3 +24,9 @@ patience: 25
 # ELECTRO drift late. ``min_lr_ratio`` is the cosine floor as a fraction of lr.
 schedule: cosine
 min_lr_ratio: 0.1
+# Validation Top-1 / validity probe: run full beam-search/ODE ``predict`` on this
+# many validation batches each epoch so the progress bar shows val Top-1 accuracy
+# and product validity next to val_loss (the metrics the run targets).  Capped low
+# because prediction is far costlier than the loss forward; 0 disables the probe.
+val_predict_batches: 4
+val_predict_samples: 10

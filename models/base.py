@@ -155,6 +155,14 @@ class BaseMechModel(pl.LightningModule, abc.ABC):
         ``min_lr_ratio``) or ``"noam"`` (warmup then inverse-sqrt decay).
     min_lr_ratio : float
         Cosine-schedule floor as a fraction of the peak learning rate.
+    val_predict_batches : int
+        Number of validation batches on which to run full ``predict`` each epoch
+        to report validation Top-1 accuracy and validity in the progress bar.
+        ``0`` disables it (only ``val_loss`` is shown).  Prediction is beam
+        search / ODE integration, so it is capped to a handful of batches to keep
+        validation cheap while still tracking the metric the run actually targets.
+    val_predict_samples : int
+        Beam width / number of samples used for the validation Top-1 probe.
     """
 
     def __init__(
@@ -170,6 +178,8 @@ class BaseMechModel(pl.LightningModule, abc.ABC):
         patience: int = 10,
         schedule: str = "cosine",
         min_lr_ratio: float = 0.1,
+        val_predict_batches: int = 8,
+        val_predict_samples: int = 10,
         **kwargs
     ):
         super().__init__()
@@ -276,18 +286,42 @@ class BaseMechModel(pl.LightningModule, abc.ABC):
         """
         return self.training_loss(batch)
 
+    def on_validation_epoch_start(self) -> None:
+        """Reset the per-epoch validation Top-1 / validity accumulators."""
+        self._val_hits = 0
+        self._val_valid = 0.0
+        self._val_count = 0
+
     def validation_step(self, batch: dict, batch_idx: int) -> None:
-        """Log validation loss for early stopping.
+        """Log validation loss and, on a few batches, Top-1 accuracy and validity.
+
+        ``val_loss`` (the early-stopping / checkpoint monitor) is computed on every
+        batch.  On the first ``val_predict_batches`` batches the model additionally
+        runs its full ``predict`` so the progress bar shows the validation Top-1
+        accuracy and product validity — the metrics the run actually targets —
+        alongside the loss, without paying the full test-set decode cost each epoch.
 
         Parameters
         ----------
         batch : dict
             Collated, on-device batch.
         batch_idx : int
-            Batch index (unused).
+            Batch index; gates the (expensive) prediction probe.
         """
         loss = self.training_loss(batch)
         self.log("val_loss", loss, prog_bar=True, sync_dist=True, on_epoch=True, on_step=False, batch_size=len(batch["reactants"]))
+        if batch_idx < self.hparams.val_predict_batches and "canonical_products" in batch:
+            results = self.predict(batch, self.hparams.val_predict_samples)
+            for canonical_product, result in zip(batch["canonical_products"], results):
+                self._val_hits += int(bool(result.ranked) and result.ranked[0][0] == canonical_product)
+                self._val_valid += result.n_valid / max(result.n_total, 1)
+                self._val_count += 1
+
+    def on_validation_epoch_end(self) -> None:
+        """Log the epoch's validation Top-1 accuracy and validity to the progress bar."""
+        if self._val_count > 0:
+            self.log("val_top1", self._val_hits / self._val_count, prog_bar=True)
+            self.log("val_validity", self._val_valid / self._val_count, prog_bar=True)
 
     def on_test_epoch_start(self) -> None:
         """Initialize per-test-epoch accumulators."""

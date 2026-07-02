@@ -379,7 +379,10 @@ class MechDataModule(pl.LightningDataModule):
         return DataLoader(
             self.val_ds,
             batch_sampler=sampler,
-            collate_fn=self.collate_train.collate,
+            # Emit the prediction-only fields (canonical products, reactant
+            # templates/BE matrices) so the model can run ``predict`` on a few
+            # batches per epoch for the val Top-1 / validity progress-bar metrics.
+            collate_fn=self.collate_train.collate_with_extras,
             **_loader_kwargs(self.cfg.num_workers),
         )
 

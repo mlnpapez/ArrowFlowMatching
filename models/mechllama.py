@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from transformers.models.llama import LlamaConfig, LlamaForCausalLM
 
-from models.mech_common import MechLM
+from models.utils import MechLM
 
 
 class MechLlama(MechLM):

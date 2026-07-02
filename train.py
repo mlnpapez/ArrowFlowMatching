@@ -26,6 +26,28 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(__file__))
 
 
+# PyTorch 2.6 flipped ``torch.load`` to ``weights_only=True`` by default, which
+# rejects the non-tensor objects Lightning stores in a checkpoint (vocab lists,
+# saved hyper-parameters).  ``trainer.fit(ckpt_path=...)`` — the auto-resume path —
+# loads the whole checkpoint internally and has no ``weights_only`` knob (unlike
+# ``trainer.test``, which eval.py already calls with ``weights_only=False``).  We
+# only ever load our own checkpoints, so default that flag back to ``False`` for
+# the whole process; without this, resuming an interrupted run raises
+# ``UnpicklingError: Weights only load failed``.
+_torch_load = torch.load
+
+
+def _trusting_load(*args, **kwargs):
+    # Force weights_only=False even when the caller (Lightning's checkpoint
+    # connector) passes weights_only=True explicitly -- a setdefault is not enough
+    # because Lightning names the argument. We only load our own checkpoints.
+    kwargs["weights_only"] = False
+    return _torch_load(*args, **kwargs)
+
+
+torch.load = _trusting_load
+
+
 ignore_warnings()
 
 
@@ -47,15 +69,25 @@ def main(cfg: DictConfig) -> None:
 
     model = hydra.utils.instantiate(cfg.model)
 
+    ckpt_dir = Path(cfg.outputs_dir) / "runs" / cfg.model_name / "checkpoints"
+    last_ckpt = ckpt_dir / "last.ckpt"
+
     if cfg.get("load_from"):
         # Fine-tune: vocab and weights are restored from the checkpoint via
         # on_load_checkpoint; trainer.fit resumes optimizer state too.
         ckpt_path = cfg.load_from
+    elif last_ckpt.exists():
+        # Auto-resume: an interrupted run (crash, OOM, preemption, walltime) is
+        # continued from its last checkpoint instead of restarting from scratch.
+        # trainer.fit restores weights, optimizer, LR schedule, and epoch, and
+        # on_load_checkpoint restores the model's extra state (vocab / HF
+        # backbone) -- so build_vocab is not re-run.  Delete last.ckpt to force a
+        # fresh run.
+        print(f"Auto-resuming from {last_ckpt}")
+        ckpt_path = str(last_ckpt)
     else:
         model.build_vocab(dm.train_ds.steps)
         ckpt_path = None
-
-    ckpt_dir = Path(cfg.outputs_dir) / "runs" / cfg.model_name / "checkpoints"
     callbacks = default_callbacks(
         monitor=cfg.model.get("monitor", "val_loss"),
         patience=cfg.model.get("patience", 10),

@@ -41,9 +41,11 @@ def submit(model: str) -> None:
 
 set -e
 cd {Path(__file__).parent.parent}
-source ~/.bashrc
-# conda init
-# conda activate basic
+# sbatch runs a non-login, non-interactive shell in which ~/.bashrc early-returns
+# before the conda-init block, so ``conda activate`` fails ("run conda init").
+# Source the conda profile explicitly, then activate the project env.
+source /mnt/appl/software/Anaconda3/2024.02-1/etc/profile.d/conda.sh
+conda activate basic
 
 export PYTHONPATH=.
 export PYTORCH_ALLOC_CONF=expandable_segments:True
