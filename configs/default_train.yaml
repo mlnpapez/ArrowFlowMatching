@@ -18,6 +18,9 @@ accumulate_grad_batches: 1
 data:
   root: data/flower_new_dataset
   limit: null
+  # Number of train steps to draw (deterministic per seed); null uses the full
+  # split.  Validation and test are never subsampled.
+  subsample: null
 
 outputs_dir: outputs
 

@@ -6,29 +6,33 @@ defaults:
   - /model/common@_here_
   - _self_
 
-# Faithful reimplementation of Reactron (Chen et al., arXiv:2503.10197) following
-# the paper's actual prediction mechanism (reactive pooling + electron-path
-# prediction), in contrast to the BE-matrix-delta variant in `reactron.yaml`.
-#   - GRU-MPNN atom encoder: hidden 128, 3 message-passing iterations (Eq. 1).
-#   - reactive pooling keeps the top-k=8 source and sink atoms (Eqs. 4-5).
-#   - k^2 source x sink path candidates with graph-distance buckets (Eqs. 6-7).
-#   - 3 reactive-attention layers, 4 heads, LocalTransform gated skip (Eq. 8).
-#   - k^2+1 path classifier; the null class signals "stop" (Eqs. 9-10).
-#   - loss CE(path) + lambda*(CE(source)+CE(sink)) with lambda=1 on the first
-#     epoch then aux_weight, plus 0.01 path label smoothing (Eq. 11).
+# Faithful Reactron (Chen et al., arXiv:2503.10197): the paper's actual mechanism
+# -- sequentially predicting one electron-pushing arrow at a time via a k^2+1
+# classifier -- rather than the dense O(N^2) BE-matrix delta in `reactron.yaml`.
+#   - GRU-MPNN atom encoder (Eq. 1), re-run on each intermediate graph.
+#   - two source/sink reactive-pooling nets keep the top-`pool_k` of each (Eqs. 4-5).
+#   - k^2 path candidates [h_src || h_sink || dist_emb] (Eqs. 6-7).
+#   - `attn_layers` reactive-attention layers over the k^2 candidates (Eq. 8).
+#   - k^2+1 path classifier (null = stop), rolled out arrow-by-arrow (Eqs. 9-10).
+#   - loss CE(path) + lambda(CE(src)+CE(sink)), label smoothing 0.01 (Eq. 11).
+# Uses CollateReactronFaithful (single-arrow targets); the dense `reactron` baseline
+# keeps its own CollateReactron unchanged.
 dim: 128
 mp_iters: 3
 attn_layers: 3
 heads: 4
+# Paper keeps top-k=8 source and top-k=8 sink atoms -> 64 candidate arrows.
 pool_k: 8
+# lambda on the pooling loss: 1.0 on the first epoch (hard-coded), aux_weight after.
 aux_weight: 0.5
 label_smoothing: 0.01
-max_path_bonds: 3
+max_arrows: 8
 
-# Reactive pooling caps the candidate set at k^2=64, so the model carries no
-# O(N^2*dim) pairwise grid (unlike the BE-delta Reactron) and is light: a large
-# batch fits comfortably and no torch.compile is needed.
-lr: 1.0e-4
+# Paper: AdamW, lr 1e-4, 20 epochs, batch 16.  Warmup+cosine anneals the 50-epoch
+# run; the per-arrow re-encoding multiplies the (B, N, N) footprint by the arrow
+# count, so the batch is kept small.
+lr: 5.0e-4
+min_lr_ratio: 0.02
 weight_decay: 1.0e-6
 batch_size: 64
-eval_batch_size: 32
+budget_size: 64

@@ -35,6 +35,7 @@ from chem import (
     be_matrix_from_smiles,
     be_to_sparse,
     canonical_match_smiles,
+    electron_arrows,
     electron_path,
     encode_moves,
     extract_changes,
@@ -46,6 +47,7 @@ from chem import (
     pad_stack,
     pad_stack_matrix,
     represent,
+    spectator_mask,
     sparse_to_be,
     tokenize_smiles,
 )
@@ -221,11 +223,31 @@ class CollateElectro(_MolEvalMixin, _Collate):
     def featurize(self, step: tuple[str, str, str]) -> dict:
         reactant, product, _ = step
         atom_index, atom_scalars, rbe = featurize_be(mol_from_mapped_smiles(reactant))
+        # Per-atom lone-pair-change target (the localization a bare path cannot
+        # encode); the model predicts it so the chain decode is lossless.
+        lone = np.zeros(len(atom_index), dtype=np.int64)
         if reactant == product:
             path = [_STOP]
         else:
-            chain = electron_path(extract_changes(rbe, be_matrix_from_smiles(product)))
-            path = (chain + [_STOP]) if chain is not None else [_STOP]
+            changes = extract_changes(rbe, be_matrix_from_smiles(product))
+            chain = electron_path(changes)
+            if chain is not None:
+                # Orient the chain so its first edge is a bond *removal* whenever
+                # possible (ELECTRO's convention: t=1 is a remove step).  A chain
+                # alternates remove/add, so if it starts on a formation but ends on a
+                # removal, reversing makes it removal-first; the per-atom lone targets
+                # are position-independent, so reversal is otherwise a no-op.
+                if len(chain) >= 2 and rbe[chain[0], chain[1]] == 0 and rbe[chain[-1], chain[-2]] > 0:
+                    chain = chain[::-1]
+                path = chain + [_STOP]
+                for i, d in changes.lone:
+                    lone[i] = d
+            else:
+                path = [_STOP]
+        # Reagent (spectator) molecules of the step: the fragments carrying no path
+        # atom.  Their pooled embedding is ELECTRO's g^reagent(M_e) context (Eq 1).
+        chain_atoms = [a for a in path if a != _STOP]
+        reagent = spectator_mask(_bond_order(rbe), chain_atoms)
         record = self._record(step)
         record.update(
             atom_index=atom_index.astype(np.int16),
@@ -233,6 +255,8 @@ class CollateElectro(_MolEvalMixin, _Collate):
             n=len(atom_index),
             rbe=be_to_sparse(rbe),
             path=path,
+            lone=np.clip(lone, -_DELTA_RANGE, _DELTA_RANGE) + _DELTA_RANGE,
+            reagent=reagent,
         )
         return record
 
@@ -253,6 +277,12 @@ class CollateElectro(_MolEvalMixin, _Collate):
             lengths=torch.as_tensor([r["n"] for r in records], dtype=torch.long),
             path=torch.as_tensor(path_arr, dtype=torch.long),
             path_len=torch.as_tensor([len(p) for p in paths], dtype=torch.long),
+            lone_delta=torch.as_tensor(
+                pad_stack([r["lone"][:, None] for r in records], _DELTA_RANGE)[:, :, 0], dtype=torch.long
+            ),
+            reagent_mask=torch.as_tensor(
+                pad_stack([r["reagent"][:, None] for r in records])[:, :, 0], dtype=torch.float
+            ),
         )
         return out
 
@@ -322,56 +352,51 @@ class CollateReactron(_MolEvalMixin, _Collate):
 
 
 class CollateReactronFaithful(_MolEvalMixin, _Collate):
-    """Featurize a faithful-Reactron batch with electron-path endpoint targets.
+    """Featurize a faithful-Reactron batch: graph tensors + electron-arrow sequence.
 
-    Produces the graph tensors shared with :class:`CollateReactron` plus, per step,
-    the electron path's source/sink atom indices (the arrow endpoints predicted by
-    :class:`models.reactron.ReactronFaithful`).  A terminating step (``reactant ==
-    product``) or a step whose electron flow is not a single alternating chain has
-    no path and is marked null with ``source == sink == -1``.
+    Unlike :class:`CollateReactron` (dense BE-delta targets for the baseline), this
+    emits the step's ordered ``(source, sink)`` electron-pair arrows
+    (:func:`chem.electron_arrows`) so the model can be trained on the paper's
+    single-arrow, ``k**2 + 1`` prediction with a per-arrow sequential roll-out.  A
+    terminating or non-linear-flow step has an empty arrow list (predict null).
     """
 
     def featurize(self, step: tuple[str, str, str]) -> dict:
         reactant, product, _ = step
         atom_index, atom_scalars, rbe = featurize_be(mol_from_mapped_smiles(reactant))
-        path = (
-            None
-            if reactant == product
-            else electron_path(extract_changes(rbe, be_matrix_from_smiles(product)))
-        )
-        source, sink = (path[0], path[-1]) if path is not None else (-1, -1)
+        arrows = [] if reactant == product else (electron_arrows(rbe, be_matrix_from_smiles(product)) or [])
         record = self._record(step)
         record.update(
             atom_index=atom_index.astype(np.int16),
             atom_scalars=atom_scalars,
             n=len(atom_index),
             rbe=be_to_sparse(rbe),
-            source=source,
-            sink=sink,
+            arrows=np.array(arrows, dtype=np.int64).reshape(-1, 2),
         )
         return record
 
     def collate(self, records: list[dict]) -> dict:
-        atom_index, atom_scalars, bond_order, dist, lengths = [], [], [], [], []
+        bond_order, dist = [], []
         for r in records:
             bo = _bond_order(sparse_to_be(r["n"], *r["rbe"]))
-            atom_index.append(r["atom_index"])
-            atom_scalars.append(r["atom_scalars"])
             bond_order.append(bo)
             dist.append(graph_distance(bo))
-            lengths.append(r["n"])
+        arrows = [r["arrows"] for r in records]
+        max_arrows = max((a.shape[0] for a in arrows), default=0)
+        arrow_arr = np.full((len(records), max_arrows, 2), _STOP, dtype=np.int64)
+        for k, a in enumerate(arrows):
+            arrow_arr[k, : a.shape[0]] = a
         out = self._strings(records)
         out.update(
             atom_index=torch.as_tensor(
-                pad_stack([a[:, None] for a in atom_index])[:, :, 0], dtype=torch.long
+                pad_stack([r["atom_index"][:, None] for r in records])[:, :, 0], dtype=torch.long
             ),
-            atom_scalars=torch.as_tensor(pad_stack(atom_scalars), dtype=torch.float),
+            atom_scalars=torch.as_tensor(pad_stack([r["atom_scalars"] for r in records]), dtype=torch.float),
             bond_order=torch.as_tensor(pad_stack_matrix(bond_order), dtype=torch.float),
             dist=torch.as_tensor(pad_stack_matrix(dist), dtype=torch.long),
-            lengths=torch.as_tensor(lengths, dtype=torch.long),
-            gt_source=torch.as_tensor([r["source"] for r in records], dtype=torch.long),
-            gt_sink=torch.as_tensor([r["sink"] for r in records], dtype=torch.long),
-            is_null=torch.as_tensor([r["source"] < 0 for r in records], dtype=torch.bool),
+            lengths=torch.as_tensor([r["n"] for r in records], dtype=torch.long),
+            arrows=torch.as_tensor(arrow_arr, dtype=torch.long),
+            arrow_count=torch.as_tensor([a.shape[0] for a in arrows], dtype=torch.long),
         )
         return out
 

@@ -10,7 +10,7 @@ import numpy as np
 from rdkit import Chem
 from rdkit import RDLogger
 from scipy.sparse import csr_matrix
-from scipy.sparse.csgraph import shortest_path
+from scipy.sparse.csgraph import connected_components, shortest_path
 
 RDLogger.DisableLog("rdApp.*")
 
@@ -426,27 +426,32 @@ def electron_path(changes: Changes) -> list[int] | None:
     endpoints = [a for a, nbrs in adjacency.items() if len(nbrs) == 1]
     if len(endpoints) != 2:
         return None
-    start = min(endpoints)
-    if adjacency[start][0][1] != -1:
-        start = max(endpoints)
-    path = [start]
-    visited_edges: set[frozenset[int]] = set()
-    current = start
-    expected = -1
-    while True:
-        nexts = [(nbr, sign) for nbr, sign in adjacency[current] if frozenset((current, nbr)) not in visited_edges]
-        if len(nexts) == 0:
-            break
-        nbr, sign = nexts[0]
-        if sign != expected:
-            return None
-        visited_edges.add(frozenset((current, nbr)))
-        path.append(nbr)
-        current = nbr
-        expected = -expected
-    if len(visited_edges) != len(changes.bonds):
-        return None
-    return path
+    # An electron path alternates broken/formed bonds but may *start* with either:
+    # a lone-pair-sourced chain forms a bond first.  Try both endpoints as the start
+    # and accept whichever yields a consistent alternation, so add-first chains are
+    # not wrongly rejected (the ordering is inverted by ``path_bond_changes`` using
+    # the reactant BE to fix the first edge's sign).
+    for start in sorted(endpoints):
+        path = [start]
+        visited_edges: set[frozenset[int]] = set()
+        current = start
+        expected = adjacency[start][0][1]
+        consistent = True
+        while True:
+            nexts = [(nbr, sign) for nbr, sign in adjacency[current] if frozenset((current, nbr)) not in visited_edges]
+            if len(nexts) == 0:
+                break
+            nbr, sign = nexts[0]
+            if sign != expected:
+                consistent = False
+                break
+            visited_edges.add(frozenset((current, nbr)))
+            path.append(nbr)
+            current = nbr
+            expected = -expected
+        if consistent and len(visited_edges) == len(changes.bonds):
+            return path
+    return None
 
 
 def path_to_changes(path: list[int]) -> Changes:
@@ -482,6 +487,113 @@ def path_to_changes(path: list[int]) -> Changes:
         sign = -sign
     lone = [(i, -s) for i, s in bond_sum.items() if s != 0]
     return Changes(bonds=bonds, lone=lone)
+
+
+def electron_arrows(reactant_be: np.ndarray, product_be: np.ndarray) -> list[tuple[int, int]] | None:
+    """Decompose a step into an ordered list of single-electron-pair arrows.
+
+    Reactron predicts the reaction one **arrow** at a time (source -> sink electron
+    pair).  A linear-electron-flow step's electron path ``[a_0, ..., a_L]`` (ordered
+    from the lone-pair **donor** endpoint to the **acceptor** endpoint) is exactly
+    the sequence of arrows ``(a_i, a_{i+1})``: each arrow moves one pair from
+    ``a_i`` to ``a_{i+1}``.  Whether that pair *forms* a new bond or *breaks* an
+    existing one is inferred from the running bond-electron matrix at decode time
+    (see :func:`apply_arrow`), so the atom-pair sequence is all that is stored.
+
+    The donor endpoint is the path end whose lone-pair electrons decrease; the
+    acceptor endpoint is the end whose lone-pair electrons increase.  Steps that are
+    not a single alternating chain, or whose endpoints do not show the expected
+    donor/acceptor lone-pair change, return ``None`` (unrepresentable — treated as a
+    terminating/null step, the linear-electron-flow ceiling).
+
+    Parameters
+    ----------
+    reactant_be, product_be : np.ndarray
+        Symmetric BE matrices (same atom indexing).
+
+    Returns
+    -------
+    list of (int, int) or None
+        Ordered ``(source_atom, sink_atom)`` arrows, or ``None`` if not representable.
+    """
+    changes = extract_changes(reactant_be, product_be)
+    chain = electron_path(changes)
+    if chain is None:
+        return None
+    lone_map = dict(changes.lone)
+    donor, acceptor = lone_map.get(chain[0], 0), lone_map.get(chain[-1], 0)
+    if donor < 0 and acceptor > 0:
+        ordered = chain
+    elif acceptor < 0 and donor > 0:
+        ordered = chain[::-1]
+    else:
+        return None
+    return [(ordered[i], ordered[i + 1]) for i in range(len(ordered) - 1)]
+
+
+def apply_arrow(be: np.ndarray, source: int, sink: int) -> np.ndarray:
+    """Apply one electron-pair arrow ``source -> sink`` to a BE matrix.
+
+    If the two atoms are already bonded the arrow **breaks** one bond order and
+    localizes the freed pair as a lone pair on the ``sink``; otherwise it **forms**
+    one bond order, drawing the pair from a lone pair on the ``source``.  Every arrow
+    conserves electrons (a pair leaves one site and arrives at another).
+
+    Parameters
+    ----------
+    be : np.ndarray
+        Symmetric BE matrix (modified copy returned).
+    source, sink : int
+        Ordered arrow endpoints.
+
+    Returns
+    -------
+    np.ndarray
+        The BE matrix after the arrow.
+    """
+    out = be.copy()
+    if out[source, sink] > 0:
+        out[source, sink] -= 1.0
+        out[sink, source] -= 1.0
+        out[sink, sink] += 2.0
+    else:
+        out[source, sink] += 1.0
+        out[sink, source] += 1.0
+        out[source, source] -= 2.0
+    return out
+
+
+def path_bond_changes(path: list[int], reactant_be: np.ndarray) -> list[tuple[int, int, int]]:
+    """Bond-order changes along an electron path, signs read from the reactant BE.
+
+    The first edge is a bond removal (delta ``-2``) if that bond already exists in
+    the reactant, otherwise a bond formation (``+2``); subsequent edges strictly
+    alternate.  Reading the first sign from the reactant makes both remove-first and
+    lone-pair-sourced (form-first) chains decode correctly.  Unlike
+    :func:`path_to_changes` this returns *only* the bond changes -- the lone-pair
+    localization (which a bare atom path cannot encode) is predicted separately by
+    the model, making the reconstruction lossless for the chains it represents.
+
+    Parameters
+    ----------
+    path : list of int
+        Ordered atom indices of the electron path.
+    reactant_be : np.ndarray
+        Reactant BE matrix, used to sign the first edge.
+
+    Returns
+    -------
+    list of (int, int, int)
+        ``(i, j, delta)`` bond-order changes with ``i < j`` in electron units.
+    """
+    i0, j0 = (path[0], path[1]) if path[0] < path[1] else (path[1], path[0])
+    sign = -2 if reactant_be[i0, j0] > 0 else 2
+    bonds: list[tuple[int, int, int]] = []
+    for a, b in zip(path[:-1], path[1:]):
+        i, j = (a, b) if a < b else (b, a)
+        bonds.append((i, j, sign))
+        sign = -sign
+    return bonds
 
 
 def encode_moves(changes: Changes) -> str:
@@ -919,6 +1031,34 @@ def graph_distance(bond_order: np.ndarray, max_dist: int = 8) -> np.ndarray:
     close = raw <= max_dist
     dist[close] = raw[close].astype(np.int64)
     return dist
+
+
+def spectator_mask(bond_order: np.ndarray, path_atoms: list[int]) -> np.ndarray:
+    """Mark atoms whose molecule (connected component) is untouched by the step.
+
+    ELECTRO's reagent embedding ``g^reagent(M_e)`` is a graph-level embedding of the
+    reagent (spectator) molecules — the reactant fragments that take no part in the
+    electron path.  A molecule is a spectator iff none of its atoms appear on the
+    path.  This is the per-step analogue of the reference implementation's
+    reactant/reagent split (``split_reagents``), computed here from the bond-order
+    connectivity so no separate reagent field is needed in the data.
+
+    Parameters
+    ----------
+    bond_order : np.ndarray
+        ``(N, N)`` bond-order adjacency (BE off-diagonal).
+    path_atoms : list of int
+        Atom indices lying on the step's electron path (empty for a terminating step).
+
+    Returns
+    -------
+    np.ndarray
+        ``(N,)`` float mask, ``1.0`` for spectator (reagent) atoms.
+    """
+    n = bond_order.shape[0]
+    _, labels = connected_components(csr_matrix(bond_order != 0), directed=False)
+    touched = {int(labels[a]) for a in path_atoms}
+    return np.array([labels[i] not in touched for i in range(n)], dtype=np.float32)
 
 
 def pad_stack(arrays: list[np.ndarray], pad_value: float = 0.0) -> np.ndarray:

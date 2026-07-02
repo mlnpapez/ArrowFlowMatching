@@ -21,6 +21,7 @@ are not consulted at decode time.
 from __future__ import annotations
 
 import heapq
+import math
 
 import numpy as np
 import torch
@@ -30,8 +31,8 @@ from chem import (
     ELEM_LIST,
     NUM_ATOM_SCALARS,
     Changes,
+    apply_arrow,
     apply_changes,
-    path_to_changes,
     product_smiles_from_be,
 )
 from models.base import BaseMechModel, StepResult, make_step_result
@@ -427,64 +428,8 @@ class Reactron(BaseMechModel):
 
 
 # ===========================================================================
-# Faithful Reactron (Chen et al., 2025): reactive pooling + path prediction
+# Faithful Reactron (Chen et al., 2025): reactive pooling + arrow prediction
 # ===========================================================================
-
-def _enumerate_alt_paths(
-    bonded: np.ndarray, source: int, sink: int, max_bonds: int, cap: int = 64
-) -> list[list[int]]:
-    """Enumerate alternating remove/add electron paths from ``source`` to ``sink``.
-
-    An electron path is a chain of atoms whose consecutive edges alternate between
-    breaking an existing bond (remove) and forming a new one (add), starting with a
-    remove — exactly the linear-electron-flow convention inverted by
-    :func:`chem.path_to_changes`.  Reactron predicts only the path *endpoints*
-    (the reactive source and sink atoms); the intermediate atoms that realise the
-    arrow are recovered here by a bounded depth-first search over the reactant
-    bond graph.
-
-    Parameters
-    ----------
-    bonded : np.ndarray
-        ``(N, N)`` boolean reactant adjacency (off-diagonal bond order > 0).
-    source : int
-        Path start atom (its first edge breaks a bond).
-    sink : int
-        Path end atom.
-    max_bonds : int
-        Maximum number of bonds (edges) in an enumerated path.
-    cap : int
-        Maximum number of paths to return (guards the rare high-degree blow-up).
-
-    Returns
-    -------
-    list of list of int
-        Atom-index paths from ``source`` to ``sink``; empty if none exist.
-    """
-    n = bonded.shape[0]
-    out: list[list[int]] = []
-
-    def dfs(current: int, visited: set[int], path: list[int], remove_next: bool) -> None:
-        nbonds = len(path) - 1
-        if current == sink and nbonds >= 1:
-            out.append(list(path))
-            return
-        # The endpoints carry the only net change, so a path terminates at the sink;
-        # stop once the bond budget is spent or enough paths are collected.
-        if nbonds >= max_bonds or len(out) >= cap:
-            return
-        # On the final allowed bond the path must close onto the sink, so only the
-        # sink is considered — this is what bounds the add-edge branching (which
-        # could otherwise reach every non-bonded atom).
-        targets = [sink] if nbonds == max_bonds - 1 else range(n)
-        for b in targets:
-            joins = bonded[current, b] if remove_next else (not bonded[current, b] and b != current)
-            if joins and b not in visited:
-                dfs(b, visited | {b}, path + [b], not remove_next)
-
-    dfs(source, {source}, [source], True)
-    return out
-
 
 class ReactiveAttention(nn.Module):
     """Multi-head attention over path candidates with a LocalTransform gated skip.
@@ -520,39 +465,41 @@ class ReactiveAttention(nn.Module):
 
 
 class ReactronFaithful(BaseMechModel):
-    """Faithful Reactron: reactive pooling + electron-path prediction.
+    """Faithful Reactron (Chen et al., 2025): single-arrow ``k**2 + 1`` prediction.
 
-    A close reimplementation of Reactron (Chen et al., 2025,
-    https://arxiv.org/pdf/2503.10197) following its actual prediction mechanism
-    rather than a dense bond-electron-matrix delta (see :class:`Reactron` for the
-    latter).  The pipeline mirrors the paper:
+    A reimplementation of Reactron following the paper's actual mechanism --
+    *sequentially predicting the electron movements of the arrow-pushing diagram* --
+    rather than a dense BE-matrix delta.  Each elementary step is decomposed into an
+    ordered sequence of single electron-pair **arrows** ``(source, sink)``
+    (:func:`chem.electron_arrows`); the model predicts one arrow at a time and rolls
+    them out, re-encoding the intermediate BE matrix after each, until it predicts
+    the *null* (stop) class.  The per-step pipeline mirrors the paper:
 
-    1. GRU-MPNN atom encoder (Eq. 1), bond-order-weighted messages.
-    2. **Reactive pooling** (Eqs. 4-5): two MLPs score every atom as a reaction
-       *source* and *sink*; the top-``k`` of each are kept, reducing the candidate
-       set from ``O(N**2)`` to ``O(k**2)``.
-    3. **Path candidates** (Eqs. 6-7): the ``k x k`` source-sink pairs, each
-       featurised as ``[h_source || h_sink || dist_emb(bucket)]`` with the Eq. 7
-       graph-distance buckets.
+    1. GRU-MPNN atom encoder (Eq. 1), bond-order-weighted messages, re-run on the
+       intermediate graph before every arrow.
+    2. **Reactive pooling** (Eqs. 4-5): two MLPs score every atom's source and sink
+       reactivity; the top-``pool_k`` source and top-``pool_k`` sink atoms are kept,
+       giving ``k**2`` candidate arrows -- the paper's ``O((V+E)**2) -> O(k**2)``
+       efficiency win.
+    3. **Path candidates** (Eqs. 6-7): each candidate is ``[h_source || h_sink ||
+       dist_emb]`` with the graph-distance buckets, projected to ``dim``.
     4. **Reactive attention** (Eq. 8): :class:`ReactiveAttention` layers exchange
        information across the ``k**2`` candidates.
-    5. **Path classifier** (Eqs. 9-10): a ``k**2 + 1`` softmax whose extra null
-       class signals "stop" — used here for terminating steps and for steps whose
-       electron flow is not a single alternating chain.
+    5. **Path classifier** (Eqs. 9-10): a per-candidate score plus a learned null
+       logit, softmaxed over ``k**2 + 1`` classes (null = stop).
 
-    The training target is the electron path's endpoints; the loss is Reactron's
-    ``CE(path) + lambda * (CE(source) + CE(sink))`` (Eq. 11) with ``lambda = 1`` on
-    the first epoch and ``aux_weight`` thereafter, plus path label smoothing.  At
-    inference the predicted source/sink atoms are turned into product molecules by
-    enumerating the alternating electron paths between them
-    (:func:`_enumerate_alt_paths`).
+    The loss is Eq. 11: ``CE(path) + lambda (CE(source) + CE(sink))`` with path
+    label smoothing and ``lambda = 1`` on the first epoch, ``aux_weight`` after.
 
-    Faithfulness notes for this dataset.  Hydrogens are explicit atoms here, so the
-    paper's hydrogen-vertex split (Eq. 2) — whose purpose is to expose implicit H
-    as arrow termini — is already provided by the graph.  Electron-path endpoints
-    are likewise always atoms, so source/sink pooling runs over atoms rather than
-    additionally splitting bond vertices (Eq. 3); the core reactive-pooling /
-    path-attention / null-path math is preserved.
+    Faithfulness note.  Hydrogens are explicit atoms here, so the paper's
+    hydrogen-vertex split (Eq. 2) is already provided by the graph.  A single arrow
+    ``(source, sink)`` is applied by :func:`chem.apply_arrow`, which *forms* a bond
+    (source donates a lone pair) when the two atoms are unbonded and *breaks* one
+    (localizing the pair on the sink) otherwise -- so a breaking-bond source is
+    represented by its atom pair rather than a separate bond vertex (Eq. 3), and no
+    chain interior ever needs reconstructing.  Steps that are not a single
+    alternating electron flow are unrepresentable and collapse to null (the
+    linear-electron-flow ceiling).
 
     Parameters
     ----------
@@ -565,13 +512,13 @@ class ReactronFaithful(BaseMechModel):
     heads : int
         Attention heads (paper: 4).
     pool_k : int
-        Source/sink atoms kept by reactive pooling (paper: 8).
+        Source/sink atoms kept by pooling (paper: 8).
     aux_weight : float
-        Steady-state weight ``lambda`` on the source/sink losses (paper: 0.5).
+        Weight ``lambda`` on the pooling loss after the first epoch (paper: 0.5).
     label_smoothing : float
-        Label smoothing on the path cross-entropy (paper: 0.01).
-    max_path_bonds : int
-        Maximum bonds in a decoded electron path.
+        Path-classifier label smoothing (paper: 0.01).
+    max_arrows : int
+        Roll-out cap on the number of decoded arrows per step.
     """
 
     def __init__(
@@ -583,125 +530,141 @@ class ReactronFaithful(BaseMechModel):
         pool_k: int = 8,
         aux_weight: float = 0.5,
         label_smoothing: float = 0.01,
-        max_path_bonds: int = 3,
+        max_arrows: int = 8,
         **kwargs,
     ):
         super().__init__(**kwargs)
         self.k = pool_k
         self.aux_weight = aux_weight
         self.label_smoothing = label_smoothing
-        self.max_path_bonds = max_path_bonds
+        self.max_arrows = max_arrows
         self.encoder = MPNN(dim, mp_iters)
-        self.source_head = nn.Sequential(nn.Linear(dim, dim), nn.ReLU(), nn.Linear(dim, 1))
-        self.sink_head = nn.Sequential(nn.Linear(dim, dim), nn.ReLU(), nn.Linear(dim, 1))
-        self.dist_emb = nn.Embedding(_MAX_DIST_BUCKET, dim)
-        self.path_proj = nn.Linear(3 * dim, dim)
-        self.reactive = nn.ModuleList([ReactiveAttention(dim, heads) for _ in range(attn_layers)])
-        self.path_head = nn.Sequential(nn.Linear(dim, dim), nn.ReLU(), nn.Linear(dim, 1))
-        self.null_head = nn.Sequential(nn.Linear(dim, dim), nn.ReLU(), nn.Linear(dim, 1))
+        self.source_head = nn.Sequential(nn.Linear(dim, dim), nn.ReLU(), nn.Linear(dim, 1))  # Eq 4
+        self.sink_head = nn.Sequential(nn.Linear(dim, dim), nn.ReLU(), nn.Linear(dim, 1))    # Eq 5
+        self.dist_emb = nn.Embedding(_MAX_DIST_BUCKET, dim)                                  # Eq 7
+        self.pair_proj = nn.Linear(3 * dim, dim)                                             # Eq 6
+        self.reactive = nn.ModuleList([ReactiveAttention(dim, heads) for _ in range(attn_layers)])  # Eq 8
+        self.path_head = nn.Sequential(nn.Linear(dim, dim), nn.ReLU(), nn.Linear(dim, 1))    # Eq 9
+        self.null_logit = nn.Parameter(torch.zeros(1))                                       # Eq 10 null class
 
     @property
     def model_name(self) -> str:
         return "reactron_faithful"
 
-    def _encode(self, batch: dict) -> tuple[torch.Tensor, torch.Tensor]:
-        """Encode the batch graphs into ``(h, node_mask)`` atom embeddings."""
-        lengths = batch["lengths"]
-        n = batch["atom_index"].size(1)
-        node_mask = torch.arange(n, device=lengths.device)[None, :] < lengths[:, None]
-        h = self.encoder(batch["atom_index"], batch["atom_scalars"], batch["bond_order"], node_mask)
-        return h, node_mask
+    # ------------------------------------------------------------------
+    # Encoding
+    # ------------------------------------------------------------------
 
-    def _pool_scores(self, h: torch.Tensor, node_mask: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Per-atom source/sink reactive-pooling scores (Eqs. 4-5), padding masked."""
-        neg = torch.finfo(h.dtype).min
-        source = self.source_head(h).squeeze(-1).masked_fill(~node_mask, neg)
-        sink = self.sink_head(h).squeeze(-1).masked_fill(~node_mask, neg)
-        return source, sink
+    def _node_mask(self, lengths: torch.Tensor, n: int) -> torch.Tensor:
+        """Boolean ``(B, N)`` real-atom mask."""
+        return torch.arange(n, device=lengths.device)[None, :] < lengths[:, None]
 
-    def _path_logits(
-        self,
-        h: torch.Tensor,
-        node_mask: torch.Tensor,
-        src_idx: torch.Tensor,
-        snk_idx: torch.Tensor,
-        dist: torch.Tensor,
-        lengths: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Score the ``k**2`` source x sink path candidates plus the null path.
+    def _intermediate_bond_orders(self, batch: dict) -> torch.Tensor:
+        """Bond-order adjacencies ``M_0..M_A`` after each ground-truth arrow.
+
+        Applies the arrow sequence one pair at a time: an arrow *forms* a bond
+        (+1 order) if the atoms are currently unbonded, else *breaks* one (-1).
+
+        Parameters
+        ----------
+        batch : dict
+            Collated batch with ``bond_order`` ``(B, N, N)``, ``arrows`` ``(B, A, 2)``
+            and ``arrow_count`` ``(B,)``.
+
+        Returns
+        -------
+        torch.Tensor
+            ``(B, A + 1, N, N)`` intermediate bond-order adjacencies.
+        """
+        bo = batch["bond_order"]
+        arrows = batch["arrows"]
+        count = batch["arrow_count"]
+        b, n, _ = bo.shape
+        a_max = arrows.size(1)
+        batch_idx = torch.arange(b, device=bo.device)
+        orders = [bo]
+        current = bo
+        for p in range(a_max):
+            s = arrows[:, p, 0]
+            t = arrows[:, p, 1]
+            valid = (s >= 0) & (t >= 0) & (p < count)
+            ss, tt = s.clamp(min=0), t.clamp(min=0)
+            exists = current[batch_idx, ss, tt] > 0
+            delta = torch.where(exists, -1.0, 1.0) * valid.float()
+            current = current.clone()
+            current[batch_idx, ss, tt] = current[batch_idx, ss, tt] + delta
+            current[batch_idx, tt, ss] = current[batch_idx, tt, ss] + delta
+            orders.append(current)
+        return torch.stack(orders, dim=1)
+
+    def _encode(self, batch: dict, bond_orders: torch.Tensor, node_mask: torch.Tensor) -> torch.Tensor:
+        """Encode a ``(B, P, N, N)`` stack of graphs -> ``(B, P, N, dim)`` embeddings."""
+        b, p, n, _ = bond_orders.shape
+        atom_index = batch["atom_index"].unsqueeze(1).expand(b, p, n).reshape(b * p, n)
+        atom_scalars = batch["atom_scalars"].unsqueeze(1).expand(b, p, n, NUM_ATOM_SCALARS).reshape(b * p, n, -1)
+        mask = node_mask.unsqueeze(1).expand(b, p, n).reshape(b * p, n)
+        h = self.encoder(atom_index, atom_scalars, bond_orders.reshape(b * p, n, n), mask)
+        return h.view(b, p, n, -1)
+
+    # ------------------------------------------------------------------
+    # Pooling + candidate scoring
+    # ------------------------------------------------------------------
+
+    def _pool(self, score: torch.Tensor, node_mask: torch.Tensor, force: torch.Tensor | None) -> torch.Tensor:
+        """Top-``k`` reactive-pooling indices, teacher-forcing ``force`` atoms in."""
+        neg = torch.finfo(score.dtype).min
+        score = score.masked_fill(~node_mask, neg)
+        if force is not None:
+            score = score.masked_fill(force, -neg)
+        return score.topk(min(self.k, score.size(1)), dim=1).indices
+
+    def _candidate_logits(self, h: torch.Tensor, src_pool: torch.Tensor, sink_pool: torch.Tensor,
+                          dist: torch.Tensor) -> torch.Tensor:
+        """Score the ``k**2`` candidate arrows plus the null class (Eqs 6-10).
 
         Parameters
         ----------
         h : torch.Tensor
-            ``(B, N, dim)`` atom embeddings.
-        node_mask : torch.Tensor
-            ``(B, N)`` boolean atom mask.
-        src_idx, snk_idx : torch.Tensor
-            ``(B, k)`` pooled source / sink atom indices.
+            ``(M, N, dim)`` atom embeddings of the current graph(s).
+        src_pool, sink_pool : torch.Tensor
+            ``(M, k)`` pooled source and sink atom indices.
         dist : torch.Tensor
-            ``(B, N, N)`` graph-distance buckets.
-        lengths : torch.Tensor
-            ``(B,)`` true atom counts.
+            ``(M, N, N)`` graph-distance buckets.
 
         Returns
         -------
-        tuple
-            ``(path_logits, null_logit)`` of shapes ``(B, k**2)`` and ``(B, 1)``.
+        torch.Tensor
+            ``(M, k**2 + 1)`` logits (last column is the null/stop class).
         """
-        b, n, d = h.shape
-        k = self.k
-        hs = h.gather(1, src_idx.unsqueeze(-1).expand(b, k, d))
-        ht = h.gather(1, snk_idx.unsqueeze(-1).expand(b, k, d))
-        d_sn = dist.gather(1, src_idx.unsqueeze(-1).expand(b, k, n)).gather(
-            2, snk_idx.unsqueeze(1).expand(b, k, k)
-        )
-        pair = torch.cat(
-            [
-                hs.unsqueeze(2).expand(b, k, k, d),
-                ht.unsqueeze(1).expand(b, k, k, d),
-                self.dist_emb(d_sn),
-            ],
-            dim=-1,
-        )
-        x = self.path_proj(pair).reshape(b, k * k, d)
-        for layer in self.reactive:
+        m, n, d = h.shape
+        k = src_pool.size(1)
+        hs = h.gather(1, src_pool.unsqueeze(-1).expand(m, k, d))                 # (M,k,d)
+        ht = h.gather(1, sink_pool.unsqueeze(-1).expand(m, k, d))               # (M,k,d)
+        d_sp = dist.gather(1, src_pool.unsqueeze(-1).expand(m, k, n)).gather(
+            2, sink_pool.unsqueeze(1).expand(m, k, k)
+        )                                                                       # (M,k,k)
+        pair = self.pair_proj(torch.cat([
+            hs.unsqueeze(2).expand(m, k, k, d),
+            ht.unsqueeze(1).expand(m, k, k, d),
+            self.dist_emb(d_sp),
+        ], dim=-1))                                                             # (M,k,k,d)  (Eqs 6-7)
+        x = pair.reshape(m, k * k, d)
+        for layer in self.reactive:                                            # Eq 8
             x = layer(x)
-        path_logits = self.path_head(x).squeeze(-1)
-        graph = (h * node_mask.unsqueeze(-1)).sum(1) / lengths.clamp_min(1).unsqueeze(-1)
-        null_logit = self.null_head(graph)
-        return path_logits, null_logit
+        path_logit = self.path_head(x).squeeze(-1)                             # (M,k*k)  (Eq 9)
+        return torch.cat([path_logit, self.null_logit.expand(m, 1)], dim=-1)   # (M,k*k+1)  (Eq 10)
 
-    def _force_candidates(
-        self, scores: torch.Tensor, gt: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Top-``k`` pooling that injects the ground-truth atom (teacher forcing).
-
-        The path target must lie inside the pooled candidate set, so during
-        training the ground-truth source/sink atom replaces the lowest-scoring
-        candidate whenever reactive pooling missed it.  The returned position is
-        the column of the ground-truth atom within the candidate set.
-
-        Parameters
-        ----------
-        scores : torch.Tensor
-            ``(B, N)`` per-atom pooling scores.
-        gt : torch.Tensor
-            ``(B,)`` ground-truth atom index (``-1`` for null steps).
-
-        Returns
-        -------
-        tuple
-            ``(idx, gt_pos)`` of shapes ``(B, k)`` and ``(B,)``.
-        """
-        idx = scores.topk(self.k, dim=1).indices
-        present = (idx == gt.unsqueeze(1)).any(dim=1)
-        replace = (~present) & (gt >= 0)
-        idx[replace, -1] = gt[replace]
-        gt_pos = (idx == gt.clamp_min(0).unsqueeze(1)).float().argmax(dim=1)
-        return idx, gt_pos
+    # ------------------------------------------------------------------
+    # Training
+    # ------------------------------------------------------------------
 
     def training_loss(self, batch: dict) -> torch.Tensor:
-        """Reactron's path + reactive-pooling cross-entropy (Eq. 11).
+        """Eq 11: path CE over the arrow roll-out plus the pooling CE.
+
+        Re-encodes every intermediate graph and, at each roll-out position, teacher-
+        forces the ground-truth arrow's source/sink into the pools, forms the
+        ``k**2`` candidates, and cross-entropies the classifier against the true
+        arrow index (or the null class at the terminal position).
 
         Parameters
         ----------
@@ -713,84 +676,149 @@ class ReactronFaithful(BaseMechModel):
         torch.Tensor
             Scalar loss.
         """
-        h, node_mask = self._encode(batch)
-        source, sink = self._pool_scores(h, node_mask)
-        gt_source, gt_sink, is_null = batch["gt_source"], batch["gt_sink"], batch["is_null"]
-        src_idx, src_pos = self._force_candidates(source, gt_source)
-        snk_idx, snk_pos = self._force_candidates(sink, gt_sink)
-        path_logits, null_logit = self._path_logits(
-            h, node_mask, src_idx, snk_idx, batch["dist"], batch["lengths"]
-        )
-        logits = torch.cat([path_logits, null_logit], dim=-1)
-        null_class = torch.full_like(gt_source, self.k * self.k)
-        target = torch.where(is_null, null_class, src_pos * self.k + snk_pos)
-        path_loss = nn.functional.cross_entropy(logits, target, label_smoothing=self.label_smoothing)
-        # Source/sink CE over the non-null steps only.  ``reduction="sum"`` over the
-        # ignore-masked targets divided by the non-null count reproduces the mean,
-        # but yields 0 (not NaN) for an all-null batch, which the bucketed sampler
-        # occasionally produces when terminating steps cluster by length.
-        denom = (~is_null).sum().clamp_min(1)
-        source_loss = nn.functional.cross_entropy(source, gt_source, ignore_index=-1, reduction="sum") / denom
-        sink_loss = nn.functional.cross_entropy(sink, gt_sink, ignore_index=-1, reduction="sum") / denom
-        # Eq. 11 schedule: lambda = 1 on the first epoch, aux_weight afterwards.
+        lengths = batch["lengths"]
+        n = batch["atom_index"].size(1)
+        node_mask = self._node_mask(lengths, n)
+        bond_orders = self._intermediate_bond_orders(batch)          # (B, A+1, N, N)
+        h_all = self._encode(batch, bond_orders, node_mask)          # (B, A+1, N, d)
+        b, positions = h_all.size(0), h_all.size(1)
+        arrows, count, dist = batch["arrows"], batch["arrow_count"], batch["dist"]
+        a_max = arrows.size(1)
+        batch_idx = torch.arange(b, device=lengths.device)
+
+        ce_sum = h_all.new_zeros(())
+        ce_cnt = h_all.new_zeros(())
+        pool_sum = h_all.new_zeros(())
+        pool_cnt = h_all.new_zeros(())
+        for p in range(positions):
+            active = p <= count                                      # positions 0..count per example
+            is_arrow = p < count                                     # a real arrow (else null/inactive)
+            h_p = h_all[:, p]
+            src_score = self.source_head(h_p).squeeze(-1)
+            sink_score = self.sink_head(h_p).squeeze(-1)
+            s_p = (arrows[:, p, 0] if p < a_max else arrows.new_full((b,), -1)).clamp(min=0)
+            t_p = (arrows[:, p, 1] if p < a_max else arrows.new_full((b,), -1)).clamp(min=0)
+            src_force = torch.zeros(b, n, dtype=torch.bool, device=lengths.device)
+            sink_force = torch.zeros(b, n, dtype=torch.bool, device=lengths.device)
+            src_force[batch_idx, s_p] = is_arrow
+            sink_force[batch_idx, t_p] = is_arrow
+            src_pool = self._pool(src_score, node_mask, src_force)
+            sink_pool = self._pool(sink_score, node_mask, sink_force)
+            logits = self._candidate_logits(h_p, src_pool, sink_pool, dist)
+            # A batch of molecules all smaller than ``self.k`` pools fewer than k
+            # atoms, so the candidate grid (and null index) shrink to the actual pool
+            # width; the target must use that same width or it exceeds the class count.
+            kk = src_pool.size(1)
+            src_rank = (src_pool == s_p.unsqueeze(1)).float().argmax(1)
+            sink_rank = (sink_pool == t_p.unsqueeze(1)).float().argmax(1)
+            target = torch.where(is_arrow, src_rank * kk + sink_rank, logits.new_full((b,), kk * kk).long())
+            ce = nn.functional.cross_entropy(
+                logits, target, reduction="none", label_smoothing=self.label_smoothing
+            )
+            ce_sum = ce_sum + (ce * active.float()).sum()
+            ce_cnt = ce_cnt + active.float().sum()
+            # Pooling CE (Eqs 4-5): reactive atoms are this arrow's source/sink; at
+            # the null position there are none, teaching the pooling to go quiet.
+            node_active = active.unsqueeze(1) & node_mask
+            pool_sum = pool_sum + nn.functional.binary_cross_entropy_with_logits(
+                src_score[node_active], src_force[node_active].float(), reduction="sum"
+            ) + nn.functional.binary_cross_entropy_with_logits(
+                sink_score[node_active], sink_force[node_active].float(), reduction="sum"
+            )
+            pool_cnt = pool_cnt + 2.0 * node_active.sum()
+
         lam = 1.0 if self.current_epoch == 0 else self.aux_weight
-        return path_loss + lam * (source_loss + sink_loss)
+        return ce_sum / ce_cnt.clamp_min(1.0) + lam * (pool_sum / pool_cnt.clamp_min(1.0))
+
+    # ------------------------------------------------------------------
+    # Prediction (sequential arrow roll-out with beam search)
+    # ------------------------------------------------------------------
 
     @torch.no_grad()
     def predict(self, batch: dict, num_samples: int) -> list[StepResult]:
-        """Decode product candidates from the predicted source/sink path scores.
+        """Roll out arrows from the reactant, beam-searching over the ``k**2 + 1``.
+
+        Each beam carries its own running BE matrix; at every roll-out step the
+        intermediate graph is re-encoded, the classifier scores ``k**2`` arrows plus
+        the null (stop) class, and each beam either stops or applies its best arrows.
+        A stopped beam's BE matrix is the predicted product.
 
         Parameters
         ----------
         batch : dict
             Collated on-device batch.
         num_samples : int
-            Number of path candidates to expand into products per step.
+            Beam width.
 
         Returns
         -------
         list of StepResult
             One result per step.
         """
-        h, node_mask = self._encode(batch)
-        source, sink = self._pool_scores(h, node_mask)
-        src_idx = source.topk(self.k, dim=1).indices
-        snk_idx = sink.topk(self.k, dim=1).indices
-        path_logits, null_logit = self._path_logits(
-            h, node_mask, src_idx, snk_idx, batch["dist"], batch["lengths"]
-        )
-        probs = torch.softmax(torch.cat([path_logits, null_logit], dim=-1), dim=-1).cpu().numpy()
-        src_np, snk_np = src_idx.cpu().numpy(), snk_idx.cpu().numpy()
+        lengths = batch["lengths"]
+        n = batch["atom_index"].size(1)
+        node_mask = self._node_mask(lengths, n)
         reactant_mols, reactant_be = batch["reactant_mols"], batch["reactant_be"]
-        sizes = batch["lengths"].tolist()
-        k = self.k
-        matrices, cand_scores = [], []
-        for bi in range(len(batch["reactants"])):
-            size = sizes[bi]
-            be = reactant_be[bi]
-            bonded = (be - np.diag(np.diagonal(be))) > 0
-            p = probs[bi]
-            mats, scores, expanded = [], [], 0
-            for flat in np.argsort(-p):
-                if expanded >= num_samples:
-                    break
-                if flat == k * k:
-                    # Null path: stop / terminating step -> product is the reactant.
-                    mats.append(be.copy())
-                    scores.append(float(p[flat]))
-                    expanded += 1
-                    continue
-                sa, sb = int(src_np[bi, flat // k]), int(snk_np[bi, flat % k])
-                paths = (
-                    _enumerate_alt_paths(bonded, sa, sb, self.max_path_bonds)
-                    if sa < size and sb < size and sa != sb
-                    else []
-                )
-                for path in paths:
-                    mats.append(apply_changes(be, path_to_changes(path)))
-                    scores.append(float(p[flat]))
-                expanded += int(len(paths) > 0)
-            matrices.append(mats)
-            cand_scores.append(scores)
-        candidates = reconstruct(reactant_mols, matrices, cand_scores, product_smiles_from_be)
-        return [make_step_result(c, len(c), aggregate="max") for c in candidates]
+        return [
+            self._beam_one(batch, bi, node_mask, reactant_be[bi], reactant_mols[bi], num_samples)
+            for bi in range(len(reactant_mols))
+        ]
+
+    def _beam_one(self, batch, bi, node_mask, rbe, reactant_mol, beam):
+        """Arrow-roll-out beam search for one step ``bi`` -> ranked StepResult."""
+        device = node_mask.device
+        n = node_mask.size(1)
+        n_real = rbe.shape[0]
+        dist_bi = batch["dist"][bi]
+        atom_index = batch["atom_index"][bi : bi + 1]
+        atom_scalars = batch["atom_scalars"][bi : bi + 1]
+        mask1 = node_mask[bi : bi + 1]
+        beams = [(rbe.copy(), 0.0)]                     # (running BE, log-prob)
+        finished: list[tuple] = []
+        for _ in range(self.max_arrows):
+            if not beams:
+                break
+            bos = torch.zeros(len(beams), n, n, device=device)
+            for li, (be, _) in enumerate(beams):
+                blk = be.copy()
+                np.fill_diagonal(blk, 0.0)
+                bos[li, :n_real, :n_real] = torch.as_tensor(blk, dtype=torch.float, device=device)
+            h = self.encoder(atom_index.expand(len(beams), n), atom_scalars.expand(len(beams), n, NUM_ATOM_SCALARS),
+                             bos, mask1.expand(len(beams), n))
+            src_score = self.source_head(h).squeeze(-1)
+            sink_score = self.sink_head(h).squeeze(-1)
+            src_pool = self._pool(src_score, mask1.expand(len(beams), n), None)
+            sink_pool = self._pool(sink_score, mask1.expand(len(beams), n), None)
+            logp = torch.log_softmax(
+                self._candidate_logits(h, src_pool, sink_pool, dist_bi.unsqueeze(0).expand(len(beams), n, n)), dim=-1
+            )
+            # Pool width can be < self.k for tiny molecules; the null index and the
+            # source/sink unravelling must use the actual width, not self.k.
+            k = src_pool.size(1)
+            candidates = []
+            for li, (be, lp) in enumerate(beams):
+                candidates.append((lp + float(logp[li, k * k]), be, True))         # null = stop
+                topv, topi = logp[li, : k * k].topk(min(beam, k * k))
+                for v, flat in zip(topv.tolist(), topi.tolist()):
+                    si, ti = int(src_pool[li, flat // k]), int(sink_pool[li, flat % k])
+                    if si < n_real and ti < n_real and si != ti:
+                        candidates.append((lp + float(v), apply_arrow(be, si, ti), False))
+            candidates.sort(key=lambda c: c[0], reverse=True)
+            beams = []
+            for score, be, stop in candidates[:beam]:
+                if stop:
+                    finished.append((be, score))
+                else:
+                    beams.append((be, score))
+            finished = sorted(finished, key=lambda c: c[1], reverse=True)[:beam]
+        finished.extend([(be, score) for be, score in beams])
+        return self._decode(finished, rbe, reactant_mol, beam)
+
+    def _decode(self, finished, rbe, reactant_mol, beam):
+        """Rank finished beams' BE matrices into a StepResult."""
+        pairs = sorted(finished, key=lambda c: c[1], reverse=True)[:beam] or [(rbe.copy(), 0.0)]
+        matrices = [be for be, _ in pairs]
+        top = max(s for _, s in pairs)
+        cand_scores = [math.exp(s - top) for _, s in pairs]
+        candidates = reconstruct([reactant_mol], [matrices], [cand_scores], product_smiles_from_be)
+        return make_step_result(candidates[0], beam, aggregate="max")

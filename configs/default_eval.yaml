@@ -14,6 +14,8 @@ ckpt_path: outputs/runs/${model_name}/checkpoints/best.ckpt
 data:
   root: data/flower_new_dataset
   test_limit: null
+  # Split to evaluate: "test" (default) or "val" (e.g. to track val Top-1 mid-run).
+  eval_split: test
 
 outputs_dir: outputs
 

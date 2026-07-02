@@ -345,8 +345,11 @@ class MechDataModule(pl.LightningDataModule):
             self.train_ds = self._featurized("train", train_steps, (limit, subsample, self.cfg.seed))
             self.val_ds = self._featurized("val", val_steps, ())
         if stage == "test":
+            # ``eval_split`` (default "test") lets the eval entrypoint score the
+            # validation split too, e.g. to track val Top-1 while a run trains.
+            split = self.cfg.data.get("eval_split", "test")
             self.test_ds = load_split(
-                os.path.join(root, "test.txt"),
+                os.path.join(root, f"{split}.txt"),
                 limit=self.cfg.data.get("test_limit"),
             )
 

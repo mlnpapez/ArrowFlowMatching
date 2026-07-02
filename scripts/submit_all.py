@@ -10,6 +10,7 @@ MODELS = [
     # "flower_large",
     "electro",
     "reactron",
+    "reactron_faithful",
     "molecular_transformer",
     "graph2smiles",
     # "graph2smiles_h",

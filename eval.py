@@ -70,8 +70,10 @@ def main(cfg: DictConfig) -> None:
         json.dump(metrics, f, indent=2)
 
     print(f"\n=== {cfg.model_name} ===")
-    print(f"Top-1 step accuracy: {metrics['step_accuracy'][0]:.4f}")
-    print(f"Top-10 step accuracy: {metrics['step_accuracy'][-1]:.4f}")
+    print(f"Top-1  step accuracy:    {metrics['step_accuracy'][0]:.4f}")
+    print(f"Top-10 step accuracy:    {metrics['step_accuracy'][-1]:.4f}")
+    print(f"Top-1  pathway accuracy: {metrics['pathway_accuracy'][0]:.4f}")
+    print(f"Top-10 pathway accuracy: {metrics['pathway_accuracy'][-1]:.4f}")
     print(f"Validity: {metrics['validity']:.4f}")
     print(f"Electron conservation: {metrics['electron']:.4f}")
     print(f"Metrics written to {out_path}")
