@@ -1,0 +1,160 @@
+"""Plot Top-k accuracy curves and conservation bar chart for all trained models."""
+import json
+from pathlib import Path
+from typing import Dict, List
+
+from pylatex import Document, NoEscape, TikZ
+
+RUNS_DIR = Path("outputs/runs")
+OUTPUT_FILE = Path("outputs/model_comparison")
+
+MODEL_COLORS = [
+    (42, 120, 214), (27, 175, 122), (237, 161, 0), (0, 131, 0),
+    (74, 58, 167), (227, 73, 72), (232, 123, 164), (235, 104, 52),
+]
+
+BAR_GROUPS = [
+    ("validity", "Validity"),
+    ("electron", "Electron"),
+    ("heavy_atom", "Atom"),
+    ("proton", "Proton"),
+]
+
+
+def load_metrics(runs_dir: Path) -> Dict[str, dict]:
+    """Load metrics.json for every model directory under ``runs_dir``.
+
+    Parameters
+    ----------
+    runs_dir : Path
+        Directory containing one subdirectory per model, each holding a
+        ``metrics.json`` file.
+
+    Returns
+    -------
+    Dict[str, dict]
+        Mapping from model name to its parsed metrics dictionary.
+    """
+    metrics_files = sorted(runs_dir.glob("*/metrics.json"))
+    return {f.parent.name: json.loads(f.read_text()) for f in metrics_files}
+
+
+def create_document(n_models: int) -> Document:
+    """Create a standalone LaTeX document configured for pgfplots groupplot.
+
+    Parameters
+    ----------
+    n_models : int
+        Number of models to define colors for.
+
+    Returns
+    -------
+    Document
+        pylatex Document with pgfplots/groupplots packages and model colors.
+    """
+    doc = Document(documentclass="standalone", document_options="preview",
+                    geometry_options={"margin": "0.5cm"})
+    doc.packages.append(NoEscape(r"\usepackage{pgfplots}"))
+    doc.packages.append(NoEscape(r"\pgfplotsset{compat=1.18}"))
+    doc.packages.append(NoEscape(r"\usepgfplotslibrary{groupplots}"))
+    for i in range(n_models):
+        r, g, b = MODEL_COLORS[i % len(MODEL_COLORS)]
+        doc.packages.append(NoEscape(rf"\definecolor{{modelcolor{i}}}{{RGB}}{{{r},{g},{b}}}"))
+    return doc
+
+
+def add_topk_subplot(pic, models: List[str], metrics: Dict[str, dict],
+                      key: str, ylabel: str, title: str) -> None:
+    """Append one groupplot panel with Top-k curves for all models.
+
+    Parameters
+    ----------
+    pic : pylatex.TikZ
+        Active TikZ picture to append LaTeX commands to.
+    models : List[str]
+        Model names in plotting order.
+    metrics : Dict[str, dict]
+        Parsed metrics keyed by model name.
+    key : str
+        Metrics dictionary key holding the 10-element Top-k list.
+    ylabel : str
+        Y-axis label.
+    title : str
+        Panel title.
+    """
+    pic.append(NoEscape(
+        rf"\nextgroupplot[xlabel={{Top-$k$}}, ylabel={{{ylabel}}}, title={{{title}}}, "
+        r"xtick={1,2,...,10}, ymajorgrids=true, grid style={dashed,opacity=0.3}]"
+    ))
+    for i, model in enumerate(models):
+        coords = " ".join(f"({k + 1},{v:.4f})" for k, v in enumerate(metrics[model][key]))
+        pic.append(NoEscape(
+            rf"\addplot [color=modelcolor{i}, mark=*, mark size=1pt, thick] "
+            rf"coordinates {{{coords}}};"
+        ))
+
+
+def add_conservation_subplot(pic, models: List[str], metrics: Dict[str, dict]) -> None:
+    """Append the grouped bar-chart panel comparing validity and conservation metrics.
+
+    Parameters
+    ----------
+    pic : pylatex.TikZ
+        Active TikZ picture to append LaTeX commands to.
+    models : List[str]
+        Model names in plotting order.
+    metrics : Dict[str, dict]
+        Parsed metrics keyed by model name.
+    """
+    group_labels = ",".join(label for _, label in BAR_GROUPS)
+    bar_width = 0.6 / len(models)
+    pic.append(NoEscape(
+        rf"\nextgroupplot[ybar, bar width={bar_width:.3f}cm, ylabel={{Fraction}}, "
+        r"title={c) Validity \& Conservation}, "
+        rf"symbolic x coords={{{group_labels}}}, xtick=data, "
+        r"ymajorgrids=true, grid style={dashed,opacity=0.3}, "
+        r"legend style={font=\tiny,fill=none,draw=none}, legend pos=outer north east]"
+    ))
+    for i, model in enumerate(models):
+        coords = " ".join(f"({label},{metrics[model][key]:.4f})" for key, label in BAR_GROUPS)
+        legend_entry = model.replace("_", r"\_")
+        pic.append(NoEscape(
+            rf"\addplot [fill=modelcolor{i}, draw=modelcolor{i}] coordinates {{{coords}}};"
+            rf"\addlegendentry{{{legend_entry}}};"
+        ))
+
+
+def build_figure(metrics: Dict[str, dict], output_file: Path) -> None:
+    """Assemble the three-panel groupplot figure and compile it to a PDF.
+
+    Parameters
+    ----------
+    metrics : Dict[str, dict]
+        Parsed metrics keyed by model name.
+    output_file : Path
+        Destination path (without extension) for the .tex/.pdf output.
+    """
+    models = sorted(metrics)
+    doc = create_document(len(models))
+
+    with doc.create(TikZ()) as pic:
+        pic.append(NoEscape(r"\pgfplotsset{every tick label/.append style={font=\footnotesize}}"))
+        pic.append(NoEscape(
+            r"\begin{groupplot}[group style={group size=3 by 1, horizontal sep=55pt}, "
+            r"height=6cm, width=6.5cm, label style={font=\footnotesize}, "
+            r"title style={font=\footnotesize\bfseries}]"
+        ))
+        add_topk_subplot(pic, models, metrics, "step_accuracy",
+                          "Step Accuracy", "a) Top-$k$ Step Accuracy")
+        add_topk_subplot(pic, models, metrics, "pathway_accuracy",
+                          "Pathway Accuracy", "b) Top-$k$ Pathway Accuracy")
+        add_conservation_subplot(pic, models, metrics)
+        pic.append(NoEscape(r"\end{groupplot}"))
+
+    output_file.parent.mkdir(parents=True, exist_ok=True)
+    doc.generate_pdf(str(output_file), clean_tex=False, compiler="pdflatex")
+    print(f"Figure saved to: {output_file}.pdf")
+
+
+if __name__ == "__main__":
+    build_figure(load_metrics(RUNS_DIR), OUTPUT_FILE)
