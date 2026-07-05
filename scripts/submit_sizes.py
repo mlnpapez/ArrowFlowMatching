@@ -44,10 +44,13 @@ SIZES: dict[str, dict[str, list[str]]] = {
     },
     "flower": {
         "nano":  ["model.emb_dim=128", "model.enc_filter_size=512"],
-        # emb192 diverged to NaN at peak LR in epoch 0 (nano emb128 and mini emb256
-        # are stable at the default 3e-4, so this is a borderline instability at this
-        # one width); a cooler 2e-4 peak avoids it.
-        "micro": ["model.emb_dim=192", "model.enc_filter_size=768", "model.lr=2.0e-4"],
+        # flower's ODE NaNs for emb_dim whose per-head width (emb/16) is not a
+        # multiple of 8: emb160 (10) and emb192 (12) both diverge deterministically
+        # in epoch 0 (reproduced across lr 3e-4/2e-4 and seeds 0/1), while emb128
+        # (8), 256 (16), 384 (24), 512 (32) are all stable.  No intermediate emb_dim
+        # sits in that gap, so the micro point instead keeps the stable emb128 and
+        # grows its feed-forward width to reach a distinct ~2.8M budget.
+        "micro": ["model.emb_dim=128", "model.enc_filter_size=1536"],
         "mini":  ["model.emb_dim=256", "model.enc_filter_size=1024"],
         "small": ["model.emb_dim=384", "model.enc_filter_size=1536"],
         "base":  ["model.emb_dim=512", "model.enc_filter_size=2048"],

@@ -94,12 +94,15 @@ def add_topk_subplot(pic, models: List[str], metrics: Dict[str, dict],
     """
     pic.append(NoEscape(
         rf"\nextgroupplot[xlabel={{Top-$k$}}, ylabel={{{ylabel}}}, title={{{title}}}, "
-        r"xtick={1,2,...,10}, ymajorgrids=true, grid style={dashed,opacity=0.3}]"
+        r"xtick={1,2,...,10}, minor tick num=1, xmajorgrids=true, ymajorgrids=true, "
+        r"xminorgrids=true, yminorgrids=true, grid style={dashed,opacity=0.3}, "
+        r"minor grid style={dotted,opacity=0.2}]"
     ))
-    for i, model in enumerate(models):
+    for model in models:
+        ci = MODELS.index(model)
         coords = " ".join(f"({k + 1},{v:.4f})" for k, v in enumerate(metrics[model][key]))
         pic.append(NoEscape(
-            rf"\addplot [color=modelcolor{i}, mark=*, mark size=1pt, thick] "
+            rf"\addplot [color=modelcolor{ci}, mark=*, mark size=1pt, thick] "
             rf"coordinates {{{coords}}};"
         ))
 
@@ -122,14 +125,16 @@ def add_conservation_subplot(pic, models: List[str], metrics: Dict[str, dict]) -
         rf"\nextgroupplot[ybar, bar width={bar_width:.3f}cm, ylabel={{Fraction}}, "
         r"title={c) Validity \& Conservation}, "
         rf"symbolic x coords={{{group_labels}}}, xtick=data, "
-        r"ymajorgrids=true, grid style={dashed,opacity=0.3}, "
+        r"ymajorgrids=true, yminorgrids=true, minor y tick num=1, "
+        r"grid style={dashed,opacity=0.3}, minor grid style={dotted,opacity=0.2}, "
         r"legend style={font=\tiny,fill=none,draw=none}, legend pos=outer north east]"
     ))
-    for i, model in enumerate(models):
+    for model in models:
+        ci = MODELS.index(model)
         coords = " ".join(f"({label},{metrics[model][key]:.4f})" for key, label in BAR_GROUPS)
         legend_entry = model.replace("_", r"\_")
         pic.append(NoEscape(
-            rf"\addplot [fill=modelcolor{i}, draw=modelcolor{i}] coordinates {{{coords}}};"
+            rf"\addplot [fill=modelcolor{ci}, draw=modelcolor{ci}] coordinates {{{coords}}};"
             rf"\addlegendentry{{{legend_entry}}};"
         ))
 
@@ -145,14 +150,17 @@ def build_figure(metrics: Dict[str, dict], output_file: Path) -> None:
         Destination path (without extension) for the .tex/.pdf output.
     """
     models = sorted(metrics)
-    doc = create_document(len(models))
+    # Always define all model colours (keyed by the fixed MODELS order) so the
+    # colour of each model is identical to plot_params_vs_metrics regardless of how
+    # many models are present in this run.
+    doc = create_document(len(MODELS))
 
     with doc.create(TikZ()) as pic:
         pic.append(NoEscape(r"\pgfplotsset{every tick label/.append style={font=\footnotesize}}"))
         pic.append(NoEscape(
             r"\begin{groupplot}[group style={group size=3 by 1, horizontal sep=55pt}, "
             r"height=6cm, width=6.5cm, label style={font=\footnotesize}, "
-            r"title style={font=\footnotesize\bfseries}]"
+            r"title style={font=\footnotesize\bfseries, yshift=-6pt}]"
         ))
         add_topk_subplot(pic, models, metrics, "step_accuracy",
                           "Step Accuracy", "a) Top-$k$ Step Accuracy")

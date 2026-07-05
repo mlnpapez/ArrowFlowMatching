@@ -29,16 +29,23 @@ MODEL_COLORS = [
     (42, 120, 214), (27, 175, 122), (237, 161, 0), (0, 131, 0),
     (74, 58, 167), (227, 73, 72), (232, 123, 164), (235, 104, 52),
 ]
+#: A distinct pgfplots marker per model (same fixed MODELS order as the colours),
+#: so each model is identifiable by both colour and marker shape.
+MODEL_MARKS = [
+    "*", "square*", "triangle*", "diamond*", "pentagon*", "oplus*", "otimes*", "star",
+]
 
 #: (metrics key, is-top-k-list, panel title, y-axis label, extra axis opts).  The
 #: validity/conservation metrics are fractions capped at 1, so their panels pin
-#: ymax just above 1 instead of letting a lone point auto-scale to 1.2.
+#: ymax just above 1 instead of letting a lone point auto-scale to 1.2.  Metric
+#: names match plot_model_comparison exactly (full "Step Accuracy"/"Pathway
+#: Accuracy"; the heavy-atom metric is labelled "Atom" throughout).
 PANELS = [
-    ("step_accuracy", True, "a) Top-1 Step Accuracy", "Step Acc.", ""),
-    ("pathway_accuracy", True, "b) Top-1 Pathway Accuracy", "Pathway Acc.", ""),
+    ("step_accuracy", True, "a) Top-1 Step Accuracy", "Step Accuracy", ""),
+    ("pathway_accuracy", True, "b) Top-1 Pathway Accuracy", "Pathway Accuracy", ""),
     ("validity", False, "c) Validity", "Validity", "ymax=1.02"),
     ("electron", False, "d) Electron Conservation", "Electron", "ymax=1.02"),
-    ("heavy_atom", False, "e) Heavy-Atom Conservation", "Atom", "ymax=1.02"),
+    ("heavy_atom", False, "e) Atom Conservation", "Atom", "ymax=1.02"),
     ("proton", False, "f) Proton Conservation", "Proton", "ymax=1.02"),
 ]
 
@@ -99,9 +106,11 @@ def build_figure(series: Dict[str, dict], output_file: Path) -> None:
         pic.append(NoEscape(
             r"\begin{groupplot}[group style={group size=3 by 2, horizontal sep=48pt, "
             r"vertical sep=42pt}, height=5.5cm, width=6.5cm, "
-            r"label style={font=\footnotesize}, title style={font=\footnotesize\bfseries}, "
-            r"xmode=log, log basis x=10, xlabel={Parameters (M)}, "
-            r"ymajorgrids=true, grid style={dashed,opacity=0.3}]"
+            r"label style={font=\footnotesize}, "
+            r"title style={font=\footnotesize\bfseries, yshift=-6pt}, "
+            r"xmode=log, log basis x=10, xlabel={Parameters (M)}, minor tick num=1, "
+            r"xmajorgrids=true, ymajorgrids=true, xminorgrids=true, yminorgrids=true, "
+            r"grid style={dashed,opacity=0.3}, minor grid style={dotted,opacity=0.2}]"
         ))
         for panel_idx, (key, is_list, title, ylabel, axis_opts) in enumerate(PANELS):
             legend = (", legend style={font=\\tiny,fill=none,draw=none,at={(1.02,1.0)},"
@@ -114,8 +123,8 @@ def build_figure(series: Dict[str, dict], output_file: Path) -> None:
                     f"({m['num_params'] / 1e6:.4f},{_value(m, key, is_list):.4f})" for m in runs
                 )
                 pic.append(NoEscape(
-                    rf"\addplot [color=modelcolor{ci}, mark=*, mark size=1.4pt, thick] "
-                    rf"coordinates {{{coords}}};"
+                    rf"\addplot [color=modelcolor{ci}, only marks, mark={MODEL_MARKS[ci]}, "
+                    rf"mark size=2.4pt] coordinates {{{coords}}};"
                 ))
                 if panel_idx == 2:
                     pic.append(NoEscape(rf"\addlegendentry{{{model.replace('_', r'/')}}}"))
