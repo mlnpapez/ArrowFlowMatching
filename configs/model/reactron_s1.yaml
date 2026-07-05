@@ -1,0 +1,12 @@
+# Sweep: BE-delta reactron at the paper-scale width (overfit probes showed the
+# small model optimizes the exact-match grid better than dim 384).
+defaults:
+  - /model/reactron@_here_
+  - _self_
+
+dim: 128
+attn_layers: 3
+heads: 4
+batch_size: 256
+budget_size: 256
+max_epochs: 10

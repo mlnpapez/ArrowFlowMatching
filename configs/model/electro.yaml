@@ -18,24 +18,41 @@ defaults:
 dim: 256
 ggnn_layers: 4
 max_path: 10
-# Beam re-ranking / aggregation (decode-only).
-length_penalty: 0.0
+# Train on the FULL split (identity + LEF chains + unrepresentable steps as
+# immediate-stop).  The paper filters to the LEF subset, but our val/test are
+# unfiltered (for a fair cross-model comparison); training the continuation head
+# only on LEF steps made it learn "reactive => continue", so on the ~23%
+# unrepresentable reactive val steps (labelled stop) val_cont overfit and the val
+# loss diverged upward while train loss converged.  Training on the full split
+# teaches the stop head to terminate steps it cannot represent, matching val:
+# val_cont drops 0.42 -> 0.08 and the val loss converges DOWNWARD.  The action
+# heads are unaffected (unrepresentable steps carry no add/remove target).
+train_filter: false
+# Beam re-ranking / aggregation (decode-only).  ELECTRO's correct product is
+# almost always inside the beam (Top-10 step acc 0.85 >> Top-1), so the Top-1 gap
+# is a RANKING problem: the raw path log-likelihood is length-biased -- short
+# (2-atom, single-edge) paths accumulate fewer negative terms and outrank the
+# longer correct path.  A decode-only sweep on a fixed checkpoint isolated the fix:
+# normalizing the beam score by (len+1)^length_penalty with length_penalty=1.0
+# recovers the bias (val-subset Top-1 0.699 -> 0.719, pathway 0.347 -> 0.393),
+# while `sum`-marginalizing over paths degrades under the penalty (short-path exp
+# scores dominate).  Best setting: max aggregate, length_penalty 1.0.
+length_penalty: 1.0
 score_aggregate: max
 # Loss weights: the action heads are the primary predictor; the continuation head
-# is weighted 1.0 (paper factorizes p^cont per graph) and the lone-pair
-# localization head is down-weighted so it does not compete with the path CE.
+# is weighted 1.0 (paper factorizes p^cont per graph).  Lone-pair localization is
+# reconstructed deterministically from the fixed-parity path (chem.electro_path_to_
+# changes) exactly as the reference replays the typed remove/add actions, so there
+# is no learned lone head.
 cont_weight: 1.0
-lone_weight: 0.3
 
-# Optimizer.  The old pointer model used lr 1e-3, but the faithful re-encoding
-# architecture (per-step GGNN, three action heads, a continuation head, reagent
-# pooling) diverged at 1e-3: val_loss bottomed at epoch 0 then oscillated up to
-# ~2.3 and never recovered (EarlyStopping fired at epoch 25).  Dropped to 2e-4
-# (still above the paper's 1e-4, safe with cosine decay + grad clipping) with a
-# longer warmup; combined with the mean-pooled aggregators this stabilizes it.
-lr: 2.0e-4
-weight_decay: 0.0
-warmup_steps: 3000
+# Optimizer.  lr 1e-4 (the paper's value) with a 2000-step warmup: once the
+# continuation head trains on the full split (train_filter above), the higher
+# rates that looked best on Top-1 alone (3e-4/5e-4) overfit the stop head and
+# diverge the loss, whereas 1e-4 converges the val loss monotonically downward.
+lr: 1.0e-4
+weight_decay: 1.0e-5
+warmup_steps: 2000
 min_lr_ratio: 0.01
 # Per-step re-encoding of T intermediate graphs multiplies the (B, N, N) footprint
 # by the padded path length, so the batch is far smaller than the old pointer's.

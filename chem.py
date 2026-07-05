@@ -454,6 +454,81 @@ def electron_path(changes: Changes) -> list[int] | None:
     return None
 
 
+def electro_path_to_changes(path: list[int], reactant_be: np.ndarray) -> Changes:
+    """Reconstruct Changes from a fixed-parity ELECTRO action path.
+
+    Faithful to Bradshaw et al. (github.com/john-bradshaw/electro): the action
+    path **always starts with a remove** and strictly alternates remove/add
+    (``itertools.cycle([REMOVE, ADD])``).  A lone-pair-initiated chain is prefixed
+    by a **self-bond** (``path[0] == path[1]``): the first action picks up a lone
+    pair on the start atom, shifting every real bond edge one step later so the
+    first real edge becomes an *add*.  This fixed parity — not the reactant bond's
+    existence — is what assigns each edge remove (``-1`` order) or add (``+1``),
+    correctly handling order increases of already-existing bonds (e.g. single ->
+    double) that an existence rule mislabels.  Endpoint lone-pair changes follow
+    from electron conservation (each atom's net bond change is balanced by an
+    opposite lone-pair change).
+
+    Parameters
+    ----------
+    path : list of int
+        Ordered atom indices; ``path[0] == path[1]`` marks a leading self-bond.
+    reactant_be : np.ndarray
+        Reactant BE matrix (unused for signs — parity is positional — but kept for
+        a uniform decode signature).
+
+    Returns
+    -------
+    Changes
+        Bond and lone-pair changes in electron units (``+/-2`` per bond order).
+    """
+    bonds: list[tuple[int, int, int]] = []
+    bond_sum: dict[int, int] = {}
+    for k, (a, b) in enumerate(zip(path[:-1], path[1:])):
+        if a == b:
+            continue  # self-bond (lone-pair pickup): edits no bond order
+        sign = -2 if (k + 1) % 2 == 1 else 2  # 1-indexed edge: odd remove, even add
+        i, j = (a, b) if a < b else (b, a)
+        bonds.append((i, j, sign))
+        bond_sum[i] = bond_sum.get(i, 0) + sign
+        bond_sum[j] = bond_sum.get(j, 0) + sign
+    lone = [(i, -s) for i, s in bond_sum.items() if s != 0]
+    return Changes(bonds=bonds, lone=lone)
+
+
+def electro_orient_path(reactant_be: np.ndarray, product_be: np.ndarray) -> list[int] | None:
+    """Build the fixed-parity ELECTRO action path for a step, or ``None``.
+
+    Finds the single alternating electron chain (:func:`electron_path`) and orients
+    it — and decides whether to prepend a self-bond — so the fixed remove-first
+    parity of :func:`electro_path_to_changes` reconstructs the product exactly.
+    The four candidate paths (chain, reversed chain, and each with a leading
+    self-bond) cover both bond-initiated and lone-pair-initiated flows and both
+    donor orientations; the first that round-trips to ``product_be`` is returned.
+    Steps with no single alternating chain (or magnitude-2 / non-alternating
+    edges) return ``None`` -- the linear-electron-flow limit.
+
+    Parameters
+    ----------
+    reactant_be, product_be : np.ndarray
+        Symmetric BE matrices (same atom indexing).
+
+    Returns
+    -------
+    list of int or None
+        The ordered action path (``path[0] == path[1]`` iff a self-bond leads), or
+        ``None`` if the step is not representable as one fixed-parity chain.
+    """
+    chain = electron_path(extract_changes(reactant_be, product_be))
+    if chain is None:
+        return None
+    candidates = [chain, chain[::-1], [chain[0]] + chain, [chain[-1]] + chain[::-1]]
+    for path in candidates:
+        if np.allclose(apply_changes(reactant_be, electro_path_to_changes(path, reactant_be)), product_be):
+            return path
+    return None
+
+
 def path_to_changes(path: list[int]) -> Changes:
     """Invert electron_path: build full Changes from an atom path.
 
@@ -489,22 +564,196 @@ def path_to_changes(path: list[int]) -> Changes:
     return Changes(bonds=bonds, lone=lone)
 
 
-def electron_arrows(reactant_be: np.ndarray, product_be: np.ndarray) -> list[tuple[int, int]] | None:
-    """Decompose a step into an ordered list of single-electron-pair arrows.
+#: A typed electron-pair arrow ``(src_i, src_j, dst_i, dst_j)``.  Each of the two
+#: vertices is an **atom** (encoded ``(a, a)``) or a **bond** (encoded ``(u, v)``
+#: with ``u < v``), mirroring Reactron's vertex set of atoms and bonds:
+#:   * atom -> atom: a lone pair on the source forms/increments the bond between
+#:     the two atoms (nucleophilic attack, also onto an already-bonded pair);
+#:   * bond -> atom (the atom one of the bond's endpoints): heterolysis — the
+#:     bond order drops by one and the pair localizes on the sink atom;
+#:   * bond -> bond (sharing exactly one atom): bond migration — the source order
+#:     drops by one and the sink order rises by one (E2 middle arrows, pericyclic).
+Arrow = tuple[int, int, int, int]
 
-    Reactron predicts the reaction one **arrow** at a time (source -> sink electron
-    pair).  A linear-electron-flow step's electron path ``[a_0, ..., a_L]`` (ordered
-    from the lone-pair **donor** endpoint to the **acceptor** endpoint) is exactly
-    the sequence of arrows ``(a_i, a_{i+1})``: each arrow moves one pair from
-    ``a_i`` to ``a_{i+1}``.  Whether that pair *forms* a new bond or *breaks* an
-    existing one is inferred from the running bond-electron matrix at decode time
-    (see :func:`apply_arrow`), so the atom-pair sequence is all that is stored.
 
-    The donor endpoint is the path end whose lone-pair electrons decrease; the
-    acceptor endpoint is the end whose lone-pair electrons increase.  Steps that are
-    not a single alternating chain, or whose endpoints do not show the expected
-    donor/acceptor lone-pair change, return ``None`` (unrepresentable — treated as a
-    terminating/null step, the linear-electron-flow ceiling).
+def _alternating_walks(changes: Changes) -> tuple[list[list[int]], list[tuple[int, int]]] | None:
+    """Decompose an electron redistribution into alternating form/break walks.
+
+    A conserving redistribution factors into walks over unit bond changes whose
+    signs alternate along consecutive atoms: a walk starting with a formation
+    consumes one donated lone pair at its first atom, a walk ending with a
+    cleavage deposits one lone pair at its last atom, and cycles (pericyclic
+    flows) consume and deposit nothing.  Leftover lone-pair donations matched by
+    acceptances with no bond change are returned as direct pair transfers.
+
+    Parameters
+    ----------
+    changes : Changes
+        Electron redistribution of the step.
+
+    Returns
+    -------
+    (walks, transfers) or None
+        ``walks`` are ``(first_sign, atoms)`` pairs and ``transfers`` are
+        ``(donor, acceptor)`` atom pairs, or ``None`` if the greedy
+        decomposition does not consume every unit change.
+    """
+    remaining: dict[tuple[int, int], int] = {}
+    for i, j, d in changes.bonds:
+        remaining[(i, j)] = d // 2
+    supply: dict[int, int] = {}
+    demand: dict[int, int] = {}
+    for a, d in changes.lone:
+        if d < 0:
+            supply[a] = -d // 2
+        else:
+            demand[a] = d // 2
+
+    def next_atom(a: int, sign: int) -> int | None:
+        for (i, j), units in sorted(remaining.items()):
+            if units * sign > 0 and a in (i, j):
+                return i + j - a
+        return None
+
+    def extend(start: int, sign: int) -> tuple[list[int], int]:
+        walk = [start]
+        current = start
+        last = sign
+        while True:
+            nxt = next_atom(current, sign)
+            if nxt is None:
+                return walk, last
+            key = (current, nxt) if current < nxt else (nxt, current)
+            remaining[key] -= sign
+            if remaining[key] == 0:
+                del remaining[key]
+            walk.append(nxt)
+            current = nxt
+            last = sign
+            sign = -sign
+
+    def close(walk: list[int], last: int) -> bool:
+        if last > 0:
+            return True
+        end = walk[-1]
+        if demand.get(end, 0) > 0:
+            demand[end] -= 1
+            return True
+        return False
+
+    walks: list[tuple[int, list[int]]] = []
+    for a0 in sorted(supply):
+        while supply[a0] > 0 and next_atom(a0, 1) is not None:
+            walk, last = extend(a0, 1)
+            if not close(walk, last):
+                return None
+            supply[a0] -= 1
+            walks.append((1, walk))
+    while remaining:
+        starts = sorted(a for (i, j), u in remaining.items() if u < 0 for a in (i, j))
+        if not starts:
+            return None
+        start = starts[0]
+        for a in starts:
+            if next_atom(a, 1) is None and demand.get(a, 0) == 0:
+                start = a
+                break
+        walk, last = extend(start, -1)
+        if not close(walk, last):
+            return None
+        walks.append((-1, walk))
+    # Match leftover donations to leftover acceptances as direct pair transfers.
+    donors = sorted(a for a, u in supply.items() for _ in range(u))
+    acceptors = sorted(a for a, u in demand.items() for _ in range(u))
+    if len(donors) != len(acceptors):
+        return None
+    return walks, list(zip(donors, acceptors))
+
+
+def _walk_arrows(
+    walks: list[tuple[int, list[int]]], transfers: list[tuple[int, int]], reactant_be: np.ndarray
+) -> list[Arrow]:
+    """Convert alternating walks into ordered typed arrows.
+
+    Each ``(break, form)`` edge pair becomes one bond->bond migration arrow when
+    the receiving bond already exists (an order increase), and otherwise splits
+    into a heterolysis onto the shared atom followed by an atom->atom formation
+    (a brand-new bond has no bond vertex to point at).  A leading formation is an
+    atom->atom arrow from the donor; a trailing cleavage is a bond->atom
+    heterolysis onto the walk's last atom.
+
+    Parameters
+    ----------
+    walks : list of (int, list of int)
+        ``(first_sign, atoms)`` alternating walks.
+    transfers : list of (int, int)
+        Direct ``(donor, acceptor)`` lone-pair transfers.
+    reactant_be : np.ndarray
+        Reactant BE matrix (running bond orders are tracked from it).
+
+    Returns
+    -------
+    list of Arrow
+        Ordered typed arrows realizing the walks.
+    """
+    order = reactant_be.copy()
+    np.fill_diagonal(order, 0.0)
+    arrows: list[Arrow] = []
+
+    def bond(u: int, v: int) -> tuple[int, int]:
+        return (u, v) if u < v else (v, u)
+
+    def form(a: int, b: int) -> None:
+        arrows.append((a, a, b, b))
+        order[a, b] += 1.0
+        order[b, a] += 1.0
+
+    def cleave(u: int, v: int, w: int) -> None:
+        arrows.append((*bond(u, v), w, w))
+        order[u, v] -= 1.0
+        order[v, u] -= 1.0
+
+    for sign, walk in walks:
+        edges = list(zip(walk[:-1], walk[1:]))
+        k = 0
+        if sign > 0:
+            form(*edges[0])
+            k = 1
+        while k < len(edges):
+            u, v = edges[k]
+            if k + 1 == len(edges):
+                cleave(u, v, v)
+                k += 1
+            elif order[edges[k + 1][0], edges[k + 1][1]] > 0:
+                x, y = edges[k + 1]
+                arrows.append((*bond(u, v), *bond(x, y)))
+                order[u, v] -= 1.0
+                order[v, u] -= 1.0
+                order[x, y] += 1.0
+                order[y, x] += 1.0
+                k += 2
+            else:
+                cleave(u, v, v)
+                form(v, edges[k + 1][1])
+                k += 2
+    for a, b in transfers:
+        form(a, b)
+        cleave(a, b, b)
+    return arrows
+
+
+def electron_arrows(reactant_be: np.ndarray, product_be: np.ndarray) -> list[Arrow] | None:
+    """Decompose a step into an ordered list of typed electron-pair arrows.
+
+    Reactron predicts the reaction one **arrow** at a time, each arrow flowing
+    from an electron-rich source (a lone pair or a bond) to an electron-poor sink
+    (an atom or a bond) — see :data:`Arrow` for the vertex encoding and
+    :func:`apply_arrow` for the exact action.  Any conserving redistribution
+    factors into such arrows (multiple chains, cycles, bond-order-2 changes and
+    plain lone-pair transfers included), so unlike a bare atom path this
+    representation is lossless.  The decomposition is verified by replaying the
+    arrows onto the reactant BE matrix; a mismatch returns ``None``
+    (unrepresentable — treated as a terminating/null step).
 
     Parameters
     ----------
@@ -513,53 +762,62 @@ def electron_arrows(reactant_be: np.ndarray, product_be: np.ndarray) -> list[tup
 
     Returns
     -------
-    list of (int, int) or None
-        Ordered ``(source_atom, sink_atom)`` arrows, or ``None`` if not representable.
+    list of Arrow or None
+        Ordered typed arrows, or ``None`` if the step cannot be decomposed.
     """
     changes = extract_changes(reactant_be, product_be)
-    chain = electron_path(changes)
-    if chain is None:
+    if changes.is_empty():
+        return []
+    decomposition = _alternating_walks(changes)
+    if decomposition is None:
         return None
-    lone_map = dict(changes.lone)
-    donor, acceptor = lone_map.get(chain[0], 0), lone_map.get(chain[-1], 0)
-    if donor < 0 and acceptor > 0:
-        ordered = chain
-    elif acceptor < 0 and donor > 0:
-        ordered = chain[::-1]
-    else:
+    arrows = _walk_arrows(*decomposition, reactant_be)
+    current = reactant_be.copy()
+    for arrow in arrows:
+        si, sj, ti, tj = arrow
+        if si != sj and current[si, sj] <= 0:
+            return None
+        current = apply_arrow(current, arrow)
+    if not np.allclose(current, product_be):
         return None
-    return [(ordered[i], ordered[i + 1]) for i in range(len(ordered) - 1)]
+    return arrows
 
 
-def apply_arrow(be: np.ndarray, source: int, sink: int) -> np.ndarray:
-    """Apply one electron-pair arrow ``source -> sink`` to a BE matrix.
+def apply_arrow(be: np.ndarray, arrow: Arrow) -> np.ndarray:
+    """Apply one typed electron-pair arrow to a BE matrix.
 
-    If the two atoms are already bonded the arrow **breaks** one bond order and
-    localizes the freed pair as a lone pair on the ``sink``; otherwise it **forms**
-    one bond order, drawing the pair from a lone pair on the ``source``.  Every arrow
-    conserves electrons (a pair leaves one site and arrives at another).
+    ``atom -> atom`` draws a lone pair from the source atom into the bond between
+    the two atoms; ``bond -> atom`` breaks one order of the source bond and
+    localizes the pair on the sink atom; ``bond -> bond`` moves one order from
+    the source bond to the sink bond.  Every arrow conserves electrons.
 
     Parameters
     ----------
     be : np.ndarray
-        Symmetric BE matrix (modified copy returned).
-    source, sink : int
-        Ordered arrow endpoints.
+        Symmetric BE matrix (a modified copy is returned).
+    arrow : Arrow
+        Typed ``(src_i, src_j, dst_i, dst_j)`` arrow (see :data:`Arrow`).
 
     Returns
     -------
     np.ndarray
         The BE matrix after the arrow.
     """
+    si, sj, ti, tj = arrow
     out = be.copy()
-    if out[source, sink] > 0:
-        out[source, sink] -= 1.0
-        out[sink, source] -= 1.0
-        out[sink, sink] += 2.0
+    if si == sj:
+        out[si, si] -= 2.0
+        out[si, ti] += 1.0
+        out[ti, si] += 1.0
+    elif ti == tj:
+        out[si, sj] -= 1.0
+        out[sj, si] -= 1.0
+        out[ti, ti] += 2.0
     else:
-        out[source, sink] += 1.0
-        out[sink, source] += 1.0
-        out[source, source] -= 2.0
+        out[si, sj] -= 1.0
+        out[sj, si] -= 1.0
+        out[ti, tj] += 1.0
+        out[tj, ti] += 1.0
     return out
 
 
@@ -745,6 +1003,11 @@ def product_from_be_matrix(reactant_mol: Chem.Mol, matrix: np.ndarray) -> tuple[
     tuple of (str, bool)
         ``(mapped_product_smiles, valid)``.
     """
+    # Early-training ODE / softmax output can be non-finite (NaN/inf); round_be_matrix
+    # would crash on int(round(NaN)) before _safe_build's guard.  A non-finite matrix
+    # is simply an invalid prediction, counted as such (never a valid product).
+    if not np.isfinite(matrix).all():
+        return "", False
     rounded = round_be_matrix(matrix)
     product = _safe_build(reactant_mol, rounded)
     if product is None:
@@ -789,6 +1052,8 @@ def product_smiles_from_be(reactant_mol: Chem.Mol, matrix: np.ndarray) -> str:
     str
         Canonical non-isomeric product SMILES, or ``""`` if invalid.
     """
+    if not np.isfinite(matrix).all():
+        return ""
     rounded = round_be_matrix(matrix)
     try:
         mol = mol_from_be_matrix(reactant_mol, rounded)

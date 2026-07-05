@@ -1,0 +1,5 @@
+# Faithful ELECTRO: higher rate (best in the pre-fix sweep).
+defaults: [/model/electro@_here_, _self_]
+lr: 5.0e-4
+warmup_steps: 2000
+max_epochs: 12

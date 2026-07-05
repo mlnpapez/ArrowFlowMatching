@@ -1,0 +1,7 @@
+# Moderate rate, long warmup, higher cosine floor + decay.
+defaults: [/model/electro@_here_, _self_]
+lr: 1.5e-4
+warmup_steps: 3000
+weight_decay: 1.0e-4
+min_lr_ratio: 0.05
+max_epochs: 6

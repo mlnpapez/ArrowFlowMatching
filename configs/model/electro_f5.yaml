@@ -1,0 +1,6 @@
+# Faithful ELECTRO: wider hidden dimension.
+defaults: [/model/electro@_here_, _self_]
+lr: 5.0e-4
+warmup_steps: 2000
+dim: 384
+max_epochs: 12

@@ -51,8 +51,8 @@ from chem import (
     be_matrix_from_smiles,
     be_to_sparse,
     canonical_match_smiles,
+    electro_orient_path,
     electron_arrows,
-    electron_path,
     encode_moves,
     extract_changes,
     featurize_be,
@@ -254,27 +254,15 @@ class CollateElectro(_MolEvalMixin, _Collate):
     def featurize(self, step: tuple[str, str, str]) -> dict:
         reactant, product, _ = step
         atom_index, atom_scalars, rbe = featurize_be(mol_from_mapped_smiles(reactant))
-        # Per-atom lone-pair-change target (the localization a bare path cannot
-        # encode); the model predicts it so the chain decode is lossless.
-        lone = np.zeros(len(atom_index), dtype=np.int64)
         if reactant == product:
             path = [_STOP]
         else:
-            changes = extract_changes(rbe, be_matrix_from_smiles(product))
-            chain = electron_path(changes)
-            if chain is not None:
-                # Orient the chain so its first edge is a bond *removal* whenever
-                # possible (ELECTRO's convention: t=1 is a remove step).  A chain
-                # alternates remove/add, so if it starts on a formation but ends on a
-                # removal, reversing makes it removal-first; the per-atom lone targets
-                # are position-independent, so reversal is otherwise a no-op.
-                if len(chain) >= 2 and rbe[chain[0], chain[1]] == 0 and rbe[chain[-1], chain[-2]] > 0:
-                    chain = chain[::-1]
-                path = chain + [_STOP]
-                for i, d in changes.lone:
-                    lone[i] = d
-            else:
-                path = [_STOP]
+            # Faithful ELECTRO action path (chem.electro_orient_path): a single
+            # alternating chain that always *starts with a remove*, with a leading
+            # self-bond (path[0] == path[1]) prepended for lone-pair-initiated
+            # flows so the fixed remove/add parity reconstructs the product exactly.
+            oriented = electro_orient_path(rbe, be_matrix_from_smiles(product))
+            path = (oriented + [_STOP]) if oriented is not None else [_STOP]
         # Reagent (spectator) molecules of the step: the fragments carrying no path
         # atom.  Their pooled embedding is ELECTRO's g^reagent(M_e) context (Eq 1).
         chain_atoms = [a for a in path if a != _STOP]
@@ -286,10 +274,20 @@ class CollateElectro(_MolEvalMixin, _Collate):
             n=len(atom_index),
             rbe=be_to_sparse(rbe),
             path=path,
-            lone=np.clip(lone, -_DELTA_RANGE, _DELTA_RANGE) + _DELTA_RANGE,
             reagent=reagent,
         )
         return record
+
+    @staticmethod
+    def trainable(record: dict) -> bool:
+        """Keep identity steps and steps with a linear-electron-flow chain.
+
+        ELECTRO is trained on the LEF subset of its dataset (Bradshaw et al.
+        filter non-LEF reactions out); a non-LEF step's ``path`` collapses to a
+        bare STOP, which would wrongly teach the continuation head to terminate
+        reactive inputs immediately.
+        """
+        return record["reactant"] == record["product"] or len(record["path"]) > 1
 
     def collate(self, records: list[dict]) -> dict:
         bond_order = [_bond_order(sparse_to_be(r["n"], *r["rbe"])) for r in records]
@@ -308,9 +306,6 @@ class CollateElectro(_MolEvalMixin, _Collate):
             lengths=torch.as_tensor([r["n"] for r in records], dtype=torch.long),
             path=torch.as_tensor(path_arr, dtype=torch.long),
             path_len=torch.as_tensor([len(p) for p in paths], dtype=torch.long),
-            lone_delta=torch.as_tensor(
-                pad_stack([r["lone"][:, None] for r in records], _DELTA_RANGE)[:, :, 0], dtype=torch.long
-            ),
             reagent_mask=torch.as_tensor(
                 pad_stack([r["reagent"][:, None] for r in records])[:, :, 0], dtype=torch.float
             ),
@@ -383,28 +378,42 @@ class CollateReactron(_MolEvalMixin, _Collate):
 
 
 class CollateReactronFaithful(_MolEvalMixin, _Collate):
-    """Featurize a faithful-Reactron batch: graph tensors + electron-arrow sequence.
+    """Featurize a faithful-Reactron batch: graph tensors + typed-arrow sequence.
 
     Unlike :class:`CollateReactron` (dense BE-delta targets for the baseline), this
-    emits the step's ordered ``(source, sink)`` electron-pair arrows
-    (:func:`chem.electron_arrows`) so the model can be trained on the paper's
-    single-arrow, ``k**2 + 1`` prediction with a per-arrow sequential roll-out.  A
-    terminating or non-linear-flow step has an empty arrow list (predict null).
+    emits the step's ordered typed electron-pair arrows
+    (:func:`chem.electron_arrows`, ``(src_i, src_j, dst_i, dst_j)`` with atom
+    vertices ``(a, a)`` and bond vertices ``(u, v)``) so the model can be trained
+    on the paper's single-arrow, ``k**2 + 1`` prediction over pooled atom *and*
+    bond vertices with a per-arrow sequential roll-out.  A terminating step has an
+    empty arrow list (predict null); an unrepresentable or overlong step also
+    collapses to an empty list and is dropped from training by :meth:`trainable`.
     """
+
+    #: Steps needing more arrows than this are treated as unrepresentable
+    #: (99.98% of representable steps decompose into at most 12 arrows).
+    max_train_arrows = 12
 
     def featurize(self, step: tuple[str, str, str]) -> dict:
         reactant, product, _ = step
         atom_index, atom_scalars, rbe = featurize_be(mol_from_mapped_smiles(reactant))
         arrows = [] if reactant == product else (electron_arrows(rbe, be_matrix_from_smiles(product)) or [])
+        if len(arrows) > self.max_train_arrows:
+            arrows = []
         record = self._record(step)
         record.update(
             atom_index=atom_index.astype(np.int16),
             atom_scalars=atom_scalars,
             n=len(atom_index),
             rbe=be_to_sparse(rbe),
-            arrows=np.array(arrows, dtype=np.int64).reshape(-1, 2),
+            arrows=np.array(arrows, dtype=np.int64).reshape(-1, 4),
         )
         return record
+
+    @staticmethod
+    def trainable(record: dict) -> bool:
+        """Keep identity steps and steps with a verified arrow decomposition."""
+        return record["reactant"] == record["product"] or record["arrows"].shape[0] > 0
 
     def collate(self, records: list[dict]) -> dict:
         bond_order, dist = [], []
@@ -414,7 +423,7 @@ class CollateReactronFaithful(_MolEvalMixin, _Collate):
             dist.append(graph_distance(bo))
         arrows = [r["arrows"] for r in records]
         max_arrows = max((a.shape[0] for a in arrows), default=0)
-        arrow_arr = np.full((len(records), max_arrows, 2), _STOP, dtype=np.int64)
+        arrow_arr = np.full((len(records), max_arrows, 4), _STOP, dtype=np.int64)
         for k, a in enumerate(arrows):
             arrow_arr[k, : a.shape[0]] = a
         out = self._strings(records)

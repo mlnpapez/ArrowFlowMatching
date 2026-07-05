@@ -36,15 +36,13 @@ from chem import (
     NUM_ATOM_SCALARS,
     Changes,
     apply_changes,
-    path_bond_changes,
+    electro_path_to_changes,
     product_smiles_from_be,
 )
 from models.base import BaseMechModel, StepResult, make_step_result
 from models.recon import reconstruct
 
 STOP = -1  #: Sentinel appended to every target path to mark termination.
-_LONE_RANGE = 2  #: Lone-pair-electron changes are clipped to [-2, +2] -> 5 classes.
-_LONE_CLASSES = 2 * _LONE_RANGE + 1
 _NEG = -1e9  #: Masked-logit fill value.
 
 
@@ -148,20 +146,17 @@ class Electro(BaseMechModel):
         Beam re-ranking exponent (decode-only).
     score_aggregate : str
         Candidate aggregation, ``"max"`` or ``"sum"``.
-    lone_weight : float
-        Weight on the per-atom lone-pair localization loss.
     cont_weight : float
         Weight on the continuation (stop/continue) loss ``g^cont`` (Eq 4).
     """
 
     def __init__(self, dim: int = 256, ggnn_layers: int = 4, max_path: int = 10,
                  length_penalty: float = 0.0, score_aggregate: str = "max",
-                 lone_weight: float = 0.3, cont_weight: float = 1.0, **kwargs):
+                 cont_weight: float = 1.0, **kwargs):
         super().__init__(**kwargs)
         self.max_path = max_path
         self.length_penalty = length_penalty
         self.score_aggregate = score_aggregate
-        self.lone_weight = lone_weight
         self.cont_weight = cont_weight
         self.encoder = GGNN(dim, ggnn_layers)
         # Reagent context g^reagent(M_e): a graph-level embedding of the spectator
@@ -175,9 +170,6 @@ class Electro(BaseMechModel):
         self.start_head = nn.Sequential(nn.Linear(2 * dim, dim), nn.ReLU(), nn.Linear(dim, 1))
         self.remove_head = nn.Sequential(nn.Linear(2 * dim, dim), nn.ReLU(), nn.Linear(dim, 1))
         self.add_head = nn.Sequential(nn.Linear(2 * dim, dim), nn.ReLU(), nn.Linear(dim, 1))
-        # Per-atom lone-pair-change head: makes the chain decode lossless by
-        # predicting where the freed/consumed electron pair localizes.
-        self.lone_head = nn.Sequential(nn.Linear(dim, dim), nn.ReLU(), nn.Linear(dim, _LONE_CLASSES))
 
     @property
     def model_name(self) -> str:
@@ -216,12 +208,15 @@ class Electro(BaseMechModel):
         h = self.encoder(atom_index, atom_scalars, bond_orders.reshape(b * s, n, n), mask)
         return h.view(b, s, n, -1)
 
-    def _intermediate_bond_orders(self, batch: dict, node_mask: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def _intermediate_bond_orders(self, batch: dict, node_mask: torch.Tensor) -> torch.Tensor:
         """Build the intermediate-graph bond orders ``M_0..M_E`` for the GT path.
 
-        Applies the ground-truth path's bond changes one edge at a time (signs read
-        from the reactant BE, then alternating) to produce ``E + 1`` cumulative
-        adjacencies, where ``E`` is the padded number of path edges.
+        Faithful to the reference: the path has a **fixed remove/add parity** (edge
+        ``k`` is a remove when ``k`` is odd, an add when even, 1-indexed), and a
+        leading **self-bond** (``path[0] == path[1]``) shifts that parity and edits
+        no bond.  A remove decrements the bond order, an add increments it.  Applied
+        cumulatively this yields ``E + 1`` intermediate adjacencies, where ``E`` is
+        the padded number of path edges.
 
         Parameters
         ----------
@@ -232,9 +227,8 @@ class Electro(BaseMechModel):
 
         Returns
         -------
-        tuple
-            ``(bond_orders, edge_sign)`` with ``bond_orders`` ``(B, E+1, N, N)`` and
-            ``edge_sign`` ``(B, E)`` the bond-order delta (+/-1) of each path edge.
+        torch.Tensor
+            ``(B, E+1, N, N)`` cumulative intermediate bond-order adjacencies.
         """
         bo = batch["bond_order"]
         path = batch["path"]
@@ -242,28 +236,22 @@ class Electro(BaseMechModel):
         t = path.size(1)
         num_edges = t - 2  # atoms = t - 1 (path holds a trailing STOP); edges = atoms - 1
         batch_idx = torch.arange(b, device=bo.device)
-        # First edge sign in bond-order units: -1 if the bond exists in the reactant
-        # (removal), else +1 (formation); subsequent edges strictly alternate.
-        i0 = path[:, 0].clamp(min=0)
-        j0 = path[:, 1].clamp(min=0) if t > 1 else i0
-        first_sign = torch.where(bo[batch_idx, i0, j0] > 0, -1.0, 1.0)
         orders = [bo]
-        signs = []
         current = bo
         for k in range(max(num_edges, 0)):
             a = path[:, k].clamp(min=0)
             c = path[:, k + 1]
             valid = (path[:, k] >= 0) & (c >= 0)
             cc = c.clamp(min=0)
-            sign = first_sign * ((-1.0) ** k) * valid.float()
+            # Fixed parity: 1-indexed edge (k+1) is a remove when odd, an add when
+            # even; a self-bond edge (a == c, the lone-pair pickup) edits no bond.
+            is_add = ((k + 1) % 2 == 0)
+            sign = (1.0 if is_add else -1.0) * valid.float() * (a != cc).float()
             current = current.clone()
             current[batch_idx, a, cc] = current[batch_idx, a, cc] + sign
             current[batch_idx, cc, a] = current[batch_idx, cc, a] + sign
             orders.append(current)
-            signs.append(sign)
-        bond_orders = torch.stack(orders, dim=1) if len(orders) > 1 else bo.unsqueeze(1)
-        edge_sign = torch.stack(signs, dim=1) if signs else torch.zeros(b, 0, device=bo.device)
-        return bond_orders, edge_sign
+        return torch.stack(orders, dim=1) if len(orders) > 1 else bo.unsqueeze(1)
 
     # ------------------------------------------------------------------
     # Action scoring
@@ -325,11 +313,14 @@ class Electro(BaseMechModel):
     # ------------------------------------------------------------------
 
     def training_loss(self, batch: dict) -> torch.Tensor:
-        """Negative path log-likelihood (Eqs 1-4) plus the lone-pair loss.
+        """Negative path log-likelihood (Eqs 1-4).
 
         Re-encodes every intermediate graph ``M_g`` and sums, over the ground-truth
-        path: the start/remove/add action cross-entropies (with beta-masks and the
-        reagent context) and the per-graph continue/stop cross-entropy.
+        fixed-parity path: the start/remove/add action cross-entropies (with
+        beta-masks and the reagent context) and the per-graph continue/stop
+        cross-entropy.  Parity is positional (edge ``i`` odd -> remove, even ->
+        add), shifted by a leading self-bond (``path[0] == path[1]``, a lone-pair
+        pickup which the remove head scores as selecting the start atom itself).
 
         Parameters
         ----------
@@ -349,8 +340,8 @@ class Electro(BaseMechModel):
         num_atoms = (path_len - 1).clamp(min=0)  # path holds a trailing STOP
         batch_idx = torch.arange(b, device=path.device)
 
-        bond_orders, _ = self._intermediate_bond_orders(batch, node_mask)  # (B, E+1, N, N)
-        h_all = self._encode_graphs(batch, bond_orders, node_mask)          # (B, E+1, N, d)
+        bond_orders = self._intermediate_bond_orders(batch, node_mask)  # (B, E+1, N, N)
+        h_all = self._encode_graphs(batch, bond_orders, node_mask)      # (B, E+1, N, d)
         s = h_all.size(1)
 
         # --- Continuation head g^cont over every intermediate graph (Eq 4).
@@ -367,16 +358,8 @@ class Electro(BaseMechModel):
             cont_logits[cont_active], cont_target[cont_active]
         )
 
-        # --- Action heads (start / remove / add).
+        # --- Action heads (start / remove / add), fixed remove/add parity.
         reagent_ctx = self.reagent_agg(h_all[:, 0], batch["reagent_mask"].bool())  # (B, d)
-        # Per-example step parity: whether the path's first edge is a bond removal
-        # (it exists in the reactant) or a formation.  A remove step happens when
-        # ``i`` is odd XNOR the first edge is a removal, so remove/add cannot be
-        # scheduled by a batch-wide parity -- both heads are scored and selected
-        # per example.  Getting this wrong would mask the ground-truth atom.
-        a0 = path[:, 0].clamp(min=0)
-        a1 = (path[:, 1] if path.size(1) > 1 else path[:, 0]).clamp(min=0)
-        first_is_remove = batch["bond_order"][batch_idx, a0, a1] > 0           # (B,)
         max_atoms = int(num_atoms.max().item())
         action_nll = path.new_zeros((), dtype=torch.float)
         action_count = path.new_zeros((), dtype=torch.float)
@@ -389,30 +372,38 @@ class Electro(BaseMechModel):
             else:
                 prev = path[:, i - 1].clamp(min=0)
                 context = self._prev_embedding(h_g, prev)
-                is_remove = ((i % 2 == 1) == first_is_remove)                  # (B,)
-                rem_mask = self._remove_mask(bond_orders[:, g], prev, node_mask, first_step=False)
-                add_mask = self._add_mask(prev, node_mask)
+                # Fixed parity: action i (1-indexed) is a remove when odd, an add when
+                # even.  The first remove (i == 1) may select the start atom itself
+                # (a self-bond = lone-pair pickup), so its beta^remove allows the
+                # self-atom; later removes require a real bond.
                 # Teacher-force the ground-truth atom into the allowed set so the beta
                 # mask never zeroes the target (which would drive its log-prob to the
                 # mask fill and explode the loss); every other atom is still masked.
                 tgt_oh = torch.zeros_like(node_mask)
                 tgt_oh[batch_idx, path[:, i].clamp(min=0)] = active
-                rem_logp = self._action_logits(self.remove_head, h_g, context, node_mask, rem_mask | tgt_oh)
-                add_logp = self._action_logits(self.add_head, h_g, context, node_mask, add_mask | tgt_oh)
-                logp = torch.where(is_remove.unsqueeze(1), rem_logp, add_logp)
+                if i % 2 == 1:  # remove step; first remove may pick the self-atom
+                    beta = self._remove_mask(bond_orders[:, g], prev, node_mask, first_step=(i == 1))
+                    logp = self._action_logits(self.remove_head, h_g, context, node_mask, beta | tgt_oh)
+                else:           # add step
+                    beta = self._add_mask(prev, node_mask)
+                    logp = self._action_logits(self.add_head, h_g, context, node_mask, beta | tgt_oh)
             target = path[:, i].clamp(min=0)
             nll = -logp[batch_idx, target] * active.float()
             action_nll = action_nll + nll.sum()
             action_count = action_count + active.float().sum()
         action_loss = action_nll / action_count.clamp_min(1.0)
 
-        # --- Per-atom lone-pair localization (lossless-decode head).
-        lone_flat = node_mask.reshape(-1)
-        lone_logits = self.lone_head(h_all[:, 0]).reshape(-1, _LONE_CLASSES)
-        lone_loss = nn.functional.cross_entropy(
-            lone_logits[lone_flat], batch["lone_delta"].reshape(-1)[lone_flat]
-        )
-        return action_loss + self.cont_weight * cont_loss + self.lone_weight * lone_loss
+        # Log the two components separately so a run's convergence can be diagnosed:
+        # a rising action loss is an over-hot rate on the pointer heads, a rising
+        # continuation loss is the stop head miscalibrating.  Guarded so a direct
+        # (trainer-less) call to ``training_loss`` does not error.
+        if self._trainer is not None:
+            stage = "train" if self.training else "val"
+            self.log(f"{stage}_action", action_loss, prog_bar=True, on_epoch=True, on_step=False,
+                     batch_size=b, sync_dist=not self.training)
+            self.log(f"{stage}_cont", cont_loss, prog_bar=True, on_epoch=True, on_step=False,
+                     batch_size=b, sync_dist=not self.training)
+        return action_loss + self.cont_weight * cont_loss
 
     # ------------------------------------------------------------------
     # Prediction (beam search with per-step re-encoding)
@@ -451,15 +442,14 @@ class Electro(BaseMechModel):
         # Reagent context is computed once on the reactant graph M_0.
         h0 = self._encode_graphs(batch, batch["bond_order"].unsqueeze(1), node_mask)[:, 0]
         reagent_ctx = self.reagent_agg(h0, batch["reagent_mask"].bool())          # (B, d)
-        lone_pred = (self.lone_head(h0).argmax(-1) - _LONE_RANGE).cpu().numpy()   # (B, N)
 
         # Per-molecule beam search on CPU-side bookkeeping; graph scoring on GPU.
         results = []
         for bi in range(b):
-            results.append(self._beam_one(batch, bi, node_mask, reagent_ctx, reactant_be, reactant_mols, lone_pred, beam))
+            results.append(self._beam_one(batch, bi, node_mask, reagent_ctx, reactant_be, reactant_mols, beam))
         return results
 
-    def _beam_one(self, batch, bi, node_mask, reagent_ctx, reactant_be, reactant_mols, lone_pred, beam):
+    def _beam_one(self, batch, bi, node_mask, reagent_ctx, reactant_be, reactant_mols, beam):
         """Beam search for a single step ``bi``; returns its ranked StepResult."""
         device = node_mask.device
         rbe = reactant_be[bi]
@@ -490,14 +480,12 @@ class Electro(BaseMechModel):
             candidates: list[tuple[float, list[int], bool]] = []
             for li, (p, lp) in enumerate(live):
                 pos = len(p)
-                if self._can_stop(pos):
+                if self._can_stop(p):
                     candidates.append((lp + float(log_stop[li]), p, True))
-                # Step parity: t=1 is a removal by convention; from t>=2 it is fixed
-                # by whether the beam's first edge exists in the reactant.
-                first_is_remove = True if pos < 2 else bool(bo0[p[0], p[1]] > 0)
-                is_remove = (pos % 2 == 1) == first_is_remove
+                # Fixed parity: the action at position ``pos`` is a remove when ``pos``
+                # is odd, an add when even (``pos == 0`` is the initial atom).
                 logp = self._score_step(h[li : li + 1], p, bos[li : li + 1], mask[li : li + 1],
-                                        reagent_ctx[bi : bi + 1], pos, is_remove)
+                                        reagent_ctx[bi : bi + 1], pos)
                 topv, topi = logp.squeeze(0).topk(min(beam, n))
                 for v, a in zip(topv.tolist(), topi.tolist()):
                     if a < n_real:
@@ -510,48 +498,58 @@ class Electro(BaseMechModel):
             beams = [(p, s, fin) for p, s, fin in beams if not fin]
             finished_paths = sorted(finished_paths, key=lambda c: c[1], reverse=True)[:beam]
         finished_paths.extend([(p, s) for p, s, _ in beams])
-        return self._decode_paths(finished_paths, rbe, reactant_mols[bi], lone_pred[bi], beam)
+        return self._decode_paths(finished_paths, rbe, reactant_mols[bi], beam)
 
     def _partial_bond_order(self, bo0: torch.Tensor, path: list[int], n: int) -> torch.Tensor:
-        """Bond-order adjacency after applying ``path``'s alternating edges to ``M_0``."""
+        """Bond-order adjacency after applying ``path``'s fixed-parity edges to ``M_0``.
+
+        Edge ``k`` (1-indexed) is a remove when odd, an add when even; a self-bond
+        edge (``a == c``, the lone-pair pickup) edits no bond order.
+        """
         bo = bo0.clone()
-        if len(path) < 2:
-            return bo
-        i0, j0 = path[0], path[1]
-        sign = -1.0 if bo0[i0, j0] > 0 else 1.0
-        for a, c in zip(path[:-1], path[1:]):
+        for k, (a, c) in enumerate(zip(path[:-1], path[1:])):
+            if a == c:
+                continue
+            sign = -1.0 if (k + 1) % 2 == 1 else 1.0
             bo[a, c] = bo[a, c] + sign
             bo[c, a] = bo[c, a] + sign
-            sign = -sign
         return bo
 
-    def _score_step(self, h, path, bo, mask, reagent_ctx, pos, is_remove):
-        """Log-prob over atoms for the action at position ``pos`` of one beam."""
+    def _score_step(self, h, path, bo, mask, reagent_ctx, pos):
+        """Log-prob over atoms for the fixed-parity action at position ``pos``."""
         node_mask = mask
         if pos == 0:
             return self._action_logits(self.start_head, h, reagent_ctx, node_mask, None)
         prev = torch.tensor([path[-1]], device=h.device)
         context = self._prev_embedding(h, prev)
-        if is_remove:
-            beta = self._remove_mask(bo, prev, node_mask, first_step=False)
+        if pos % 2 == 1:  # remove; the first remove (pos == 1) may pick the self-atom
+            beta = self._remove_mask(bo, prev, node_mask, first_step=(pos == 1))
             return self._action_logits(self.remove_head, h, context, node_mask, beta)
         beta = self._add_mask(prev, node_mask)
         return self._action_logits(self.add_head, h, context, node_mask, beta)
 
     @staticmethod
-    def _can_stop(pos: int) -> bool:
-        """Stop rules: never after a single atom (pos<2); free otherwise."""
-        return pos == 0 or pos >= 2
+    def _can_stop(path: list[int]) -> bool:
+        """Stop rules (StopMaskCreator): never after a single atom or a self-bond."""
+        pos = len(path)
+        if pos == 1:
+            return False  # cannot stop having picked up only half a pair
+        if pos == 2 and path[0] == path[1]:
+            return False  # cannot stop right after a self-bond removal
+        return True
 
-    def _decode_paths(self, paths, rbe, reactant_mol, lone_pred, beam):
-        """Turn ranked ``(path, score)`` beams into a ranked StepResult."""
+    def _decode_paths(self, paths, rbe, reactant_mol, beam):
+        """Turn ranked ``(path, score)`` beams into a ranked StepResult.
+
+        The product is reconstructed deterministically from the fixed-parity path
+        (:func:`chem.electro_path_to_changes`): each edge's remove/add follows its
+        position, self-bonds pick up a lone pair, and endpoint lone-pair changes
+        follow from electron conservation.  This is faithful to the reference,
+        which likewise reconstructs by replaying the typed remove/add actions.
+        """
         matrices, norm = [], []
         for path, score in paths[:beam]:
-            if len(path) >= 2:
-                lone = [(a, int(lone_pred[a])) for a in path if lone_pred[a] != 0]
-                changes = Changes(bonds=path_bond_changes(path, rbe), lone=lone)
-            else:
-                changes = Changes()
+            changes = electro_path_to_changes(path, rbe) if len(path) >= 2 else Changes()
             matrices.append(apply_changes(rbe, changes))
             norm.append(score / (len(path) + 1) ** self.length_penalty)
         if not matrices:

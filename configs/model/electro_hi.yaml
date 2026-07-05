@@ -1,0 +1,5 @@
+# Faithful electro, unfiltered cont training, higher rate (tests whether the cont
+# fix lets a hotter rate converge the action head faster without diverging).
+defaults: [/model/electro@_here_, _self_]
+lr: 2.0e-4
+warmup_steps: 2000

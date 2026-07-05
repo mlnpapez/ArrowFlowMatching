@@ -8,6 +8,12 @@ from pylatex import Document, NoEscape, TikZ
 RUNS_DIR = Path("outputs/runs")
 OUTPUT_FILE = Path("outputs/model_comparison")
 
+#: Canonical models (sorted); the base-size run of each is the comparison entry.
+MODELS = [
+    "electro", "flower", "graph2smiles", "mechllama",
+    "mecht5", "molecular_transformer", "reactron", "reactron_faithful",
+]
+
 MODEL_COLORS = [
     (42, 120, 214), (27, 175, 122), (237, 161, 0), (0, 131, 0),
     (74, 58, 167), (227, 73, 72), (232, 123, 164), (235, 104, 52),
@@ -35,8 +41,12 @@ def load_metrics(runs_dir: Path) -> Dict[str, dict]:
     Dict[str, dict]
         Mapping from model name to its parsed metrics dictionary.
     """
-    metrics_files = sorted(runs_dir.glob("*/metrics.json"))
-    return {f.parent.name: json.loads(f.read_text()) for f in metrics_files}
+    out = {}
+    for model in MODELS:
+        path = runs_dir / f"{model}_base" / "metrics.json"
+        if path.exists():
+            out[model] = json.loads(path.read_text())
+    return out
 
 
 def create_document(n_models: int) -> Document:
@@ -157,4 +167,8 @@ def build_figure(metrics: Dict[str, dict], output_file: Path) -> None:
 
 
 if __name__ == "__main__":
-    build_figure(load_metrics(RUNS_DIR), OUTPUT_FILE)
+    data = load_metrics(RUNS_DIR)
+    if data:
+        build_figure(data, OUTPUT_FILE)
+    else:
+        print("No base-size runs yet; nothing to plot.")

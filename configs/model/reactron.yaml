@@ -15,49 +15,34 @@ defaults:
 # layers reaches 19.4M.
 dim: 384
 # Top-1 is exact-match over the whole bond+lone-pair grid, so every per-atom pair
-# must be scored correctly at once.  The earlier representation/optimiser sweeps
-# (mp_iters 3->6, lr 5e-4->7e-4) all left Top-1 flat at ~0.59 against an apparently
-# "converged" val (~0.021): ~99% of the N*N bond pairs are class-0 no-change, so the
-# mean cross-entropy is dominated by trivially-correct pairs while the rare +/-1/+/-2
-# changes that define the reaction (and the exact-match metric) contribute little.
-# The only param-preserving knob that re-aims gradient at those scored changes is the
-# loss balance (see aux_weight below).  mp_iters left at the proven 3 (default).
+# must be scored correctly at once: ~99% of the N*N bond pairs are class-0
+# no-change, so the mean cross-entropy is dominated by trivially-correct pairs
+# while the rare +/-1/+/-2 changes that define the reaction (and the exact-match
+# metric) contribute little.  The loss balance (see aux_weight below) is the
+# param-preserving knob that re-aims gradient at those scored changes.
 attn_layers: 10
 heads: 8
 # Auxiliary source/sink BCE losses.  Reactron's loss is bond+lone CE plus
 # aux_weight*(source+sink); the bond/lone heads are what the exact-match Top-1
-# scores, the source/sink heads are only electron-flow scaffolding.  The val loss is
-# fully converged (flat ~0.030 from epoch ~10) yet Top-1 sits at ~0.591, and the peak
-# rate (5e-4->7e-4) and mp_iters sweeps confirmed the gap is the grid exact-match, not
-# under-optimisation.  The loss-balance lever is now exhausted: 0.5->0.25 nudged Top-1
-# 0.588->0.591, but 0.25->0.1 (job 11096126) gave NO further gain (0.588), so 0.25 is
-# the best aux_weight and is restored here.  The remaining lever is regularisation of
-# the early-converged grid (see weight_decay below).
+# scores, the source/sink heads are only electron-flow scaffolding.
 aux_weight: 0.25
 
-# The paper's lr 1e-4 left the loss crawling (0.042->0.031 over 6 epochs).  The
-# schedule sweep improved monotonically with peak rate up to 5x; 5e-4 with the
-# warmup+cosine schedule cut the 4000-step probe loss from 0.058 to 0.038 and is
-# kept (7e-4 gave no gain — see the aux_weight note above).  The cosine floor is
-# dropped from common's 0.1 to 0.02 so the late rate (1e-5) anneals the run into
-# the minimum instead of bouncing in the band.
 lr: 5.0e-4
+# The cosine floor is dropped from common's 0.1 to 0.02 so the late rate (1e-5)
+# anneals the run into the minimum instead of bouncing in the band.
 min_lr_ratio: 0.02
-# weight_decay kept near zero.  A 1e-4 decay sweep left val flat at the same ~0.021
-# and Top-1 unmoved (~0.59), and pairing it with lr 3e-4 did not help either — at
-# the 19.4M size, regularisation is not the bottleneck, so 1e-6 is restored.
+# weight_decay kept near zero: at the 19.4M size, regularisation is not the
+# bottleneck.
 weight_decay: 1.0e-6
 # The pairwise bond head materialises a (B, N, N, dim) pre-activation grid; with
 # dim=384 a full bs=256 batch of high-atom molecules (N~370) needs several
-# ~27 GB grids and OOM-killed the H200 (job 11087383). The token-length budget in
+# ~27 GB grids, which does not fit even on an H200. The token-length budget in
 # BucketBatchSampler bounds B*L, not B*N^2*dim, so it cannot catch this — the cap
 # is on batch_size directly. bs=96 keeps the worst-case grids (~10 GB each) well
 # within 141 GB even for the largest molecules.
 #
-# Reactron used to be catastrophic — ~0.9 it/s, ~6 h/epoch — because that grid
-# ran eager, every broadcast/gather/ReLU a separate memory-bound kernel.
-# ``torch.compile`` (in reactron.py) fuses them: a 2026-06-23 benchmark measured
-# bs=96 jump from 86 to 2500 samples/s (29x) -> ~13 min/epoch, under the 15-min
-# target.  bs=96 also benchmarked fastest (vs 48 and 192), so it is unchanged.
+# That grid is memory-bound in eager mode, with every broadcast/gather/ReLU a
+# separate kernel; ``torch.compile`` (in reactron.py) fuses them, bringing the
+# epoch time under the 15-min target.
 batch_size: 96
 budget_size: 96

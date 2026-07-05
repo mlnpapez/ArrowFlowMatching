@@ -1,0 +1,12 @@
+# Sweep: corrected electro at the old pointer's proven peak rate, larger batch
+# for gradient smoothing (the re-encoding architecture diverged at 1e-3 on the
+# unfiltered data; the LEF filter removes the contradictory STOP targets).
+defaults:
+  - /model/electro@_here_
+  - _self_
+
+lr: 1.0e-3
+warmup_steps: 2000
+batch_size: 256
+budget_size: 256
+max_epochs: 8

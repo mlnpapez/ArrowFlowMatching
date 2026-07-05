@@ -1,0 +1,6 @@
+# Sweep: corrected electro (LEF train filter + deterministic decode), base optimizer.
+defaults:
+  - /model/electro@_here_
+  - _self_
+
+max_epochs: 8

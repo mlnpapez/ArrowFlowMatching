@@ -118,9 +118,9 @@ def _build_cache(
     pickled record per ``offsets[i]:offsets[i+1]`` slice).  A list of ~1.9M dicts
     forks into the DataLoader workers as ~30 GB of live Python objects, and
     CPython's per-object refcount writes copy-on-write-duplicate their pages
-    across all 16 workers until the host OOMs (this is what killed Reactron, the
-    largest cache).  Two NumPy arrays carry no per-record Python objects, so the
-    forked workers share the blob's pages read-only with no COW growth.
+    across all 16 workers until the host OOMs.  Two NumPy arrays carry no
+    per-record Python objects, so the forked workers share the blob's pages
+    read-only with no COW growth.
 
     Parameters
     ----------
@@ -216,6 +216,10 @@ class FeaturizedDataset(Dataset):
         On-disk cache location.
     num_workers : int
         Worker processes for the one-off cache build.
+    trainable : callable or None
+        Optional record predicate; records it rejects are dropped from the
+        dataset (e.g. ELECTRO trains only on the LEF-representable subset, as
+        the paper filters its data).  The boolean mask is cached beside the blob.
     """
 
     def __init__(
@@ -224,16 +228,35 @@ class FeaturizedDataset(Dataset):
         featurize: Callable[[tuple[str, str, str]], dict],
         cache_path: str,
         num_workers: int,
+        trainable: Callable[[dict], bool] | None = None,
     ):
         self.steps = steps
-        self.lengths = _cached_lengths(steps, cache_path)
         self.blob, self.offsets = _build_cache(steps, featurize, cache_path, num_workers)
+        lengths = _cached_lengths(steps, cache_path)
+        self._index = np.arange(len(steps))
+        if trainable is not None:
+            keep = self._keep_mask(trainable, cache_path)
+            self._index = np.nonzero(keep)[0]
+            print(f"train_filter: kept {len(self._index)}/{len(steps)} steps ({len(self._index) / len(steps):.4f})")
+        self.lengths = lengths[self._index]
+
+    def _keep_mask(self, trainable: Callable[[dict], bool], cache_path: str) -> np.ndarray:
+        """Evaluate (and cache) the per-record keep mask."""
+        keep_path = cache_path + ".keep.npy"
+        if os.path.exists(keep_path):
+            return np.load(keep_path)
+        keep = np.array([trainable(self._load(i)) for i in range(len(self.offsets) - 1)], dtype=bool)
+        np.save(keep_path, keep)
+        return keep
+
+    def _load(self, idx: int) -> dict:
+        return pickle.loads(self.blob[self.offsets[idx] : self.offsets[idx + 1]].tobytes())
 
     def __len__(self) -> int:
-        return len(self.offsets) - 1
+        return len(self._index)
 
     def __getitem__(self, idx: int) -> dict:
-        return pickle.loads(self.blob[self.offsets[idx] : self.offsets[idx + 1]].tobytes())
+        return self._load(int(self._index[idx]))
 
 
 # ---------------------------------------------------------------------------
@@ -327,11 +350,13 @@ class MechDataModule(pl.LightningDataModule):
         self.collate_train = hydra.utils.instantiate(cfg.model.collate_fn, eval_mode=False)
         self.collate_eval = hydra.utils.instantiate(cfg.model.collate_fn, eval_mode=True)
 
-    def _featurized(self, split: str, steps: list[tuple[str, str, str]], key: tuple) -> FeaturizedDataset:
+    def _featurized(
+        self, split: str, steps: list[tuple[str, str, str]], key: tuple, trainable=None
+    ) -> FeaturizedDataset:
         """Wrap raw steps in a disk-cached, featurized dataset for the warm collate."""
         tag = type(self.collate_train).__name__ + ("_h" if getattr(self.collate_train, "explicit_h", False) else "")
         path = _cache_path(self.cfg.data.root, split, tag, (tag, *key))
-        return FeaturizedDataset(steps, self.collate_train.featurize, path, self.cfg.num_workers)
+        return FeaturizedDataset(steps, self.collate_train.featurize, path, self.cfg.num_workers, trainable)
 
     def setup(self, stage: str) -> None:
         root = self.cfg.data.root
@@ -342,7 +367,11 @@ class MechDataModule(pl.LightningDataModule):
                 os.path.join(root, "train.txt"), limit=limit, subsample=subsample, seed=self.cfg.seed,
             )
             val_steps = load_steps(os.path.join(root, "val.txt"))
-            self.train_ds = self._featurized("train", train_steps, (limit, subsample, self.cfg.seed))
+            # Some models train only on the steps their target representation
+            # covers (ELECTRO's paper filters to the LEF subset); validation and
+            # test are never filtered.
+            trainable = type(self.collate_train).trainable if self.cfg.model.get("train_filter", False) else None
+            self.train_ds = self._featurized("train", train_steps, (limit, subsample, self.cfg.seed), trainable)
             self.val_ds = self._featurized("val", val_steps, ())
         if stage == "test":
             # ``eval_split`` (default "test") lets the eval entrypoint score the

@@ -62,6 +62,7 @@ def main(cfg: DictConfig) -> None:
 
     metrics = model._test_metrics
     metrics["model"] = cfg.model_name
+    metrics["num_params"] = sum(p.numel() for p in model.parameters())
 
     out_dir = Path(cfg.outputs_dir) / "runs" / cfg.model_name
     out_dir.mkdir(parents=True, exist_ok=True)
