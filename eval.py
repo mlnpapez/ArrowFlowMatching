@@ -76,7 +76,9 @@ def main(cfg: DictConfig) -> None:
     print(f"Top-1  pathway accuracy: {metrics['pathway_accuracy'][0]:.4f}")
     print(f"Top-10 pathway accuracy: {metrics['pathway_accuracy'][-1]:.4f}")
     print(f"Validity: {metrics['validity']:.4f}")
-    print(f"Electron conservation: {metrics['electron']:.4f}")
+    print("Conservation (all ranked / top-1):")
+    for key in ("electron", "heavy_atom", "proton"):
+        print(f"  {key:<10} {metrics[key]:.4f} / {metrics[key + '_top1']:.4f}")
     print(f"Metrics written to {out_path}")
 
 

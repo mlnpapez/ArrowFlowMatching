@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Submit the model-size sweep: every model at five parameter budgets, 25 epochs.
+"""Submit the model-size sweep: every model at five parameter budgets, 100 epochs.
 
 Each model is trained at sizes nano < micro < mini < small < base (base == the
 canonical ~20M config), then evaluated on the full test split.  Runs are named
 ``{model}_{size}`` so plot_params_vs_metrics.py can group them and
 plot_model_comparison.py can read the ``_base`` entries.  Small sizes go to the
-abundant A100 partition; the two largest (tuned for H200 memory) go to H200.
+abundant A100 partition; the two largest (tuned for H200 memory) go to H200,
+chained across multiple jobs so 100 epochs fits within h200long's 3-day cap.
 """
 import subprocess
 import sys
@@ -102,13 +103,26 @@ SMALL_SIZES = {"nano", "micro", "mini"}
 #: OOM the 40 GB A100 even at reduced batch.  The lighter electro/flower/
 #: reactron_faithful keep their small sizes on the abundant A100 partition.
 H200_ONLY = {"reactron", "molecular_transformer", "graph2smiles", "mecht5", "mechllama"}
-#: 25 epochs of the largest models fit comfortably in ~2 days; capped under the
-#: 3-day h200long maximum.
-WALLTIME = "2-23:00:00"
+#: amdgpuextralong caps at 21 days -- a single job comfortably covers 100 epochs.
+SMALL_WALLTIME = "6-00:00:00"
+#: h200long caps at 3 days, too short for 100 epochs on the slowest models, so
+#: these jobs are chained: each link auto-resumes from the previous link's
+#: checkpoint (train.py's existing ckpt_path=last.ckpt logic) via a SLURM
+#: --dependency=afterany, giving up to CHAIN_LINKS x ~3 days of wall-clock.
+LARGE_WALLTIME = "2-23:00:00"
+CHAIN_LINKS = 2
+#: A standalone eval is one beam-search pass over the test split, so it needs
+#: neither a long partition nor a training-sized reservation.  Measured H200 test
+#: phases of the base runs span 15 min (reactron) to 3 h (reactron_faithful).  The
+#: h200 queue does not move, so these go to the abundant 1-day A100 partition; the
+#: walltime carries ~4x headroom over the slowest measured pass because the A100 is
+#: the slower card here (markedly so for the torch.compile'd reactron).
+EVAL_PART = "amdgpu"
+EVAL_WALLTIME = "12:00:00"
 
 CPUS = 16
 MEM = "128000"
-MAX_EPOCHS = 25
+MAX_EPOCHS = 100
 
 HEADER = """#!/bin/bash
 #SBATCH --partition={partition}
@@ -136,6 +150,12 @@ def sbatch(job_script: str) -> str:
     return result.stdout.strip()
 
 
+#: CLI flag re-running only the evaluation of already-trained runs (e.g. after a
+#: metric is added to utils.compute_metrics), reusing the same size overrides so
+#: the instantiated architecture matches the checkpoint.
+EVAL_ONLY_FLAG = "--eval-only"
+
+
 def _jobs(args: list[str]) -> list[tuple[str, str]]:
     """Expand CLI args into ``(model, size)`` jobs.
 
@@ -156,7 +176,9 @@ def _jobs(args: list[str]) -> list[tuple[str, str]]:
 
 def main() -> None:
     root = Path(__file__).parent.parent
-    for model, size in _jobs(sys.argv[1:]):
+    args = sys.argv[1:]
+    eval_only = EVAL_ONLY_FLAG in args
+    for model, size in _jobs([a for a in args if a != EVAL_ONLY_FLAG]):
         overrides = SIZES[model][size]
         name = f"{model}_{size}"
         partition = (
@@ -164,19 +186,34 @@ def main() -> None:
             else SMALL_PART if size in SMALL_SIZES
             else LARGE_PART
         )
+        walltime = LARGE_WALLTIME if partition == LARGE_PART else SMALL_WALLTIME
+        # An eval pass is a single test-split sweep, so it needs neither the training
+        # chain nor its multi-day reservation on a long partition.
+        n_links = 1 if eval_only else CHAIN_LINKS if partition == LARGE_PART else 1
+        partition = EVAL_PART if eval_only else partition
+        walltime = EVAL_WALLTIME if eval_only else walltime
         ov = " ".join(overrides)
-        script = HEADER.format(
-            partition=partition, cpus=CPUS, mem=MEM, walltime=WALLTIME,
-            name=name, dependency="", root=root,
-        ) + (
+        train = "" if eval_only else (
             f"echo '=== Training {name} ==='\n"
             f"python train.py model={model} model_name={name} +model.max_epochs={MAX_EPOCHS} {ov}\n"
+        )
+        body = (
+            f"{train}"
             f"echo '=== Evaluating {name} ==='\n"
             f"python eval.py model={model} model_name={name} {ov}\n"
             f"echo '=== Done {name} ==='\n"
         )
-        job_id = sbatch(script)
-        print(f"Submitted {name} as job {job_id} on {partition}")
+        prev_id = ""
+        for link in range(n_links):
+            dependency = f"#SBATCH --dependency=afterany:{prev_id}" if prev_id else ""
+            script = HEADER.format(
+                partition=partition, cpus=CPUS, mem=MEM, walltime=walltime,
+                name=name, dependency=dependency, root=root,
+            ) + body
+            job_id = sbatch(script)
+            after = f" after {prev_id}" if prev_id else ""
+            print(f"Submitted {name} link {link + 1}/{n_links} as job {job_id} on {partition}{after}")
+            prev_id = job_id
 
 
 if __name__ == "__main__":

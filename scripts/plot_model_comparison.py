@@ -122,9 +122,18 @@ def add_conservation_subplot(pic, models: List[str], metrics: Dict[str, dict]) -
     group_labels = ",".join(label for _, label in BAR_GROUPS)
     bar_width = 0.6 / len(models)
     pic.append(NoEscape(
-        rf"\nextgroupplot[ybar, bar width={bar_width:.3f}cm, ylabel={{Fraction}}, "
+        # ``ybar``'s default 2pt inter-bar gap widens a group of eight bars to nearly
+        # the group spacing, merging neighbouring groups; abutting the bars keeps each
+        # group a compact block.
+        rf"\nextgroupplot[ybar=0pt, bar width={bar_width:.3f}cm, ylabel={{Fraction}}, "
         r"title={c) Validity \& Conservation}, "
         rf"symbolic x coords={{{group_labels}}}, xtick=data, "
+        # The default symbolic-coord margin is narrower than half a bar group, which
+        # clips the outermost bar of the outermost groups (electro's Validity, and
+        # reactron_faithful's Proton) against the axis border.  Bars are also anchored
+        # at zero rather than at the smallest value, so a low bar stays a readable
+        # column instead of a sliver, and ymax leaves the 1.0 bars clear of the frame.
+        r"enlarge x limits=0.25, ymin=0, ymax=1.05, ytick={0,0.2,0.4,0.6,0.8,1}, "
         r"ymajorgrids=true, yminorgrids=true, minor y tick num=1, "
         r"grid style={dashed,opacity=0.3}, minor grid style={dotted,opacity=0.2}, "
         r"legend style={font=\tiny,fill=none,draw=none}, legend pos=outer north east]"

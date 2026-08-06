@@ -141,6 +141,31 @@ def _rank_of(ranked: list[str], target: str) -> int:
     return ranked.index(target) if target in ranked else 10 ** 6
 
 
+def _conservation(reactant: tuple, products: list[tuple | None]) -> tuple[float, float, float]:
+    """Fractions of ``products`` conserving heavy atoms, all atoms and electrons.
+
+    Parameters
+    ----------
+    reactant : tuple
+        Reactant composition from :func:`_composition`.
+    products : list of (tuple or None)
+        Candidate product compositions in rank order; ``None`` (unparseable)
+        counts as non-conserving.
+
+    Returns
+    -------
+    tuple of float
+        ``(heavy_atom, proton, electron)`` fractions over ``products``.
+    """
+    hits = [
+        (False, False, False) if product is None
+        else (reactant[0] == product[0], reactant[1] == product[1], reactant[2] == product[2])
+        for product in products
+    ]
+    m = len(products)
+    return tuple(sum(hit[i] for hit in hits) / m for i in range(3))
+
+
 def compute_metrics(evals: list[StepEval], max_k: int = 10) -> dict:
     """Aggregate per-step predictions into the FlowER benchmark metrics.
 
@@ -154,8 +179,10 @@ def compute_metrics(evals: list[StepEval], max_k: int = 10) -> dict:
     Returns
     -------
     dict
-        Keys: ``step_accuracy`` and ``pathway_accuracy`` (lists, len=max_k),
-        plus scalar ``validity``, ``heavy_atom``, ``proton``, ``electron``.
+        Keys: ``step_accuracy`` and ``pathway_accuracy`` (lists, len=max_k), plus
+        scalar ``validity`` and the conservation fractions ``heavy_atom``,
+        ``proton``, ``electron`` (averaged over every ranked candidate) with their
+        ``*_top1`` counterparts (top-ranked candidate only).
     """
     ranks = [_rank_of(ev.ranked, ev.gt_product) for ev in evals]
     step_acc = [sum(r < k for r in ranks) / len(ranks) for k in range(1, max_k + 1)]
@@ -183,22 +210,21 @@ def compute_metrics(evals: list[StepEval], max_k: int = 10) -> dict:
         return comp_cache[smiles]
 
     heavy = proton = electron = 0.0
+    heavy_top1 = proton_top1 = electron_top1 = 0.0
     for ev in evals:
         if not ev.ranked:
             continue
         reactant = _comp(ev.reactant)
-        h = p = e = 0
-        for smiles in ev.ranked:
-            product = _comp(smiles)
-            if reactant is None or product is None:
-                continue
-            h += reactant[0] == product[0]
-            p += reactant[1] == product[1]
-            e += reactant[2] == product[2]
-        m = len(ev.ranked)
-        heavy += h / m
-        proton += p / m
-        electron += e / m
+        products = [_comp(smiles) for smiles in ev.ranked]
+        h, p, e = _conservation(reactant, products)
+        heavy, proton, electron = heavy + h, proton + p, electron + e
+        # The same fractions over the top-ranked candidate alone: the mean over the
+        # whole ranked list is dominated by the beam tail, which for the models that
+        # generate a product SMILES outright is mostly non-conserving variants of the
+        # top hypothesis, while the edit-based models never emit a non-conserving
+        # candidate at any rank.
+        h, p, e = _conservation(reactant, products[:1])
+        heavy_top1, proton_top1, electron_top1 = heavy_top1 + h, proton_top1 + p, electron_top1 + e
     n = len(evals)
     return {
         "step_accuracy": step_acc,
@@ -207,4 +233,7 @@ def compute_metrics(evals: list[StepEval], max_k: int = 10) -> dict:
         "heavy_atom": heavy / n,
         "proton": proton / n,
         "electron": electron / n,
+        "heavy_atom_top1": heavy_top1 / n,
+        "proton_top1": proton_top1 / n,
+        "electron_top1": electron_top1 / n,
     }
