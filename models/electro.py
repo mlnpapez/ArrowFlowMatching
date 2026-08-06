@@ -558,4 +558,4 @@ class Electro(BaseMechModel):
         top = max(norm)
         cand_scores = [math.exp(s - top) for s in norm]
         candidates = reconstruct([reactant_mol], [matrices], [cand_scores], product_smiles_from_be)
-        return make_step_result(candidates[0], beam, aggregate=self.score_aggregate)
+        return make_step_result(candidates[0], aggregate=self.score_aggregate)

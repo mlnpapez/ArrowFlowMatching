@@ -1115,7 +1115,7 @@ class MechLM(BaseMechModel):
                 chunk_matrices.append(matrices)
                 chunk_scores.append(scores)
             for candidates in reconstruct(chunk_mols, chunk_matrices, chunk_scores, product_smiles_from_be):
-                results.append(make_step_result(candidates, num_samples, aggregate="max"))
+                results.append(make_step_result(candidates, aggregate="max"))
         return results
 
     def _generation_inputs(

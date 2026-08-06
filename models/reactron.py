@@ -336,7 +336,7 @@ class Reactron(BaseMechModel):
             matrices.append([apply_changes(reactant_be[bi], changes) for changes, _ in decoded])
             cand_scores.append([score for _, score in decoded])
         candidates = reconstruct(reactant_mols, matrices, cand_scores, product_smiles_from_be)
-        return [make_step_result(c, len(c), aggregate="max") for c in candidates]
+        return [make_step_result(c, aggregate="max") for c in candidates]
 
     @staticmethod
     def _topk_changes(
@@ -969,4 +969,4 @@ class ReactronFaithful(BaseMechModel):
         top = max(s for _, s in pairs)
         cand_scores = [math.exp(s - top) for _, s in pairs]
         candidates = reconstruct([reactant_mol], [matrices], [cand_scores], product_smiles_from_be)
-        return make_step_result(candidates[0], beam, aggregate="max")
+        return make_step_result(candidates[0], aggregate="max")

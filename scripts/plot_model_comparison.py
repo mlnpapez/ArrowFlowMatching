@@ -26,6 +26,16 @@ BAR_GROUPS = [
     ("proton", "Proton"),
 ]
 
+#: The four scoring protocols, one bar panel each: predictions pooled with equal
+#: weight per prediction (micro) or per step (macro), scoring either all of a
+#: step's predictions (meank) or only the reported one (top1).
+BAR_PANELS = [
+    ("micro", "meank", "c) Micro, mean over $k$"),
+    ("macro", "meank", "d) Macro, mean over $k$"),
+    ("micro", "top1", r"e) Micro, $k=1$"),
+    ("macro", "top1", r"f) Macro, $k=1$"),
+]
+
 
 def load_metrics(runs_dir: Path) -> Dict[str, dict]:
     """Load metrics.json for every model directory under ``runs_dir``.
@@ -107,8 +117,11 @@ def add_topk_subplot(pic, models: List[str], metrics: Dict[str, dict],
         ))
 
 
-def add_conservation_subplot(pic, models: List[str], metrics: Dict[str, dict]) -> None:
-    """Append the grouped bar-chart panel comparing validity and conservation metrics.
+def add_conservation_subplot(
+    pic, models: List[str], metrics: Dict[str, dict],
+    aggregation: str, selection: str, title: str, legend: bool,
+) -> None:
+    """Append one grouped bar-chart panel of validity and conservation.
 
     Parameters
     ----------
@@ -118,15 +131,25 @@ def add_conservation_subplot(pic, models: List[str], metrics: Dict[str, dict]) -
         Model names in plotting order.
     metrics : Dict[str, dict]
         Parsed metrics keyed by model name.
+    aggregation, selection : str
+        Scoring protocol selecting the ``{metric}_{aggregation}_{selection}`` keys.
+    title : str
+        Panel title.
+    legend : bool
+        Whether this panel carries the shared model legend.
     """
     group_labels = ",".join(label for _, label in BAR_GROUPS)
     bar_width = 0.6 / len(models)
+    legend_style = (
+        r"legend style={font=\tiny,fill=none,draw=none}, legend pos=outer north east, "
+        if legend else ""
+    )
     pic.append(NoEscape(
         # ``ybar``'s default 2pt inter-bar gap widens a group of eight bars to nearly
         # the group spacing, merging neighbouring groups; abutting the bars keeps each
         # group a compact block.
         rf"\nextgroupplot[ybar=0pt, bar width={bar_width:.3f}cm, ylabel={{Fraction}}, "
-        r"title={c) Validity \& Conservation}, "
+        rf"title={{{title}}}, "
         rf"symbolic x coords={{{group_labels}}}, xtick=data, "
         # The default symbolic-coord margin is narrower than half a bar group, which
         # clips the outermost bar of the outermost groups (electro's Validity, and
@@ -136,20 +159,22 @@ def add_conservation_subplot(pic, models: List[str], metrics: Dict[str, dict]) -
         r"enlarge x limits=0.25, ymin=0, ymax=1.05, ytick={0,0.2,0.4,0.6,0.8,1}, "
         r"ymajorgrids=true, yminorgrids=true, minor y tick num=1, "
         r"grid style={dashed,opacity=0.3}, minor grid style={dotted,opacity=0.2}, "
-        r"legend style={font=\tiny,fill=none,draw=none}, legend pos=outer north east]"
+        rf"{legend_style}]"
     ))
     for model in models:
         ci = MODELS.index(model)
-        coords = " ".join(f"({label},{metrics[model][key]:.4f})" for key, label in BAR_GROUPS)
-        legend_entry = model.replace("_", r"\_")
+        coords = " ".join(
+            f"({label},{metrics[model][f'{key}_{aggregation}_{selection}']:.4f})"
+            for key, label in BAR_GROUPS
+        )
+        entry = rf"\addlegendentry{{{model.replace('_', r'\_')}}};" if legend else ""
         pic.append(NoEscape(
-            rf"\addplot [fill=modelcolor{ci}, draw=modelcolor{ci}] coordinates {{{coords}}};"
-            rf"\addlegendentry{{{legend_entry}}};"
+            rf"\addplot [fill=modelcolor{ci}, draw=modelcolor{ci}] coordinates {{{coords}}};{entry}"
         ))
 
 
 def build_figure(metrics: Dict[str, dict], output_file: Path) -> None:
-    """Assemble the three-panel groupplot figure and compile it to a PDF.
+    """Assemble the six-panel groupplot figure and compile it to a PDF.
 
     Parameters
     ----------
@@ -167,7 +192,8 @@ def build_figure(metrics: Dict[str, dict], output_file: Path) -> None:
     with doc.create(TikZ()) as pic:
         pic.append(NoEscape(r"\pgfplotsset{every tick label/.append style={font=\footnotesize}}"))
         pic.append(NoEscape(
-            r"\begin{groupplot}[group style={group size=3 by 1, horizontal sep=55pt}, "
+            r"\begin{groupplot}[group style={group size=3 by 2, horizontal sep=55pt, "
+            r"vertical sep=45pt}, "
             r"height=6cm, width=6.5cm, label style={font=\footnotesize}, "
             r"title style={font=\footnotesize\bfseries, yshift=-6pt}]"
         ))
@@ -175,7 +201,12 @@ def build_figure(metrics: Dict[str, dict], output_file: Path) -> None:
                           "Step Accuracy", "a) Top-$k$ Step Accuracy")
         add_topk_subplot(pic, models, metrics, "pathway_accuracy",
                           "Pathway Accuracy", "b) Top-$k$ Pathway Accuracy")
-        add_conservation_subplot(pic, models, metrics)
+        # The legend rides on the top-right panel only; the other three bar panels
+        # repeat the same eight models in the same colours.
+        for i, (aggregation, selection, title) in enumerate(BAR_PANELS):
+            add_conservation_subplot(
+                pic, models, metrics, aggregation, selection, title, legend=(i == 0)
+            )
         pic.append(NoEscape(r"\end{groupplot}"))
 
     output_file.parent.mkdir(parents=True, exist_ok=True)

@@ -39,14 +39,16 @@ MODEL_MARKS = [
 #: validity/conservation metrics are fractions capped at 1, so their panels pin
 #: ymax just above 1 instead of letting a lone point auto-scale to 1.2.  Metric
 #: names match plot_model_comparison exactly (full "Step Accuracy"/"Pathway
-#: Accuracy"; the heavy-atom metric is labelled "Atom" throughout).
+#: Accuracy"; the heavy-atom metric is labelled "Atom" throughout).  The scaling
+#: panels use the ``micro``/``meank`` protocol -- FlowER's own baseline scoring --
+#: while plot_model_comparison shows all four protocols side by side.
 PANELS = [
     ("step_accuracy", True, "a) Top-1 Step Accuracy", "Step Accuracy", ""),
     ("pathway_accuracy", True, "b) Top-1 Pathway Accuracy", "Pathway Accuracy", ""),
-    ("validity", False, "c) Validity", "Validity", "ymax=1.02"),
-    ("electron", False, "d) Electron Conservation", "Electron", "ymax=1.02"),
-    ("heavy_atom", False, "e) Atom Conservation", "Atom", "ymax=1.02"),
-    ("proton", False, "f) Proton Conservation", "Proton", "ymax=1.02"),
+    ("validity_micro_meank", False, "c) Validity", "Validity", "ymax=1.02"),
+    ("electron_micro_meank", False, "d) Electron Conservation", "Electron", "ymax=1.02"),
+    ("heavy_atom_micro_meank", False, "e) Atom Conservation", "Atom", "ymax=1.02"),
+    ("proton_micro_meank", False, "f) Proton Conservation", "Proton", "ymax=1.02"),
 ]
 
 

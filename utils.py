@@ -95,18 +95,15 @@ class StepEval:
         Canonical ground-truth product SMILES.
     ranked : list of str
         Ranked unique valid predicted products.
-    n_total : int
-        Number of candidates attempted.
-    n_valid : int
-        Number of valid attempts.
+    attempts : list of str
+        Every generated candidate in generation order, ``""`` when unparseable.
     """
 
     seq_idx: str
     reactant: str
     gt_product: str
     ranked: list[str]
-    n_total: int
-    n_valid: int
+    attempts: list[str]
 
 
 def _composition(smiles: str) -> tuple[Counter, Counter, int] | None:
@@ -141,29 +138,67 @@ def _rank_of(ranked: list[str], target: str) -> int:
     return ranked.index(target) if target in ranked else 10 ** 6
 
 
-def _conservation(reactant: tuple, products: list[tuple | None]) -> tuple[float, float, float]:
-    """Fractions of ``products`` conserving heavy atoms, all atoms and electrons.
+#: The four scored properties of a single prediction, in reporting order.  They
+#: share one denominator wherever they are aggregated, so a bar group is always
+#: internally consistent: conservation can never exceed validity.
+METRICS = ("validity", "electron", "heavy_atom", "proton")
+#: How a step's per-prediction flags are pooled into a split-level number.
+#: ``micro`` weights every prediction equally (FlowER's baseline scoring script);
+#: ``macro`` weights every step equally (FlowER's own scoring script).  The two
+#: differ only where steps contribute unequal numbers of predictions.
+AGGREGATIONS = ("micro", "macro")
+#: Which of a step's predictions are scored: all of them, or the reported one.
+SELECTIONS = ("meank", "top1")
+
+_FAILED = (False, False, False, False)
+
+
+def _flags(reactant: tuple, product: tuple | None) -> tuple[bool, bool, bool, bool]:
+    """Score one prediction as ``(validity, electron, heavy_atom, proton)`` flags.
+
+    Following FlowER's protocol an unparseable prediction fails every metric
+    rather than being dropped, which is what keeps the four flags on a common
+    denominator.
 
     Parameters
     ----------
     reactant : tuple
         Reactant composition from :func:`_composition`.
-    products : list of (tuple or None)
-        Candidate product compositions in rank order; ``None`` (unparseable)
-        counts as non-conserving.
+    product : tuple or None
+        Predicted product composition, ``None`` when unparseable.
 
     Returns
     -------
-    tuple of float
-        ``(heavy_atom, proton, electron)`` fractions over ``products``.
+    tuple of bool
+        One flag per entry of :data:`METRICS`.
     """
-    hits = [
-        (False, False, False) if product is None
-        else (reactant[0] == product[0], reactant[1] == product[1], reactant[2] == product[2])
-        for product in products
-    ]
-    m = len(products)
-    return tuple(sum(hit[i] for hit in hits) / m for i in range(3))
+    return _FAILED if product is None else (
+        True, reactant[2] == product[2], reactant[0] == product[0], reactant[1] == product[1]
+    )
+
+
+def _pool(groups: list[list[tuple]]) -> dict[str, list[float]]:
+    """Pool per-step flag groups into one fraction per entry of :data:`METRICS`.
+
+    Parameters
+    ----------
+    groups : list of list of tuple
+        Per step, the flags of the predictions scored for that step.
+
+    Returns
+    -------
+    dict
+        One list of fractions in :data:`METRICS` order per entry of
+        :data:`AGGREGATIONS`.
+    """
+    flat = [flags for group in groups for flags in group]
+    columns = range(len(METRICS))
+    return {
+        "micro": [sum(f[i] for f in flat) / len(flat) for i in columns],
+        "macro": [
+            sum(sum(f[i] for f in g) / len(g) for g in groups) / len(groups) for i in columns
+        ],
+    }
 
 
 def compute_metrics(evals: list[StepEval], max_k: int = 10) -> dict:
@@ -180,9 +215,17 @@ def compute_metrics(evals: list[StepEval], max_k: int = 10) -> dict:
     -------
     dict
         Keys: ``step_accuracy`` and ``pathway_accuracy`` (lists, len=max_k), plus
-        scalar ``validity`` and the conservation fractions ``heavy_atom``,
-        ``proton``, ``electron`` (averaged over every ranked candidate) with their
-        ``*_top1`` counterparts (top-ranked candidate only).
+        one scalar ``{metric}_{aggregation}_{selection}`` for every combination of
+        :data:`METRICS`, :data:`AGGREGATIONS` and :data:`SELECTIONS`.
+
+    Notes
+    -----
+    Scoring follows FlowER's protocol: every generated prediction is scored, an
+    unparseable one fails all four metrics, and validity and conservation share a
+    denominator.  ``meank`` scores all of a step's predictions, ``top1`` only the
+    reported one -- the highest-ranked *valid* candidate, matching how the top-1
+    accuracy above is defined, so a step whose predictions are all invalid fails
+    every metric.
     """
     ranks = [_rank_of(ev.ranked, ev.gt_product) for ev in evals]
     step_acc = [sum(r < k for r in ranks) / len(ranks) for k in range(1, max_k + 1)]
@@ -196,44 +239,33 @@ def compute_metrics(evals: list[StepEval], max_k: int = 10) -> dict:
     worst_ranks = list(pathway_worst.values())
     pathway_acc = [sum(w < k for w in worst_ranks) / len(worst_ranks) for k in range(1, max_k + 1)]
 
-    validity = sum(ev.n_valid / max(ev.n_total, 1) for ev in evals) / len(evals)
-
-    # Conservation: parse each molecule's composition at most once across the
-    # whole split (reactants and products recur heavily within a pathway), and
-    # reuse the reactant composition across all of a step's ranked predictions
-    # instead of re-parsing it per prediction.
+    # Parse each molecule's composition at most once across the whole split
+    # (reactants and products recur heavily within a pathway), and reuse the
+    # reactant composition across all of a step's predictions instead of
+    # re-parsing it per prediction.  An empty SMILES marks a candidate the model
+    # failed to produce at all, which scores as unparseable.
     comp_cache: dict[str, tuple | None] = {}
 
     def _comp(smiles: str) -> tuple | None:
         if smiles not in comp_cache:
-            comp_cache[smiles] = _composition(smiles)
+            comp_cache[smiles] = _composition(smiles) if smiles else None
         return comp_cache[smiles]
 
-    heavy = proton = electron = 0.0
-    heavy_top1 = proton_top1 = electron_top1 = 0.0
+    meank: list[list[tuple]] = []
+    top1: list[list[tuple]] = []
     for ev in evals:
-        if not ev.ranked:
-            continue
         reactant = _comp(ev.reactant)
-        products = [_comp(smiles) for smiles in ev.ranked]
-        h, p, e = _conservation(reactant, products)
-        heavy, proton, electron = heavy + h, proton + p, electron + e
-        # The same fractions over the top-ranked candidate alone: the mean over the
-        # whole ranked list is dominated by the beam tail, which for the models that
-        # generate a product SMILES outright is mostly non-conserving variants of the
-        # top hypothesis, while the edit-based models never emit a non-conserving
-        # candidate at any rank.
-        h, p, e = _conservation(reactant, products[:1])
-        heavy_top1, proton_top1, electron_top1 = heavy_top1 + h, proton_top1 + p, electron_top1 + e
-    n = len(evals)
+        meank.append([_flags(reactant, _comp(smiles)) for smiles in ev.attempts])
+        top1.append([_flags(reactant, _comp(ev.ranked[0])) if ev.ranked else _FAILED])
+
+    pooled = {"meank": _pool(meank), "top1": _pool(top1)}
     return {
         "step_accuracy": step_acc,
         "pathway_accuracy": pathway_acc,
-        "validity": validity,
-        "heavy_atom": heavy / n,
-        "proton": proton / n,
-        "electron": electron / n,
-        "heavy_atom_top1": heavy_top1 / n,
-        "proton_top1": proton_top1 / n,
-        "electron_top1": electron_top1 / n,
+        **{
+            f"{metric}_{aggregation}_{selection}": pooled[selection][aggregation][i]
+            for selection in SELECTIONS
+            for aggregation in AGGREGATIONS
+            for i, metric in enumerate(METRICS)
+        },
     }

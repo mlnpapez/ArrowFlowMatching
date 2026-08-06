@@ -23,7 +23,7 @@ from omegaconf import DictConfig, OmegaConf
 from pathlib import Path
 from lightning.pytorch.callbacks import TQDMProgressBar
 from data import MechDataModule
-from utils import ignore_warnings, set_seed
+from utils import AGGREGATIONS, METRICS, SELECTIONS, ignore_warnings, set_seed
 
 sys.path.insert(0, os.path.dirname(__file__))
 
@@ -75,10 +75,12 @@ def main(cfg: DictConfig) -> None:
     print(f"Top-10 step accuracy:    {metrics['step_accuracy'][-1]:.4f}")
     print(f"Top-1  pathway accuracy: {metrics['pathway_accuracy'][0]:.4f}")
     print(f"Top-10 pathway accuracy: {metrics['pathway_accuracy'][-1]:.4f}")
-    print(f"Validity: {metrics['validity']:.4f}")
-    print("Conservation (all ranked / top-1):")
-    for key in ("electron", "heavy_atom", "proton"):
-        print(f"  {key:<10} {metrics[key]:.4f} / {metrics[key + '_top1']:.4f}")
+    print(f"{'':<10}" + "".join(f"{a + '/' + s:>16}" for s in SELECTIONS for a in AGGREGATIONS))
+    for metric in METRICS:
+        row = "".join(
+            f"{metrics[f'{metric}_{a}_{s}']:>16.4f}" for s in SELECTIONS for a in AGGREGATIONS
+        )
+        print(f"{metric:<10}{row}")
     print(f"Metrics written to {out_path}")
 
 

@@ -31,45 +31,40 @@ class StepResult:
     ----------
     ranked : list of (str, float)
         Unique valid product SMILES with aggregated scores, sorted descending.
-    n_total : int
-        Number of candidates attempted.
-    n_valid : int
-        Number of valid attempts.
+    attempts : list of str
+        One canonical SMILES per generated candidate, in generation order and
+        before de-duplication, ``""`` where the candidate was unparseable.  The
+        evaluation metrics score this list, so every attempt -- valid or not --
+        carries the same weight in their shared denominator.
     """
 
     ranked: Prediction
-    n_total: int
-    n_valid: int
+    attempts: list[str]
 
 
-def make_step_result(
-    candidates: list[tuple[str, float]], n_total: int, aggregate: str = "sum"
-) -> StepResult:
+def make_step_result(candidates: list[tuple[str, float]], aggregate: str = "sum") -> StepResult:
     """Aggregate raw candidates into a StepResult.
 
     Parameters
     ----------
     candidates : list of (str, float)
-        Raw per-attempt ``(smiles, score)`` pairs.
-    n_total : int
-        Total number of attempts.
+        Raw per-attempt ``(smiles, score)`` pairs, ``""`` for unparseable ones.
     aggregate : str
         ``"sum"`` for sampling models or ``"max"`` for beam models.
 
     Returns
     -------
     StepResult
-        Aggregated, ranked result.
+        Aggregated, ranked result over the attempts actually generated.
     """
-    valid = [(s, sc) for s, sc in candidates if s]
     scores: dict[str, float] = {}
-    for smiles, score in valid:
+    for smiles, score in ((s, sc) for s, sc in candidates if s):
         if smiles in scores:
             scores[smiles] = scores[smiles] + score if aggregate == "sum" else max(scores[smiles], score)
         else:
             scores[smiles] = score
     ranked = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
-    return StepResult(ranked=ranked, n_total=n_total, n_valid=len(valid))
+    return StepResult(ranked=ranked, attempts=[s for s, _ in candidates])
 
 
 def noam_lambda(step: int, warmup: int) -> float:
@@ -314,7 +309,7 @@ class BaseMechModel(pl.LightningModule, abc.ABC):
             results = self.predict(batch, self.hparams.val_predict_samples)
             for canonical_product, result in zip(batch["canonical_products"], results):
                 self._val_hits += int(bool(result.ranked) and result.ranked[0][0] == canonical_product)
-                self._val_valid += result.n_valid / max(result.n_total, 1)
+                self._val_valid += sum(1 for s in result.attempts if s) / len(result.attempts)
                 self._val_count += 1
 
     def on_validation_epoch_end(self) -> None:
@@ -347,8 +342,7 @@ class BaseMechModel(pl.LightningModule, abc.ABC):
                     reactant=reactant,
                     gt_product=canonical_product,
                     ranked=[smi for smi, _ in result.ranked],
-                    n_total=result.n_total,
-                    n_valid=result.n_valid,
+                    attempts=result.attempts,
                 )
             )
 
@@ -357,8 +351,8 @@ class BaseMechModel(pl.LightningModule, abc.ABC):
         metrics = compute_metrics(self._test_evals)
         self._test_metrics = metrics
         self.log("test_step_acc_top1", metrics["step_accuracy"][0], prog_bar=True)
-        self.log("test_validity", metrics["validity"], prog_bar=True)
-        self.log("test_electron", metrics["electron"], prog_bar=True)
+        self.log("test_validity", metrics["validity_micro_meank"], prog_bar=True)
+        self.log("test_electron", metrics["electron_micro_meank"], prog_bar=True)
 
     def configure_optimizers(self) -> dict:
         """Configure AdamW with the per-step warmup+cosine (or Noam) schedule.

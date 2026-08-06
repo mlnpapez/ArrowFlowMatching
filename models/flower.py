@@ -427,7 +427,7 @@ class FlowER(BaseMechModel):
         canon = canonicalize([[s for s, _ in c] for c in candidates])
         scores = [[sc for _, sc in c] for c in candidates]
         return [
-            make_step_result(list(zip(cn, sc)), num_samples, aggregate="sum")
+            make_step_result(list(zip(cn, sc)), aggregate="sum")
             for cn, sc in zip(canon, scores)
         ]
 

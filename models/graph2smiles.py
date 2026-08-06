@@ -167,5 +167,5 @@ class Graph2SMILES(BaseMechModel):
             decoded = [[vocab.decode(tokens) for tokens, _ in per_input] for per_input in beams]
             scores = [[score for _, score in per_input] for per_input in beams]
             for canon, scs in zip(canonicalize(decoded), scores):
-                results.append(make_step_result(list(zip(canon, scs)), beam, aggregate="max"))
+                results.append(make_step_result(list(zip(canon, scs)), aggregate="max"))
         return results
