@@ -14,13 +14,9 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from chem import (
-    ELEM_LIST,
-    canonical_match_smiles,
-    product_mapped_smiles_from_be,
-)
-from models.base import BaseMechModel, StepResult, make_step_result
-from models.recon import canonicalize, reconstruct
+from chem import ELEM_LIST, product_mapped_smiles_from_be
+from models.base import BaseMechModel, StepResult
+from models.recon import rank_mapped, rank_samples, reconstruct
 
 _SAMPLE_BUDGET = 6_000_000  #: Cap on B*group*N*N when vectorising ODE noise samples (bounds attention memory).
 
@@ -423,13 +419,7 @@ class FlowER(BaseMechModel):
         list of StepResult
             One result per step.
         """
-        candidates = self._sample_products(batch, num_samples)
-        canon = canonicalize([[s for s, _ in c] for c in candidates])
-        scores = [[sc for _, sc in c] for c in candidates]
-        return [
-            make_step_result(list(zip(cn, sc)), aggregate="sum")
-            for cn, sc in zip(canon, scores)
-        ]
+        return rank_samples(self._sample_products(batch, num_samples), aggregate="sum")
 
     @torch.no_grad()
     def predict_mapped(self, batch: dict, num_samples: int) -> list[list[tuple[str, float]]]:
@@ -447,14 +437,4 @@ class FlowER(BaseMechModel):
         list of list of (str, float)
             Per step, ranked ``(mapped_smiles, score)`` candidates.
         """
-        results: list[list[tuple[str, float]]] = []
-        for candidate in self._sample_products(batch, num_samples):
-            counts: dict[str, list] = {}
-            for mapped, score in candidate:
-                key = canonical_match_smiles(mapped) if mapped else ""
-                if not key:
-                    continue
-                counts[key] = [counts[key][0] + score, mapped] if key in counts else [score, mapped]
-            ranked = sorted(counts.values(), key=lambda v: v[0], reverse=True)
-            results.append([(mapped, score) for score, mapped in ranked])
-        return results
+        return rank_mapped(self._sample_products(batch, num_samples), aggregate="sum")

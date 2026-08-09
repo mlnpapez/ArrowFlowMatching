@@ -13,27 +13,10 @@ from typing import Dict, List
 
 from pylatex import Document, NoEscape, TikZ
 
+from scripts.style import MODEL_COLORS, MODEL_MARKS, MODELS, SIZES
+
 RUNS_DIR = Path("outputs/runs")
 OUTPUT_FILE = Path("outputs/params_vs_metrics")
-
-#: Canonical models in the sorted order used by plot_model_comparison (fixes the
-#: colour each model gets).
-MODELS = [
-    "electro", "flower", "graph2smiles", "mechllama",
-    "mecht5", "molecular_transformer", "reactron", "reactron_faithful",
-]
-#: Size suffixes, smallest to largest.
-SIZES = ["nano", "micro", "mini", "small", "base"]
-
-MODEL_COLORS = [
-    (42, 120, 214), (27, 175, 122), (237, 161, 0), (0, 131, 0),
-    (74, 58, 167), (227, 73, 72), (232, 123, 164), (235, 104, 52),
-]
-#: A distinct pgfplots marker per model (same fixed MODELS order as the colours),
-#: so each model is identifiable by both colour and marker shape.
-MODEL_MARKS = [
-    "*", "square*", "triangle*", "diamond*", "pentagon*", "oplus*", "otimes*", "star",
-]
 
 #: (metrics key, is-top-k-list, panel title, y-axis label, extra axis opts).  The
 #: validity/conservation metrics are fractions capped at 1, so their panels pin
@@ -51,6 +34,11 @@ PANELS = [
     ("proton_micro_meank", False, "f) Proton Conservation", "Proton", "ymax=1.02"),
 ]
 
+#: Everything a run must carry to be plottable.  Runs evaluated before a metric
+#: was added to utils.compute_metrics lack the newer keys, so they are skipped
+#: until ``submit_sizes.py <model> --eval-only`` rewrites their metrics.json.
+REQUIRED = ["num_params", *(key for key, *_ in PANELS)]
+
 
 def load_series(runs_dir: Path) -> Dict[str, List[dict]]:
     """Collect finished size-sweep runs, grouped by model and sorted by params.
@@ -63,8 +51,8 @@ def load_series(runs_dir: Path) -> Dict[str, List[dict]]:
     Returns
     -------
     Dict[str, List[dict]]
-        Model name -> list of its runs' metrics dicts (with ``num_params``),
-        ascending in parameter count.
+        Model name -> list of its runs' metrics dicts (each carrying every key in
+        :data:`REQUIRED`), ascending in parameter count.
     """
     series: Dict[str, List[dict]] = {}
     for model in MODELS:
@@ -73,7 +61,7 @@ def load_series(runs_dir: Path) -> Dict[str, List[dict]]:
             path = runs_dir / f"{model}_{size}" / "metrics.json"
             if path.exists():
                 m = json.loads(path.read_text())
-                if "num_params" in m:
+                if all(key in m for key in REQUIRED):
                     runs.append(m)
         if runs:
             series[model] = sorted(runs, key=lambda m: m["num_params"])

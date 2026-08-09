@@ -10,6 +10,7 @@ collapsed beams/samples are rebuilt only once.
 
 from __future__ import annotations
 
+import operator
 import os
 from collections.abc import Callable
 from concurrent.futures import ProcessPoolExecutor
@@ -17,6 +18,7 @@ from concurrent.futures import ProcessPoolExecutor
 import numpy as np
 
 from chem import canonical_match_smiles
+from models.base import StepResult, make_step_result
 
 _POOL: ProcessPoolExecutor | None = None
 
@@ -114,3 +116,69 @@ def canonicalize(groups: list[list[str]]) -> list[list[str]]:
         Canonical map-free SMILES (``""`` if unparseable), same shape as input.
     """
     return list(_pool().map(_canonicalize_group, groups, chunksize=8))
+
+
+#: How duplicate candidates combine their scores: sampling models count arrivals,
+#: models carrying a log-probability keep the best one.
+_MERGE: dict[str, Callable[[float, float], float]] = {"sum": operator.add, "max": max}
+
+
+def rank_samples(
+    candidates: list[list[tuple[str, float]]], aggregate: str
+) -> list[StepResult]:
+    """Canonicalise a sampler's per-step candidates and rank them.
+
+    Parameters
+    ----------
+    candidates : list of list of (str, float)
+        Per step, the ``(mapped_smiles_or_empty, score)`` pairs one per sample.
+    aggregate : str
+        A key of :data:`_MERGE`, how duplicate candidates combine.
+
+    Returns
+    -------
+    list of StepResult
+        One result per step.
+    """
+    canon = canonicalize([[smiles for smiles, _ in group] for group in candidates])
+    return [
+        make_step_result(
+            [(name, score) for name, (_, score) in zip(names, group)], aggregate=aggregate
+        )
+        for names, group in zip(canon, candidates)
+    ]
+
+
+def rank_mapped(
+    candidates: list[list[tuple[str, float]]], aggregate: str
+) -> list[list[tuple[str, float]]]:
+    """Rank the same candidates but keep them atom-mapped, for pathway generation.
+
+    Recursive pathway generation re-feeds a predicted product as the next step's
+    reactant, so it needs the mapped SMILES; the canonical form is used only to
+    merge duplicates.
+
+    Parameters
+    ----------
+    candidates : list of list of (str, float)
+        Per step, the ``(mapped_smiles_or_empty, score)`` pairs one per sample.
+    aggregate : str
+        A key of :data:`_MERGE`, how duplicate candidates combine.
+
+    Returns
+    -------
+    list of list of (str, float)
+        Per step, the ranked ``(mapped_smiles, score)`` candidates.
+    """
+    merge = _MERGE[aggregate]
+    results: list[list[tuple[str, float]]] = []
+    for group in candidates:
+        best: dict[str, list] = {}
+        for mapped, score in group:
+            key = canonical_match_smiles(mapped) if mapped else ""
+            if not key:
+                continue
+            best[key] = [merge(best[key][0], score), mapped] if key in best else [score, mapped]
+        ranked = sorted(best.values(), key=lambda v: v[0], reverse=True)
+        results.append([(mapped, score) for score, mapped in ranked])
+    return results

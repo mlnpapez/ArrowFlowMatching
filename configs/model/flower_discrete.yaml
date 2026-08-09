@@ -1,0 +1,30 @@
+_target_: models.flower_discrete.DiscreteFlowER
+collate_fn:
+  _target_: models.utils.CollateFlower
+
+defaults:
+  - /model/common@_here_
+  - _self_
+
+# Discrete FlowER (MODELS.md section 11): the same transformer stack and the same
+# BE-matrix featurisation as ``flower`` -- it reuses ``CollateFlower`` verbatim,
+# including its on-disk cache -- with the continuous transport replaced by a
+# Markov bridge over integer matrices.  Every architecture knob is therefore kept
+# at the ``flower`` value so the two are directly comparable; the RBF parameters
+# and sigma have no counterpart here (the pairwise tensor is an embedding lookup
+# over the entry alphabet, and the bridge has no noise scale), and ``ode_steps``
+# becomes ``flow_steps``, the number of Euler steps of the chain.
+emb_dim: 512
+enc_num_layers: 6
+enc_heads: 16
+enc_filter_size: 2048
+dropout: 0.0
+flow_steps: 10
+
+# Optimizer settings copied from flower.yaml, unchanged, for a like-for-like run.
+warmup_steps: 4000
+weight_decay: 1.0e-2
+eps: 1.0e-9
+beta2: 0.998
+batch_size: 96
+eval_batch_size: 32

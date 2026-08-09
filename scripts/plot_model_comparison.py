@@ -5,19 +5,10 @@ from typing import Dict, List
 
 from pylatex import Document, NoEscape, TikZ
 
+from scripts.style import COMPARISON_SIZE, MODEL_COLORS, MODELS
+
 RUNS_DIR = Path("outputs/runs")
 OUTPUT_FILE = Path("outputs/model_comparison")
-
-#: Canonical models (sorted); the base-size run of each is the comparison entry.
-MODELS = [
-    "electro", "flower", "graph2smiles", "mechllama",
-    "mecht5", "molecular_transformer", "reactron", "reactron_faithful",
-]
-
-MODEL_COLORS = [
-    (42, 120, 214), (27, 175, 122), (237, 161, 0), (0, 131, 0),
-    (74, 58, 167), (227, 73, 72), (232, 123, 164), (235, 104, 52),
-]
 
 BAR_GROUPS = [
     ("validity", "Validity"),
@@ -53,7 +44,7 @@ def load_metrics(runs_dir: Path) -> Dict[str, dict]:
     """
     out = {}
     for model in MODELS:
-        path = runs_dir / f"{model}_base" / "metrics.json"
+        path = runs_dir / f"{model}_{COMPARISON_SIZE}" / "metrics.json"
         if path.exists():
             out[model] = json.loads(path.read_text())
     return out
@@ -167,7 +158,10 @@ def add_conservation_subplot(
             f"({label},{metrics[model][f'{key}_{aggregation}_{selection}']:.4f})"
             for key, label in BAR_GROUPS
         )
-        entry = rf"\addlegendentry{{{model.replace('_', r'\_')}}};" if legend else ""
+        # The legend names the run exactly -- model plus the size suffix the
+        # figure was built from -- so the plotted budget is readable off the figure.
+        label = f"{model}_{COMPARISON_SIZE}".replace("_", r"\_")
+        entry = rf"\addlegendentry{{{label}}};" if legend else ""
         pic.append(NoEscape(
             rf"\addplot [fill=modelcolor{ci}, draw=modelcolor{ci}] coordinates {{{coords}}};{entry}"
         ))
