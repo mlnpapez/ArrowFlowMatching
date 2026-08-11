@@ -16,6 +16,18 @@ eps: 1.0e-8
 beta1: 0.9
 beta2: 0.999
 num_eval_samples: 10
+# Candidate-generation procedure: "beam" searches for the highest-scoring
+# candidates, "sample" draws them independently from the model's own distribution.
+# Holding one model to both is what makes a beam-search model comparable with a
+# sampling model.  FlowER is sampling-only -- its ODE is a one-shot map from noise
+# to a bond-electron matrix, with no sequential factorisation for a beam to extend.
+decode: beam
+# How the generated candidates are ordered: "score" by the model's own
+# per-candidate score, "frequency" by how many times it produced each one.  Kept
+# independent of `decode` so generation and ordering vary separately -- tying them
+# would force a model that computes a real likelihood to discard it and count
+# draws.  FlowER is frequency-only: all its ODE draws leave with weight 1.0.
+ranking: score
 monitor: val_loss
 patience: 25
 # Linear-warmup + cosine-decay-to-floor schedule. Replaces the Noam inverse-sqrt

@@ -18,25 +18,40 @@ from scripts.style import MODEL_COLORS, MODEL_MARKS, MODELS, SIZES
 RUNS_DIR = Path("outputs/runs")
 OUTPUT_FILE = Path("outputs/params_vs_metrics")
 
+#: Protocol the scaling figure is drawn from.  This is a scaling plot, so it keeps
+#: one generator rather than multiplying every panel: sampling, the one procedure
+#: every model supports (FlowER has no beam decoder), which keeps the ladder
+#: gap-free.  Each model is then ranked the best way it can be -- by its own
+#: per-candidate score, or by frequency for FlowER, which produces none -- so the
+#: curves show how each model scales at its best rather than under a handicap.
+#: The protocol-by-protocol comparison lives in plot_model_comparison.
+DECODE = "sample"
+FREQUENCY_ONLY = {"flower"}
+
+
+def _protocol(model: str) -> str:
+    """Metrics-file suffix for a model's best available ranking under sampling."""
+    return f"{DECODE}_frequency" if model in FREQUENCY_ONLY else f"{DECODE}_score"
+
 #: (metrics key, is-top-k-list, panel title, y-axis label, extra axis opts).  The
 #: validity/conservation metrics are fractions capped at 1, so their panels pin
 #: ymax just above 1 instead of letting a lone point auto-scale to 1.2.  Metric
 #: names match plot_model_comparison exactly (full "Step Accuracy"/"Pathway
 #: Accuracy"; the heavy-atom metric is labelled "Atom" throughout).  The scaling
-#: panels use the ``micro``/``meank`` protocol -- FlowER's own baseline scoring --
-#: while plot_model_comparison shows all four protocols side by side.
+#: panels use the ``macro`` aggregation, which weights every step equally
+#: regardless of how many candidates its decoder emitted.
 PANELS = [
     ("step_accuracy", True, "a) Top-1 Step Accuracy", "Step Accuracy", ""),
     ("pathway_accuracy", True, "b) Top-1 Pathway Accuracy", "Pathway Accuracy", ""),
-    ("validity_micro_meank", False, "c) Validity", "Validity", "ymax=1.02"),
-    ("electron_micro_meank", False, "d) Electron Conservation", "Electron", "ymax=1.02"),
-    ("heavy_atom_micro_meank", False, "e) Atom Conservation", "Atom", "ymax=1.02"),
-    ("proton_micro_meank", False, "f) Proton Conservation", "Proton", "ymax=1.02"),
+    ("validity_macro_meank", False, "c) Validity", "Validity", "ymax=1.02"),
+    ("electron_macro_meank", False, "d) Electron Conservation", "Electron", "ymax=1.02"),
+    ("heavy_atom_macro_meank", False, "e) Atom Conservation", "Atom", "ymax=1.02"),
+    ("proton_macro_meank", False, "f) Proton Conservation", "Proton", "ymax=1.02"),
 ]
 
 #: Everything a run must carry to be plottable.  Runs evaluated before a metric
 #: was added to utils.compute_metrics lack the newer keys, so they are skipped
-#: until ``submit_sizes.py <model> --eval-only`` rewrites their metrics.json.
+#: until ``submit_sizes.py <model> --eval-only`` rewrites their metrics file.
 REQUIRED = ["num_params", *(key for key, *_ in PANELS)]
 
 
@@ -58,7 +73,7 @@ def load_series(runs_dir: Path) -> Dict[str, List[dict]]:
     for model in MODELS:
         runs = []
         for size in SIZES:
-            path = runs_dir / f"{model}_{size}" / "metrics.json"
+            path = runs_dir / f"{model}_{size}" / f"metrics_{_protocol(model)}.json"
             if path.exists():
                 m = json.loads(path.read_text())
                 if all(key in m for key in REQUIRED):

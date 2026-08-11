@@ -1,8 +1,15 @@
 """Training utilities: seed, Lightning callbacks, evaluation metrics.
+
+The metrics come in two families.  :func:`compute_metrics` scores a single
+teacher-forced pass over the split -- step accuracy, the teacher-forced pathway
+conjunction, validity and the three conservation checks.  :func:`rollout_accuracy`
+scores the recursive rollout FlowER reports as pathway accuracy, which needs the
+model in the loop and is measured separately.
 """
 
 from __future__ import annotations
 
+import operator
 import random
 import warnings
 from collections import Counter
@@ -13,6 +20,8 @@ import numpy as np
 import torch
 from lightning.pytorch.callbacks import EarlyStopping, ModelCheckpoint, TQDMProgressBar
 from rdkit import Chem
+
+from chem import canonical_match_smiles
 
 
 def ignore_warnings() -> None:
@@ -88,7 +97,8 @@ class StepEval:
     Attributes
     ----------
     seq_idx : str
-        Pathway identifier.
+        Raw dataset sequence tag.  This is *not* a pathway identifier on its own
+        -- see :func:`pathway_ids`.
     reactant : str
         Atom-mapped reactant SMILES.
     gt_product : str
@@ -104,6 +114,71 @@ class StepEval:
     gt_product: str
     ranked: list[str]
     attempts: list[str]
+
+
+class _UnionFind:
+    """Minimal union-find over hashable keys, used to group a pathway's states."""
+
+    def __init__(self) -> None:
+        self.parent: dict = {}
+
+    def find(self, key):
+        """Return the representative of ``key``'s set, creating it if unseen."""
+        self.parent.setdefault(key, key)
+        while self.parent[key] != key:
+            self.parent[key] = self.parent[self.parent[key]]
+            key = self.parent[key]
+        return key
+
+    def union(self, a, b) -> None:
+        """Merge the sets of ``a`` and ``b``."""
+        ra, rb = self.find(a), self.find(b)
+        self.parent[ra] = rb
+
+
+def pathway_ids(evals: list[StepEval]) -> list[tuple]:
+    """Assign each step the identifier of the pathway it belongs to.
+
+    The dataset's ``seq_idx`` tag is not a pathway identifier by itself: the
+    mechanism files reuse it, most visibly for the non-numeric tags ``PC``,
+    ``RS``, ``PM`` and ``RC``, which between them label 2429 unrelated test steps
+    with only four distinct values.  Grouping on the raw tag therefore welds
+    thousands of independent one- and two-step mechanisms into four enormous
+    "pathways" that no model can ever complete, and the pathway metrics inherit
+    that as a systematic loss.
+
+    A mechanism is instead recovered as a connected component of its own state
+    graph: a step is an edge from its reactant to its product, and two steps
+    belong to the same pathway exactly when their states are linked by a chain of
+    such edges.  Components are scoped to ``seq_idx`` so unrelated mechanisms that
+    happen to share a state are never merged.  On the test split this recovers
+    31517 pathways from the 28971 raw tags.
+
+    Parameters
+    ----------
+    evals : list of StepEval
+        Per-step prediction records over a whole evaluation split.
+
+    Returns
+    -------
+    list of tuple
+        One ``(seq_idx, component)`` pathway identifier per entry of ``evals``.
+
+    Notes
+    -----
+    States are linked on the map-free canonical SMILES, the same form the ground
+    truth is compared in, so a step's product matches the next step's reactant
+    regardless of how either was written.
+    """
+    canonical: dict[str, str] = {}
+    for ev in evals:
+        if ev.reactant not in canonical:
+            canonical[ev.reactant] = canonical_match_smiles(ev.reactant)
+
+    union = _UnionFind()
+    for ev in evals:
+        union.union((ev.seq_idx, canonical[ev.reactant]), (ev.seq_idx, ev.gt_product))
+    return [union.find((ev.seq_idx, canonical[ev.reactant])) for ev in evals]
 
 
 def _composition(smiles: str) -> tuple[Counter, Counter, int] | None:
@@ -214,9 +289,11 @@ def compute_metrics(evals: list[StepEval], max_k: int = 10) -> dict:
     Returns
     -------
     dict
-        Keys: ``step_accuracy`` and ``pathway_accuracy`` (lists, len=max_k), plus
-        one scalar ``{metric}_{aggregation}_{selection}`` for every combination of
-        :data:`METRICS`, :data:`AGGREGATIONS` and :data:`SELECTIONS`.
+        Keys: ``step_accuracy`` and ``forced_pathway_accuracy`` (lists, len=max_k),
+        plus one scalar ``{metric}_{aggregation}_{selection}`` for every combination
+        of :data:`METRICS`, :data:`AGGREGATIONS` and :data:`SELECTIONS`.  The
+        rollout pathway accuracy FlowER actually reports is a separate, far more
+        expensive measurement produced by :mod:`rollout`.
 
     Notes
     -----
@@ -232,12 +309,13 @@ def compute_metrics(evals: list[StepEval], max_k: int = 10) -> dict:
 
     # A pathway is correct at k iff its worst (largest-rank) step is within k.
     # Reuse the per-step ranks computed above instead of re-scanning ``ranked``
-    # ``max_k`` times per pathway.
-    pathway_worst: dict[str, int] = {}
-    for ev, rank in zip(evals, ranks):
-        pathway_worst[ev.seq_idx] = max(pathway_worst.get(ev.seq_idx, -1), rank)
+    # ``max_k`` times per pathway, and group on the recovered pathway identity
+    # rather than on the dataset's reused ``seq_idx`` tag.
+    pathway_worst: dict[tuple, int] = {}
+    for pid, rank in zip(pathway_ids(evals), ranks):
+        pathway_worst[pid] = max(pathway_worst.get(pid, -1), rank)
     worst_ranks = list(pathway_worst.values())
-    pathway_acc = [sum(w < k for w in worst_ranks) / len(worst_ranks) for k in range(1, max_k + 1)]
+    forced_acc = [sum(w < k for w in worst_ranks) / len(worst_ranks) for k in range(1, max_k + 1)]
 
     # Parse each molecule's composition at most once across the whole split
     # (reactants and products recur heavily within a pathway), and reuse the
@@ -261,7 +339,7 @@ def compute_metrics(evals: list[StepEval], max_k: int = 10) -> dict:
     pooled = {"meank": _pool(meank), "top1": _pool(top1)}
     return {
         "step_accuracy": step_acc,
-        "pathway_accuracy": pathway_acc,
+        "forced_pathway_accuracy": forced_acc,
         **{
             f"{metric}_{aggregation}_{selection}": pooled[selection][aggregation][i]
             for selection in SELECTIONS
@@ -269,3 +347,250 @@ def compute_metrics(evals: list[StepEval], max_k: int = 10) -> dict:
             for i, metric in enumerate(METRICS)
         },
     }
+
+
+# ---------------------------------------------------------------------------
+# Rollout pathway accuracy
+#
+# ``compute_metrics`` scores a pathway by teacher forcing: every step is given the
+# *recorded* reactant, and the pathway counts as correct at ``k`` when every one of
+# its steps ranks the recorded product within ``k``.  That is not what FlowER
+# measures.  FlowER rolls the model out recursively -- it predicts a step, feeds
+# the prediction back in as the next reactant, and asks whether the chain reaches
+# the recorded final product -- so any mechanistically distinct route to the same
+# product counts and only the endpoint has to match.
+#
+# The difference is not cosmetic.  Mechanism pathways branch: 12470 of the 31517
+# test pathways record two or more different products for one and the same
+# intermediate state.  Under teacher forcing those branches are mutually exclusive
+# at ``k = 1`` -- one reactant cannot have two different top-1 products -- so every
+# branching pathway is *unconditionally* wrong at ``k = 1`` however good the model
+# is, capping the teacher-forced number near 0.60 by the dataset's own structure.
+# That is most of why it reads so much lower than the 88.8% FlowER reports.
+#
+# Rolling out feeds a predicted product back in as the next reactant, so the
+# prediction has to carry the atom map every reactant consumer indexes through.
+# The edit-based models rebuild their product from the reactant template and keep
+# that map for free; the map-free SMILES generators have theirs assigned by
+# :func:`chem.remap_smiles`, which is lossless because a step is determined by how
+# electrons move over its own reactant and never refers to the previous step's
+# map.  Every model is therefore rolled out on equal terms.
+# ---------------------------------------------------------------------------
+
+#: Frontier width per pathway.  The search keeps the states reachable with the
+#: smallest worst-rank, so widening it past the largest ``k`` scored cannot change
+#: the answer, only the cost.
+WIDTH = 10
+#: Hard cap on rollout depth.  The longest recovered test pathway is 71 steps, but
+#: a mechanism that has not terminated within this many predicted steps has left
+#: the recorded route regardless.
+MAX_DEPTH = 15
+#: States pushed through the model in one collated batch.  Kept small because a
+#: rollout frontier holds intermediate mechanism states, which run larger than the
+#: recorded reactants the test loader is bucketed on: at 64 the padded (B, N, N)
+#: graph tensors exhausted the device for the per-molecule beam decoders.  The
+#: decoders that loop over the batch anyway lose nothing to a smaller one.
+BATCH = 16
+
+
+@dataclass
+class Pathway:
+    """One mechanism to roll out, and the products that count as reaching its end.
+
+    Attributes
+    ----------
+    reactant : str
+        Atom-mapped SMILES of the pathway's initial state.
+    targets : frozenset of str
+        Canonical map-free SMILES of the states that terminate the recorded
+        mechanism.  Reaching any of them counts as reconstructing the pathway,
+        which is what makes the metric indifferent to which branch was taken.
+    """
+
+    reactant: str
+    targets: frozenset
+
+
+def build_pathways(steps: list[tuple[str, str, str]], limit: int, seed: int) -> list[Pathway]:
+    """Recover rollout pathways from a split's raw ``(reactant, product, seq_idx)`` steps.
+
+    A pathway is a connected component of the state graph within one ``seq_idx``
+    (see :func:`utils.pathway_ids`).  Its initial state is the component's unique
+    source -- a state that is some step's reactant but never any step's product --
+    and its targets are the component's sinks, the states with no outgoing
+    non-identity step.  Components without exactly one source are ambiguous about
+    where the mechanism starts and are dropped.
+
+    Parameters
+    ----------
+    steps : list of (reactant, product, seq_idx)
+        Raw dataset steps, as returned by ``data.read_steps``.
+    limit : int
+        Maximum number of pathways to keep.  The rollout costs roughly one full
+        single-pass evaluation per ``WIDTH`` states expanded, so it is measured on
+        a random subsample rather than on all 31517 test pathways.
+    seed : int
+        Seed for the subsample, so every model is scored on the same pathways.
+
+    Returns
+    -------
+    list of Pathway
+        The sampled pathways, in a deterministic order.
+
+    Notes
+    -----
+    States are linked on the raw dataset strings rather than on canonical SMILES.
+    The mechanism files are generated programmatically, so a step's product is
+    written byte-identically to the next step's reactant, and linking on the raw
+    string reproduces the canonical linkage exactly while avoiding an RDKit parse
+    of all ~440000 endpoints in every evaluation job.  Only the states that
+    actually leave the graph -- each pathway's sinks, which the rollout compares
+    its predictions against -- are canonicalised.
+    """
+    union = _UnionFind()
+    for reactant, product, seq_idx in steps:
+        union.union((seq_idx, reactant), (seq_idx, product))
+
+    components: dict[tuple, list[tuple[str, str]]] = {}
+    for reactant, product, seq_idx in steps:
+        components.setdefault(union.find((seq_idx, reactant)), []).append((reactant, product))
+
+    raw: list[tuple[str, set]] = []
+    for group in components.values():
+        # Identity steps mark termination and carry no transition, so the graph is
+        # built from the productive steps alone.
+        edges = [(r, p) for r, p in group if r != p]
+        reactants = {r for r, _ in edges}
+        products = {p for _, p in edges}
+        sources = reactants - products
+        sinks = products - reactants
+        if len(sources) != 1 or not sinks:
+            continue
+        raw.append((next(iter(sources)), sinks))
+
+    # Subsample before canonicalising, so the RDKit work is paid only on the
+    # pathways actually rolled out.
+    raw.sort(key=operator.itemgetter(0))
+    if len(raw) > limit:
+        raw = random.Random(seed).sample(raw, limit)
+    return [
+        Pathway(reactant=start, targets=frozenset(canonical_match_smiles(s) for s in sinks))
+        for start, sinks in raw
+    ]
+
+
+@dataclass
+class _Node:
+    """A live rollout state: where the search is, and what it cost to get there.
+
+    ``canonical`` is carried rather than recomputed: the search compares every
+    expansion against its parent to detect a step that changes nothing, and
+    re-canonicalising the parent once per child would dominate the rollout.
+    """
+
+    pathway: int
+    state: str
+    canonical: str
+    worst: int
+    score: float
+
+
+def _expand(model, collate, nodes: list[_Node], width: int) -> list[list[tuple[str, float]]]:
+    """Run the model on every live state and return its ranked mapped products.
+
+    Parameters
+    ----------
+    model : BaseMechModel
+        A model exposing ``predict_mapped``.
+    collate : callable
+        The evaluation collate, applied to ``(reactant, product, seq_idx)`` tuples.
+    nodes : list of _Node
+        The live states.
+    width : int
+        Candidates to request per state.
+
+    Returns
+    -------
+    list of list of (str, float)
+        Ranked ``(mapped_smiles, score)`` candidates, one list per node.
+    """
+    out: list[list[tuple[str, float]]] = []
+    for start in range(0, len(nodes), BATCH):
+        chunk = nodes[start : start + BATCH]
+        # The rollout has no ground-truth product for an intermediate state; the
+        # collate only needs the reactant slot to featurise, so the state stands in
+        # for the product it does not know.
+        batch = collate([(node.state, node.state, "") for node in chunk])
+        batch = {
+            key: value.to(model.device) if torch.is_tensor(value) else value
+            for key, value in batch.items()
+        }
+        out.extend(model.predict_mapped(batch, width))
+    return out
+
+
+@torch.no_grad()
+def rollout_accuracy(model, collate, pathways: list[Pathway], max_k: int = 10) -> list[float]:
+    """Measure top-k pathway accuracy by recursive rollout.
+
+    Every pathway is searched from its initial reactant, expanding each live state
+    into the model's ranked predictions and feeding those back in as the next
+    reactant.  A branch records the worst rank it has ever used, so one search at
+    ``WIDTH`` yields the whole ``k = 1 … max_k`` curve at once: a pathway is
+    correct at ``k`` exactly when some branch reaching a target used no rank
+    beyond ``k``.  Ordering the frontier by that worst rank makes the search a
+    uniform-cost search on it, so the cheapest successful branch is found first.
+
+    Parameters
+    ----------
+    model : BaseMechModel
+        A model exposing ``predict_mapped``.
+    collate : callable
+        The evaluation collate.
+    pathways : list of Pathway
+        Pathways to score, from :func:`build_pathways`.
+    max_k : int
+        Largest ``k`` for the curve.
+
+    Returns
+    -------
+    list of float
+        Top-k pathway accuracy for ``k = 1 … max_k``.
+    """
+    best = [max_k] * len(pathways)
+    live = [
+        _Node(
+            pathway=i,
+            state=p.reactant,
+            canonical=canonical_match_smiles(p.reactant),
+            worst=0,
+            score=0.0,
+        )
+        for i, p in enumerate(pathways)
+    ]
+    for _ in range(MAX_DEPTH):
+        if not live:
+            break
+        predictions = _expand(model, collate, live, WIDTH)
+        grown: dict[int, list[_Node]] = {}
+        for node, candidates in zip(live, predictions):
+            for rank, (mapped, score) in enumerate(candidates[:max_k]):
+                worst = max(node.worst, rank)
+                if worst >= best[node.pathway]:
+                    continue
+                canonical = canonical_match_smiles(mapped)
+                if canonical in pathways[node.pathway].targets:
+                    best[node.pathway] = worst
+                    continue
+                # A prediction that changes nothing is the mechanism's own
+                # termination signal; it can never reach a target from here.
+                if canonical == node.canonical:
+                    continue
+                grown.setdefault(node.pathway, []).append(
+                    _Node(node.pathway, mapped, canonical, worst, node.score + score)
+                )
+        live = []
+        for pathway, nodes in grown.items():
+            nodes.sort(key=lambda n: (n.worst, -n.score))
+            live.extend(nodes[:WIDTH])
+    return [sum(w < k for w in best) / len(best) for k in range(1, max_k + 1)]

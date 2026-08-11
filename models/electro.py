@@ -37,10 +37,10 @@ from chem import (
     Changes,
     apply_changes,
     electro_path_to_changes,
-    product_smiles_from_be,
+    product_mapped_smiles_from_be,
 )
-from models.base import BaseMechModel, StepResult, make_step_result
-from models.recon import reconstruct
+from models.base import BaseMechModel
+from models.recon import MappedCandidates, reconstruct, select_hypotheses
 
 STOP = -1  #: Sentinel appended to every target path to mark termination.
 _NEG = -1e9  #: Masked-logit fill value.
@@ -131,7 +131,7 @@ class GraphAggregator(nn.Module):
         return self.func(pooled)
 
 
-class Electro(BaseMechModel):
+class Electro(MappedCandidates, BaseMechModel):
     """Faithful pointer-network electron-path model for single-step prediction.
 
     Parameters
@@ -144,19 +144,15 @@ class Electro(BaseMechModel):
         Maximum number of atoms in a decoded path.
     length_penalty : float
         Beam re-ranking exponent (decode-only).
-    score_aggregate : str
-        Candidate aggregation, ``"max"`` or ``"sum"``.
     cont_weight : float
         Weight on the continuation (stop/continue) loss ``g^cont`` (Eq 4).
     """
 
     def __init__(self, dim: int = 256, ggnn_layers: int = 4, max_path: int = 10,
-                 length_penalty: float = 0.0, score_aggregate: str = "max",
-                 cont_weight: float = 1.0, **kwargs):
+                 length_penalty: float = 0.0, cont_weight: float = 1.0, **kwargs):
         super().__init__(**kwargs)
         self.max_path = max_path
         self.length_penalty = length_penalty
-        self.score_aggregate = score_aggregate
         self.cont_weight = cont_weight
         self.encoder = GGNN(dim, ggnn_layers)
         # Reagent context g^reagent(M_e): a graph-level embedding of the spectator
@@ -410,26 +406,29 @@ class Electro(BaseMechModel):
     # ------------------------------------------------------------------
 
     @torch.no_grad()
-    def predict(self, batch: dict, num_samples: int) -> list[StepResult]:
-        """Beam-search electron paths, re-encoding ``M_t`` at every step.
+    def mapped_candidates(self, batch: dict, num_samples: int) -> list[list[tuple[str, float]]]:
+        """Search or sample electron paths, re-encoding ``M_t`` at every step.
 
-        Each beam carries its own partial path; at every step the intermediate
-        graph implied by that path is rebuilt, re-encoded, and scored by the
-        continuation head plus the parity-selected action head (with beta-mask).
-        A beam either stops (paying ``log(1 - p^cont)``) or extends to an allowed
-        atom (paying ``log p^cont + log p(atom)``).
+        Each hypothesis carries its own partial path; at every step the
+        intermediate graph implied by that path is rebuilt, re-encoded, and scored
+        by the continuation head plus the parity-selected action head (with
+        beta-mask).  A hypothesis either stops (paying ``log(1 - p^cont)``) or
+        extends to an allowed atom (paying ``log p^cont + log p(atom)``).  Under
+        ``decode="beam"`` the hypotheses compete for the ``num_samples`` best
+        continuations; under ``decode="sample"`` each is an independent ancestral
+        draw from the same per-step distributions.
 
         Parameters
         ----------
         batch : dict
             Collated on-device batch.
         num_samples : int
-            Beam width.
+            Beams to search or paths to sample.
 
         Returns
         -------
-        list of StepResult
-            One result per step.
+        list of list of (str, float)
+            Per step, the ``(mapped_smiles_or_empty, score)`` candidates.
         """
         lengths = batch["lengths"]
         n = batch["atom_index"].size(1)
@@ -443,14 +442,22 @@ class Electro(BaseMechModel):
         h0 = self._encode_graphs(batch, batch["bond_order"].unsqueeze(1), node_mask)[:, 0]
         reagent_ctx = self.reagent_agg(h0, batch["reagent_mask"].bool())          # (B, d)
 
-        # Per-molecule beam search on CPU-side bookkeeping; graph scoring on GPU.
-        results = []
-        for bi in range(b):
-            results.append(self._beam_one(batch, bi, node_mask, reagent_ctx, reactant_be, reactant_mols, beam))
-        return results
+        # Per-molecule search on CPU-side bookkeeping; graph scoring on GPU.  The
+        # reconstruction of every molecule's candidates is handed to the shared
+        # process pool in one call rather than one call per molecule.
+        decoded = [
+            self._beam_one(batch, bi, node_mask, reagent_ctx, reactant_be, beam)
+            for bi in range(b)
+        ]
+        return reconstruct(
+            reactant_mols,
+            [matrices for matrices, _ in decoded],
+            [scores for _, scores in decoded],
+            product_mapped_smiles_from_be,
+        )
 
-    def _beam_one(self, batch, bi, node_mask, reagent_ctx, reactant_be, reactant_mols, beam):
-        """Beam search for a single step ``bi``; returns its ranked StepResult."""
+    def _beam_one(self, batch, bi, node_mask, reagent_ctx, reactant_be, beam):
+        """Search or sample paths for one step ``bi`` -> (matrices, scores)."""
         device = node_mask.device
         rbe = reactant_be[bi]
         n_real = rbe.shape[0]
@@ -461,8 +468,11 @@ class Electro(BaseMechModel):
         blk.fill_diagonal_(0.0)
         bo0 = torch.zeros(n, n, device=device)
         bo0[:n_real, :n_real] = blk
-        # Each beam: (partial_path, logprob, finished).
-        beams = [([], 0.0, False)]
+        # Each hypothesis: (partial_path, logprob, finished).  Beam search grows one
+        # root into the ``beam`` best continuations; sampling instead runs ``beam``
+        # independent chains from the start, so they never compete.
+        sampling = self.hparams.decode == "sample"
+        beams = [([], 0.0, False)] * beam if sampling else [([], 0.0, False)]
         finished_paths: list[tuple[list[int], float]] = []
         for step in range(self.max_path):
             live = [(p, lp) for p, lp, fin in beams if not fin]
@@ -477,28 +487,32 @@ class Electro(BaseMechModel):
             cont_logit = self.cont_head(h, mask).squeeze(-1)                            # (L,)
             log_cont = nn.functional.logsigmoid(cont_logit)
             log_stop = nn.functional.logsigmoid(-cont_logit)
-            candidates: list[tuple[float, list[int], bool]] = []
+            per_live: list[list[tuple[float, list[int], bool]]] = []
             for li, (p, lp) in enumerate(live):
                 pos = len(p)
+                options: list[tuple[float, list[int], bool]] = []
                 if self._can_stop(p):
-                    candidates.append((lp + float(log_stop[li]), p, True))
+                    options.append((lp + float(log_stop[li]), p, True))
                 # Fixed parity: the action at position ``pos`` is a remove when ``pos``
                 # is odd, an add when even (``pos == 0`` is the initial atom).
                 logp = self._score_step(h[li : li + 1], p, bos[li : li + 1], mask[li : li + 1],
                                         reagent_ctx[bi : bi + 1], pos)
-                topv, topi = logp.squeeze(0).topk(min(beam, n))
+                # Beam search needs only its own width in continuations; a sampling
+                # chain draws from the whole distribution, so it keeps every atom.
+                width = n if sampling else min(beam, n)
+                topv, topi = logp.squeeze(0).topk(width)
                 for v, a in zip(topv.tolist(), topi.tolist()):
                     if a < n_real:
-                        candidates.append((lp + float(log_cont[li]) + v, p + [a], False))
-            candidates.sort(key=lambda c: c[0], reverse=True)
-            beams = [(p, s, fin) for s, p, fin in candidates[:beam]]
+                        options.append((lp + float(log_cont[li]) + v, p + [a], False))
+                per_live.append(options)
+            beams = select_hypotheses(per_live, live, beam, sampling)
             for p, s, fin in beams:
                 if fin:
                     finished_paths.append((p, s))
             beams = [(p, s, fin) for p, s, fin in beams if not fin]
             finished_paths = sorted(finished_paths, key=lambda c: c[1], reverse=True)[:beam]
         finished_paths.extend([(p, s) for p, s, _ in beams])
-        return self._decode_paths(finished_paths, rbe, reactant_mols[bi], beam)
+        return self._decode_paths(finished_paths, rbe, beam)
 
     def _partial_bond_order(self, bo0: torch.Tensor, path: list[int], n: int) -> torch.Tensor:
         """Bond-order adjacency after applying ``path``'s fixed-parity edges to ``M_0``.
@@ -538,8 +552,8 @@ class Electro(BaseMechModel):
             return False  # cannot stop right after a self-bond removal
         return True
 
-    def _decode_paths(self, paths, rbe, reactant_mol, beam):
-        """Turn ranked ``(path, score)`` beams into a ranked StepResult.
+    def _decode_paths(self, paths, rbe, beam):
+        """Turn ranked ``(path, score)`` beams into candidate matrices and scores.
 
         The product is reconstructed deterministically from the fixed-parity path
         (:func:`chem.electro_path_to_changes`): each edge's remove/add follows its
@@ -556,6 +570,4 @@ class Electro(BaseMechModel):
             matrices.append(rbe.copy())
             norm.append(0.0)
         top = max(norm)
-        cand_scores = [math.exp(s - top) for s in norm]
-        candidates = reconstruct([reactant_mol], [matrices], [cand_scores], product_smiles_from_be)
-        return make_step_result(candidates[0], aggregate=self.score_aggregate)
+        return matrices, [math.exp(s - top) for s in norm]

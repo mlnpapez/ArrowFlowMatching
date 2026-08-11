@@ -63,14 +63,14 @@ from chem import (
     pad_stack,
     pad_stack_matrix,
     parse_moves,
-    product_smiles_from_be,
+    product_mapped_smiles_from_be,
     represent,
     spectator_mask,
     sparse_to_be,
     tokenize_smiles,
 )
-from models.base import BaseMechModel, StepResult, make_step_result
-from models.recon import reconstruct
+from models.base import BaseMechModel
+from models.recon import MappedCandidates, reconstruct
 
 _STOP = -1
 _DELTA_RANGE = 2  # bond-order changes span [-2, +2]
@@ -153,6 +153,11 @@ class _Collate:
         :meth:`collate`.  The test loader uses ``__call__`` directly.  Default
         ``True`` keeps a bare ``Collate*()`` fully featured.
     """
+
+    #: Whether the collate represents hydrogens explicitly.  Declared here so the
+    #: cache tag can read it off any collate without probing for the attribute;
+    #: only Graph2SMILES overrides it.
+    explicit_h = False
 
     def __init__(self, eval_mode: bool = True):
         self.eval_mode = eval_mode
@@ -787,6 +792,7 @@ def cached_beam_search(
     eos_id: int,
     pad_id: int,
     max_len: int,
+    sampling: bool = False,
 ) -> list[list[tuple[list[int], float]]]:
     """Beam search with KV caching and active-set shrinking.
 
@@ -808,6 +814,13 @@ def cached_beam_search(
         Active vocabulary size; logits beyond it are masked out.
     beam_size, bos_id, eos_id, pad_id, max_len : int
         Standard beam-search parameters.
+    sampling : bool
+        Draw each sequence independently from the model's next-token distribution
+        instead of searching for the best ones.  The two decoders share everything
+        but the per-position selection: search pools the ``beam * vocab``
+        continuations and keeps the ``beam`` best, so the rows compete for slots
+        and carry a common history, whereas sampling advances every row by one
+        multinomial draw of its own, so the rows are independent chains.
 
     Returns
     -------
@@ -822,7 +835,10 @@ def cached_beam_search(
     cache = decoder.init_cache(mem, pad)
 
     seqs = torch.full((b * beam, 1), bos_id, dtype=torch.long, device=device)
-    scores = torch.full((b, beam), float("-inf"), device=device)
+    # Beam search starts from a single live hypothesis per input, the others dead
+    # until the first expansion splits them; independent chains all start live.
+    dead = 0.0 if sampling else float("-inf")
+    scores = torch.full((b, beam), dead, device=device)
     scores[:, 0] = 0.0
     scores = scores.view(-1)
     finished = torch.zeros(b * beam, dtype=torch.bool, device=device)
@@ -845,10 +861,18 @@ def cached_beam_search(
         logp[:, vocab_len:] = float("-inf")
         logp = logp.masked_fill(finished.unsqueeze(-1), float("-inf"))
         logp[finished, pad_id] = 0.0
-        cand = (scores.unsqueeze(-1) + logp).view(a, beam * logp.size(-1))
-        top_scores, top_idx = cand.topk(beam, dim=-1)
-        token_idx = top_idx % logp.size(-1)
-        beam_idx = top_idx // logp.size(-1)
+        if sampling:
+            # Each row advances by one draw from its own distribution, so no row
+            # inherits another's history and the parent permutation is the identity.
+            token_idx = torch.multinomial(logp.exp(), 1).view(a, beam)
+            scores = scores + logp.gather(1, token_idx.view(-1, 1)).view(-1)
+            beam_idx = torch.arange(beam, device=device).expand(a, beam)
+        else:
+            cand = (scores.unsqueeze(-1) + logp).view(a, beam * logp.size(-1))
+            top_scores, top_idx = cand.topk(beam, dim=-1)
+            token_idx = top_idx % logp.size(-1)
+            beam_idx = top_idx // logp.size(-1)
+            scores = top_scores.view(-1)
         flat = (torch.arange(a, device=device).unsqueeze(1) * beam + beam_idx).view(-1)
 
         # Reorder token history and KV cache by surviving-beam parent on the GPU.
@@ -856,7 +880,6 @@ def cached_beam_search(
         for entry in cache:
             entry["self_k"] = entry["self_k"][flat]
             entry["self_v"] = entry["self_v"][flat]
-        scores = top_scores.view(-1)
         finished = finished[flat] | (token_idx.view(-1) == eos_id)
         cur = token_idx.view(-1)
 
@@ -963,7 +986,7 @@ class MechVocab:
         return " ".join(self.itos[i] for i in ids if i not in specials)
 
 
-class MechLM(BaseMechModel):
+class MechLM(MappedCandidates, BaseMechModel):
     """Base class for the MechSMILES sequence models.
 
     Subclasses implement :meth:`_init_hf` to create the HuggingFace backbone
@@ -1056,30 +1079,40 @@ class MechLM(BaseMechModel):
         ).loss
 
     @torch.no_grad()
-    def predict(self, batch: dict, num_samples: int) -> list[StepResult]:
-        """Beam-search MechSMILES generation, then apply electron changes.
+    def mapped_candidates(self, batch: dict, num_samples: int) -> list[list[tuple[str, float]]]:
+        """Generate MechSMILES move strings, then apply the electron changes.
+
+        Under ``decode="beam"`` the move strings are the ``num_samples`` best
+        sequences found by beam search, scored by their rank; under
+        ``decode="sample"`` they are independent multinomial draws from the
+        model's own next-token distribution, each carrying one vote so that
+        duplicates rank by frequency.
 
         Parameters
         ----------
         batch : dict
             Collated on-device batch.
         num_samples : int
-            Beam width / number of return sequences.
+            Beam width / number of sampled sequences.
 
         Returns
         -------
-        list of StepResult
-            One result per step.
+        list of list of (str, float)
+            Per step, the ``(mapped_smiles_or_empty, score)`` candidates.
         """
+        sampling = self.hparams.decode == "sample"
         reactants = batch["reactants"]
-        results: list[StepResult] = []
+        results: list[list[tuple[str, float]]] = []
         for start in range(0, len(reactants), _MECH_EVAL_CHUNK):
             chunk = reactants[start : start + _MECH_EVAL_CHUNK]
             input_ids, attention_mask, prompt_width = self._generation_inputs(chunk)
             generated = self.model.generate(
                 input_ids=input_ids,
                 attention_mask=attention_mask,
-                num_beams=num_samples,
+                # Sampling draws each sequence independently (num_beams=1); beam
+                # search has them compete for the num_samples best.
+                do_sample=sampling,
+                num_beams=1 if sampling else num_samples,
                 num_return_sequences=num_samples,
                 max_new_tokens=self.max_new_tokens,
                 # Stop each beam group once ``num_beams`` finished hypotheses
@@ -1093,8 +1126,25 @@ class MechLM(BaseMechModel):
                 use_cache=True,
                 pad_token_id=self.vocab.pad_id,
                 eos_token_id=self.vocab.eos_id,
+                # Both decoders return the per-token transition scores, from which
+                # a real sequence log-probability follows.  Without them a sampled
+                # sequence carries no score at all -- HuggingFace returns sampled
+                # sequences unordered, so even a rank proxy would be meaningless.
+                output_scores=True,
+                return_dict_in_generate=True,
             )
-            generated = generated.view(len(chunk), num_samples, -1)
+            # Only beam search reorders hypotheses across steps, so only it has
+            # beam indices to trace a sequence's score back through.
+            transitions = self.model.compute_transition_scores(
+                generated.sequences,
+                generated.scores,
+                None if sampling else generated.beam_indices,
+                normalize_logits=sampling,
+            )
+            # Padding positions score -inf; they contribute nothing to the sum.
+            sequence_logp = torch.nan_to_num(transitions, neginf=0.0).sum(-1)
+            sequence_logp = sequence_logp.view(len(chunk), num_samples)
+            generated = generated.sequences.view(len(chunk), num_samples, -1)
             chunk_mols, chunk_matrices, chunk_scores = [], [], []
             for bi, reactant in enumerate(chunk):
                 reactant_mol = mol_from_mapped_smiles(reactant)
@@ -1110,12 +1160,15 @@ class MechLM(BaseMechModel):
                     changes.bonds = [(i, j, d) for i, j, d in changes.bonds if 0 <= i < size and 0 <= j < size]
                     changes.lone = [(i, d) for i, d in changes.lone if 0 <= i < size]
                     matrices.append(apply_changes(reactant_be, changes))
-                    scores.append(float(num_samples - k))
+                    scores.append(float(sequence_logp[bi, k]))
                 chunk_mols.append(reactant_mol)
                 chunk_matrices.append(matrices)
                 chunk_scores.append(scores)
-            for candidates in reconstruct(chunk_mols, chunk_matrices, chunk_scores, product_smiles_from_be):
-                results.append(make_step_result(candidates, aggregate="max"))
+            results.extend(
+                reconstruct(
+                    chunk_mols, chunk_matrices, chunk_scores, product_mapped_smiles_from_be
+                )
+            )
         return results
 
     def _generation_inputs(

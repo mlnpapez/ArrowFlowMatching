@@ -354,7 +354,7 @@ class MechDataModule(pl.LightningDataModule):
         self, split: str, steps: list[tuple[str, str, str]], key: tuple, trainable=None
     ) -> FeaturizedDataset:
         """Wrap raw steps in a disk-cached, featurized dataset for the warm collate."""
-        tag = type(self.collate_train).__name__ + ("_h" if getattr(self.collate_train, "explicit_h", False) else "")
+        tag = type(self.collate_train).__name__ + ("_h" if self.collate_train.explicit_h else "")
         path = _cache_path(self.cfg.data.root, split, tag, (tag, *key))
         return FeaturizedDataset(steps, self.collate_train.featurize, path, self.cfg.num_workers, trainable)
 

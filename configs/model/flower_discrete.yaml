@@ -28,3 +28,7 @@ eps: 1.0e-9
 beta2: 0.998
 batch_size: 96
 eval_batch_size: 32
+
+# Sampling-only: the flow is a one-shot map from noise, with nothing for a beam
+# to extend, so this model has no beam column in the comparison.
+decode: sample

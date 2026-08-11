@@ -5,6 +5,10 @@ defaults:
 model_name: ${hydra:runtime.choices.model}
 
 seed: 0
+# Pathways rolled out for the recursive pathway metric.  A rollout expands a whole
+# search frontier per depth, so scoring all 31517 test pathways costs many times a
+# single-pass evaluation; every model is scored on the same seeded subsample.
+rollout_pathways: 3000
 eval_batch_size: 256
 num_workers: 16
 

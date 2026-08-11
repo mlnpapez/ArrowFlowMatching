@@ -127,7 +127,17 @@ CHAIN_LINKS = 2
 #: walltime carries ~4x headroom over the slowest measured pass because the A100 is
 #: the slower card here (markedly so for the torch.compile'd reactron).
 EVAL_PART = "amdgpu"
-EVAL_WALLTIME = "12:00:00"
+EVAL_WALLTIME = "23:00:00"
+
+#: The (decoder, ranking) protocols an eval sweep covers.  Sampling is scored
+#: under both ranking rules from the same generator, which is what separates "how
+#: candidates are made" from "how they are ordered".  Beam is reported under score
+#: ranking only: it searches *for* the highest-scoring candidates, so ranking the
+#: result by frequency instead would measure nothing the search did not already do.
+PROTOCOLS = (("beam", "score"), ("sample", "score"), ("sample", "frequency"))
+SAMPLING_ONLY = {"flower", "flower_discrete"}
+#: Models with no per-candidate score, which can only ever rank by frequency.
+FREQUENCY_ONLY = {"flower"}
 
 CPUS = 16
 MEM = "128000"
@@ -139,8 +149,8 @@ HEADER = """#!/bin/bash
 #SBATCH --mem={mem}
 #SBATCH --gres=gpu:1
 #SBATCH --time={walltime}
-#SBATCH --job-name={name}
-#SBATCH --output=outputs/logs/{name}_%j.out
+#SBATCH --job-name={name}_{decode}_{ranking}
+#SBATCH --output=outputs/logs/{name}_{decode}_{ranking}_%j.out
 {dependency}
 set -e
 cd {root}
@@ -183,11 +193,48 @@ def _jobs(args: list[str]) -> list[tuple[str, str]]:
     return jobs
 
 
+def _decode_jobs(jobs: list[tuple[str, str]], eval_only: bool) -> list[tuple[str, str, str, str]]:
+    """Expand ``(model, size)`` jobs with the decoder each one has to be scored under.
+
+    A standalone eval gets one job per decoder rather than both in sequence: an
+    eval is a full test-split sweep plus a rollout, so the slowest model would run
+    past the partition's wall-clock cap if it had to do both.  A training job runs
+    the training and then evaluates once under the model's configured decoder.
+
+    Parameters
+    ----------
+    jobs : list of (model, size)
+        Expanded jobs from :func:`_jobs`.
+    eval_only : bool
+        Whether this is a standalone evaluation sweep.
+
+    Returns
+    -------
+    list of (model, size, decode)
+        One entry per SLURM job to submit.
+    """
+    if not eval_only:
+        return [
+            (model, size, "sample" if model in SAMPLING_ONLY else "beam",
+             "frequency" if model in FREQUENCY_ONLY else "score")
+            for model, size in jobs
+        ]
+    return [
+        (model, size, decode, ranking)
+        for model, size in jobs
+        for decode, ranking in PROTOCOLS
+        if not (decode == "beam" and model in SAMPLING_ONLY)
+        and not (ranking == "score" and model in FREQUENCY_ONLY)
+    ]
+
+
 def main() -> None:
     root = Path(__file__).parent.parent
     args = sys.argv[1:]
     eval_only = EVAL_ONLY_FLAG in args
-    for model, size in _jobs([a for a in args if a != EVAL_ONLY_FLAG]):
+    for model, size, decode, ranking in _decode_jobs(
+        _jobs([a for a in args if a != EVAL_ONLY_FLAG]), eval_only
+    ):
         overrides = SIZES[model][size]
         name = f"{model}_{size}"
         partition = (
@@ -208,20 +255,22 @@ def main() -> None:
         )
         body = (
             f"{train}"
-            f"echo '=== Evaluating {name} ==='\n"
-            f"python eval.py model={model} model_name={name} {ov}\n"
-            f"echo '=== Done {name} ==='\n"
+            f"echo '=== Evaluating {name} ({decode}/{ranking}) ==='\n"
+            f"python eval.py model={model} model_name={name} model.decode={decode} "
+            f"model.ranking={ranking} {ov}\n"
+            f"echo '=== Done {name} ({decode}/{ranking}) ==='\n"
         )
         prev_id = ""
         for link in range(n_links):
             dependency = f"#SBATCH --dependency=afterany:{prev_id}" if prev_id else ""
             script = HEADER.format(
                 partition=partition, cpus=CPUS, mem=MEM, walltime=walltime,
-                name=name, dependency=dependency, root=root,
+                name=name, decode=decode, ranking=ranking, dependency=dependency, root=root,
             ) + body
             job_id = sbatch(script)
             after = f" after {prev_id}" if prev_id else ""
-            print(f"Submitted {name} link {link + 1}/{n_links} as job {job_id} on {partition}{after}")
+            print(f"Submitted {name} ({decode}/{ranking}) link {link + 1}/{n_links} "
+                  f"as job {job_id} on {partition}{after}")
             prev_id = job_id
 
 

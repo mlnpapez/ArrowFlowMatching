@@ -22,8 +22,16 @@ import models  # noqa: F401  registers all model classes
 from omegaconf import DictConfig, OmegaConf
 from pathlib import Path
 from lightning.pytorch.callbacks import TQDMProgressBar
-from data import MechDataModule
-from utils import AGGREGATIONS, METRICS, SELECTIONS, ignore_warnings, set_seed
+from data import MechDataModule, read_steps
+from utils import (
+    AGGREGATIONS,
+    METRICS,
+    SELECTIONS,
+    build_pathways,
+    ignore_warnings,
+    rollout_accuracy,
+    set_seed,
+)
 
 sys.path.insert(0, os.path.dirname(__file__))
 
@@ -62,19 +70,33 @@ def main(cfg: DictConfig) -> None:
 
     metrics = model._test_metrics
     metrics["model"] = cfg.model_name
+    metrics["decode"] = cfg.model.decode
+    metrics["ranking"] = cfg.model.ranking
     metrics["num_params"] = sum(p.numel() for p in model.parameters())
+
+    # The rollout pathway metric needs the model back in the loop, so it runs after
+    # the single-pass test epoch rather than inside it.
+    steps = read_steps(os.path.join(cfg.data.root, f"{cfg.data.eval_split}.txt"))
+    pathways = build_pathways(steps, cfg.rollout_pathways, cfg.seed)
+    model.eval().to("cuda")
+    metrics["pathway_accuracy"] = rollout_accuracy(model, dm.collate_eval, pathways)
+    print(f"Rolled out {len(pathways)} pathways")
 
     out_dir = Path(cfg.outputs_dir) / "runs" / cfg.model_name
     out_dir.mkdir(parents=True, exist_ok=True)
-    out_path = out_dir / "metrics.json"
+    # One file per (decoder, ranking rule), so every protocol of the same run
+    # coexists instead of overwriting the previous one.
+    out_path = out_dir / f"metrics_{cfg.model.decode}_{cfg.model.ranking}.json"
     with open(out_path, "w") as f:
         json.dump(metrics, f, indent=2)
 
-    print(f"\n=== {cfg.model_name} ===")
+    print(f"\n=== {cfg.model_name} ({cfg.model.decode} / {cfg.model.ranking}) ===")
     print(f"Top-1  step accuracy:    {metrics['step_accuracy'][0]:.4f}")
     print(f"Top-10 step accuracy:    {metrics['step_accuracy'][-1]:.4f}")
-    print(f"Top-1  pathway accuracy: {metrics['pathway_accuracy'][0]:.4f}")
-    print(f"Top-10 pathway accuracy: {metrics['pathway_accuracy'][-1]:.4f}")
+    print(f"Top-1  pathway (forced): {metrics['forced_pathway_accuracy'][0]:.4f}")
+    print(f"Top-10 pathway (forced): {metrics['forced_pathway_accuracy'][-1]:.4f}")
+    print(f"Top-1  pathway (rollout): {metrics['pathway_accuracy'][0]:.4f}")
+    print(f"Top-10 pathway (rollout): {metrics['pathway_accuracy'][-1]:.4f}")
     print(f"{'':<10}" + "".join(f"{a + '/' + s:>16}" for s in SELECTIONS for a in AGGREGATIONS))
     for metric in METRICS:
         row = "".join(

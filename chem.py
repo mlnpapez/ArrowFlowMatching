@@ -940,6 +940,46 @@ def tokenize_smiles(smiles: str) -> list[str]:
     return _TOKEN_RE.findall(smiles)
 
 
+def remap_smiles(smiles: str) -> str:
+    """Return ``smiles`` with a fresh, self-consistent atom map ``1..N``.
+
+    The map-free SMILES generators emit a product with no atom map, but every
+    consumer of a *reactant* -- the graph featurisers and the bond-electron matrix
+    builders -- indexes atoms through one.  A mechanistic step is fully determined
+    by how electrons move over the atoms of its own reactant, so a step needs its
+    reactant's map to be self-consistent and nothing more: it never refers to the
+    map of the step before it.  Assigning a fresh map is therefore lossless, and it
+    is what lets a map-free generator be rolled out recursively like any other
+    model, without an external atom-mapper.
+
+    Parameters
+    ----------
+    smiles : str
+        Any SMILES, mapped or not.
+
+    Returns
+    -------
+    str
+        The same molecule set with atom maps ``1..N``, or ``""`` if unparseable.
+
+    Notes
+    -----
+    Hydrogens are made explicit first.  The dataset spells every hydrogen out as
+    a mapped atom and the parser keeps them (``_PARSER.removeHs = False``), so a
+    recorded reactant featurises into a graph whose nodes include its hydrogens.
+    Handing back an implicit-hydrogen SMILES would featurise into a graph missing
+    all of them -- four nodes where the model was trained on ten -- which is a
+    different molecule as far as the encoder is concerned.
+    """
+    mol = Chem.MolFromSmiles(smiles)
+    if mol is None:
+        return ""
+    mol = Chem.AddHs(mol)
+    for index, atom in enumerate(mol.GetAtoms(), start=1):
+        atom.SetAtomMapNum(index)
+    return Chem.MolToSmiles(mol)
+
+
 def canonical_match_smiles(smiles: str) -> str:
     """Canonical, atom-map-free, sanitized SMILES for equality testing.
 

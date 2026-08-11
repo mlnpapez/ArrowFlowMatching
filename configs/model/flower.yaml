@@ -53,3 +53,10 @@ batch_size: 96
 # eval OOM at 256 even at dim 256 (ODE integration repeats the batch by
 # num_samples and runs full N×N attention per ODE step); halved with the width.
 eval_batch_size: 32
+
+# Sampling-only: the flow is a one-shot map from noise, with nothing for a beam
+# to extend, so this model has no beam column in the comparison.
+decode: sample
+
+# Every ODE draw leaves with weight 1.0, so there is no score to order by.
+ranking: frequency

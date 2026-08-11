@@ -15,8 +15,8 @@ import torch.nn.functional as F
 from torch import nn
 
 from chem import ELEM_LIST, product_mapped_smiles_from_be
-from models.base import BaseMechModel, StepResult
-from models.recon import rank_mapped, rank_samples, reconstruct
+from models.base import BaseMechModel
+from models.recon import MappedCandidates, reconstruct
 
 _SAMPLE_BUDGET = 6_000_000  #: Cap on B*group*N*N when vectorising ODE noise samples (bounds attention memory).
 
@@ -265,7 +265,7 @@ class FlowEREncoder(nn.Module):
         return out + out.transpose(1, 2)
 
 
-class FlowER(BaseMechModel):
+class FlowER(MappedCandidates, BaseMechModel):
     """Conditional flow-matching model over BE matrices.
 
     Parameters
@@ -350,8 +350,12 @@ class FlowER(BaseMechModel):
         return (((vt - target) * mask) ** 2).sum() / mask.sum()
 
     @torch.no_grad()
-    def _sample_products(self, batch: dict, num_samples: int) -> list[list[tuple[str, float]]]:
+    def mapped_candidates(self, batch: dict, num_samples: int) -> list[list[tuple[str, float]]]:
         """Integrate the flow and reconstruct one mapped product per sample.
+
+        Every draw enters with weight 1.0, so summing the weights of identical
+        products counts how many draws produced each one and ranking by that sum
+        ranks by empirical frequency -- FlowER's own ranking rule.
 
         Parameters
         ----------
@@ -403,38 +407,3 @@ class FlowER(BaseMechModel):
         scores = [[1.0] * ns for _ in range(b)]
         return reconstruct(reactant_mols, matrices, scores, product_mapped_smiles_from_be)
 
-    @torch.no_grad()
-    def predict(self, batch: dict, num_samples: int) -> list[StepResult]:
-        """Generate ranked product predictions by ODE-integrated flow sampling.
-
-        Parameters
-        ----------
-        batch : dict
-            Collated on-device batch.
-        num_samples : int
-            Number of independent noise samples.
-
-        Returns
-        -------
-        list of StepResult
-            One result per step.
-        """
-        return rank_samples(self._sample_products(batch, num_samples), aggregate="sum")
-
-    @torch.no_grad()
-    def predict_mapped(self, batch: dict, num_samples: int) -> list[list[tuple[str, float]]]:
-        """Like predict but returns atom-mapped products for recursive pathway generation.
-
-        Parameters
-        ----------
-        batch : dict
-            Collated on-device batch.
-        num_samples : int
-            Number of independent noise samples.
-
-        Returns
-        -------
-        list of list of (str, float)
-            Per step, ranked ``(mapped_smiles, score)`` candidates.
-        """
-        return rank_mapped(self._sample_products(batch, num_samples), aggregate="sum")

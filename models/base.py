@@ -17,6 +17,7 @@ import lightning.pytorch as pl
 import torch
 from torch import nn
 
+from chem import remap_smiles
 from utils import StepEval, compute_metrics
 
 #: A ranked list of ``(product_smiles, score)`` candidates for one step.
@@ -42,7 +43,9 @@ class StepResult:
     attempts: list[str]
 
 
-def make_step_result(candidates: list[tuple[str, float]], aggregate: str = "sum") -> StepResult:
+def make_step_result(
+    candidates: list[tuple[str, float]], aggregate: str, budget: int
+) -> StepResult:
     """Aggregate raw candidates into a StepResult.
 
     Parameters
@@ -50,21 +53,35 @@ def make_step_result(candidates: list[tuple[str, float]], aggregate: str = "sum"
     candidates : list of (str, float)
         Raw per-attempt ``(smiles, score)`` pairs, ``""`` for unparseable ones.
     aggregate : str
-        ``"sum"`` for sampling models or ``"max"`` for beam models.
+        ``"score"`` to order candidates by the best score the model gave them, or
+        ``"frequency"`` to order them by how many times it produced them.
+    budget : int
+        The candidate budget every model is held to.  A decoder that returns fewer
+        attempts than this has its ``attempts`` padded with failures, so validity
+        and conservation are divided by the same denominator for every model
+        regardless of how many candidates its decoder happened to emit.
 
     Returns
     -------
     StepResult
         Aggregated, ranked result over the attempts actually generated.
     """
+    # Frequency counts occurrences and ignores the model's scores entirely; it must
+    # not sum them, which would be a frequency count only in the special case where
+    # every candidate carries weight 1.0, and which for log-probabilities would rank
+    # a repeated candidate *below* a single one.
+    counting = aggregate == "frequency"
     scores: dict[str, float] = {}
     for smiles, score in ((s, sc) for s, sc in candidates if s):
+        weight = 1.0 if counting else score
         if smiles in scores:
-            scores[smiles] = scores[smiles] + score if aggregate == "sum" else max(scores[smiles], score)
+            scores[smiles] = scores[smiles] + weight if counting else max(scores[smiles], weight)
         else:
-            scores[smiles] = score
+            scores[smiles] = weight
     ranked = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
-    return StepResult(ranked=ranked, attempts=[s for s, _ in candidates])
+    attempts = [s for s, _ in candidates]
+    attempts.extend([""] * (budget - len(attempts)))
+    return StepResult(ranked=ranked, attempts=attempts)
 
 
 def noam_lambda(step: int, warmup: int) -> float:
@@ -141,6 +158,21 @@ class BaseMechModel(pl.LightningModule, abc.ABC):
         AdamW betas.
     num_eval_samples : int
         Samples / beams per step during ``test_step``.
+    decode : str
+        How the candidate list is produced: ``"beam"`` searches for the highest
+        scoring candidates, ``"sample"`` draws them independently from the model's
+        own distribution.  The two are different procedures, not different models,
+        and holding one model to both is what makes a beam-search model comparable
+        with a sampling model.  ``flower`` is sampling-only: its ODE is a one-shot
+        map from noise to a bond-electron matrix, with no sequential factorisation
+        to search over, so there is nothing for a beam to extend.
+    ranking : str
+        How the generated candidates are ordered: ``"score"`` by the model's own
+        per-candidate score, ``"frequency"`` by how many times it produced each
+        one.  Independent of ``decode``, so generation and ordering can be varied
+        separately.  ``flower`` is frequency-only: every ODE draw leaves with
+        weight 1.0, so it has no per-candidate score to order by -- precisely the
+        deficiency ``flower_discrete`` was built to remove.
     monitor : str
         Metric to monitor for early stopping and checkpointing.
     patience : int
@@ -169,6 +201,8 @@ class BaseMechModel(pl.LightningModule, abc.ABC):
         beta1: float = 0.9,
         beta2: float = 0.98,
         num_eval_samples: int = 10,
+        decode: str = "beam",
+        ranking: str = "score",
         monitor: str = "val_loss",
         patience: int = 10,
         schedule: str = "cosine",
@@ -184,6 +218,23 @@ class BaseMechModel(pl.LightningModule, abc.ABC):
     def model_name(self) -> str:
         """Subclasses set this to their registry key."""
         return "base"
+
+    @property
+    def aggregate(self) -> str:
+        """How duplicate candidates combine, per the configured ranking rule.
+
+        Under ``"score"`` duplicates keep their best score, so candidates are
+        ordered by the model's own estimate of them.  Under ``"frequency"`` every
+        candidate enters weighted 1.0 and duplicates sum, so candidates are ordered
+        by how often the model produced them -- the rule FlowER uses, and the only
+        one available to a model that scores no candidate individually.
+
+        Ranking is deliberately independent of :attr:`decode`.  Tying the two
+        would confound *how candidates are generated* with *how they are ordered*,
+        and would force a model that computes a real per-candidate likelihood to
+        throw it away and count draws instead.
+        """
+        return self.hparams.ranking
 
     def build_vocab(self, steps: list[tuple[str, str, str]]) -> None:
         """Optionally build a token vocabulary from training data.
@@ -260,6 +311,33 @@ class BaseMechModel(pl.LightningModule, abc.ABC):
             One result per step in the batch.
         """
 
+    def predict_mapped(self, batch: dict, num_samples: int) -> list[list[tuple[str, float]]]:
+        """Ranked atom-mapped product predictions, for recursive pathway rollout.
+
+        A rollout feeds a predicted product back in as the next step's reactant, so
+        the prediction has to carry the atom map every reactant consumer indexes
+        through.  Models that rebuild their product from the reactant template
+        inherit that map and override this with the cheaper path; a model that
+        generates free SMILES has its output remapped, which costs one extra parse
+        and is lossless because a step never refers to the previous step's map.
+
+        Parameters
+        ----------
+        batch : dict
+            Collated, on-device batch.
+        num_samples : int
+            Candidate budget.
+
+        Returns
+        -------
+        list of list of (str, float)
+            Per step, the ranked ``(mapped_smiles, score)`` candidates.
+        """
+        return [
+            [(remap_smiles(smiles), score) for smiles, score in result.ranked]
+            for result in self.predict(batch, num_samples)
+        ]
+
     # ------------------------------------------------------------------
     # Lightning hooks
     # ------------------------------------------------------------------
@@ -305,7 +383,7 @@ class BaseMechModel(pl.LightningModule, abc.ABC):
         """
         loss = self.training_loss(batch)
         self.log("val_loss", loss, prog_bar=True, sync_dist=True, on_epoch=True, on_step=False, batch_size=len(batch["reactants"]))
-        if batch_idx < self.hparams.val_predict_batches and "canonical_products" in batch:
+        if batch_idx < self.hparams.val_predict_batches:
             results = self.predict(batch, self.hparams.val_predict_samples)
             for canonical_product, result in zip(batch["canonical_products"], results):
                 self._val_hits += int(bool(result.ranked) and result.ranked[0][0] == canonical_product)

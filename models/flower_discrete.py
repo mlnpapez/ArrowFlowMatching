@@ -44,9 +44,9 @@ import torch.nn.functional as F
 from torch import nn
 
 from chem import ELEM_LIST, product_mapped_smiles_from_be
-from models.base import BaseMechModel, StepResult
+from models.base import BaseMechModel
 from models.flower import _SAMPLE_BUDGET, RelAttentionLayer, timestep_embedding
-from models.recon import rank_mapped, rank_samples, reconstruct
+from models.recon import MappedCandidates, reconstruct
 
 #: Bond-order alphabet of an off-diagonal entry: 0 (no bond) .. 3 (triple).
 NUM_BOND_VALUES = 4
@@ -258,7 +258,7 @@ def _perturb(logits: torch.Tensor) -> torch.Tensor:
     return logits.float() - noise.log().neg().log()
 
 
-class DiscreteFlowER(BaseMechModel):
+class DiscreteFlowER(MappedCandidates, BaseMechModel):
     """Discrete-flow-matching model over integer BE matrices (see module docstring).
 
     Parameters
@@ -376,7 +376,7 @@ class DiscreteFlowER(BaseMechModel):
         return torch.diagonal_scatter(bond, lone_logits.argmax(1), dim1=-2, dim2=-1)
 
     @torch.no_grad()
-    def _sample_products(self, batch: dict, num_samples: int) -> list[list[tuple[str, float]]]:
+    def mapped_candidates(self, batch: dict, num_samples: int) -> list[list[tuple[str, float]]]:
         """Run independent chains and reconstruct one mapped product per chain.
 
         Each chain starts at the reactant matrix and takes ``flow_steps`` Euler
@@ -449,39 +449,3 @@ class DiscreteFlowER(BaseMechModel):
             done += cur
 
         return reconstruct(batch["reactant_mols"], matrices, scores, product_mapped_smiles_from_be)
-
-    @torch.no_grad()
-    def predict(self, batch: dict, num_samples: int) -> list[StepResult]:
-        """Generate ranked product predictions by simulating the Markov chain.
-
-        Parameters
-        ----------
-        batch : dict
-            Collated on-device batch.
-        num_samples : int
-            Number of independent chains.
-
-        Returns
-        -------
-        list of StepResult
-            One result per step, ranked by endpoint log-probability.
-        """
-        return rank_samples(self._sample_products(batch, num_samples), aggregate="max")
-
-    @torch.no_grad()
-    def predict_mapped(self, batch: dict, num_samples: int) -> list[list[tuple[str, float]]]:
-        """Like predict but returns atom-mapped products for pathway generation.
-
-        Parameters
-        ----------
-        batch : dict
-            Collated on-device batch.
-        num_samples : int
-            Number of independent chains.
-
-        Returns
-        -------
-        list of list of (str, float)
-            Per step, ranked ``(mapped_smiles, log_prob)`` candidates.
-        """
-        return rank_mapped(self._sample_products(batch, num_samples), aggregate="max")

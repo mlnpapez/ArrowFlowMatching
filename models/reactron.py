@@ -33,10 +33,10 @@ from chem import (
     Changes,
     apply_arrow,
     apply_changes,
-    product_smiles_from_be,
+    product_mapped_smiles_from_be,
 )
-from models.base import BaseMechModel, StepResult, make_step_result
-from models.recon import reconstruct
+from models.base import BaseMechModel
+from models.recon import MappedCandidates, reconstruct, select_hypotheses
 
 _DELTA_RANGE = 2  #: Bond-order changes span [-2, +2] -> 5 classes.
 _NUM_CLASSES = 2 * _DELTA_RANGE + 1
@@ -80,7 +80,7 @@ class MPNN(nn.Module):
         return h
 
 
-class Reactron(BaseMechModel):
+class Reactron(MappedCandidates, BaseMechModel):
     """Graph model predicting discrete BE-matrix changes (see module docstring).
 
     Named after Reactron (Chen et al., 2025) and reusing its GRU-MPNN encoder and
@@ -290,20 +290,26 @@ class Reactron(BaseMechModel):
         return bond_loss + lone_loss + self.aux_weight * (source_loss + sink_loss)
 
     @torch.no_grad()
-    def predict(self, batch: dict, num_samples: int) -> list[StepResult]:
-        """Sample discrete BE-matrix changes from the head distributions.
+    def mapped_candidates(self, batch: dict, num_samples: int) -> list[list[tuple[str, float]]]:
+        """Decode discrete BE-matrix changes from the head distributions.
+
+        Under ``decode="beam"`` the ``num_samples`` most probable redistributions
+        are enumerated exactly (:meth:`_topk_changes`), which is beam search taken
+        to its limit -- an unbounded-width search over the factorised posterior.
+        Under ``decode="sample"`` each candidate is an independent draw from the
+        same per-cell categoricals.
 
         Parameters
         ----------
         batch : dict
             Collated on-device batch.
         num_samples : int
-            Number of samples per step.
+            Candidates to enumerate or draw per step.
 
         Returns
         -------
-        list of StepResult
-            One result per step.
+        list of list of (str, float)
+            Per step, the ``(mapped_smiles_or_empty, score)`` candidates.
         """
         h, _ = self._encode(
             batch["atom_index"], batch["atom_scalars"], batch["bond_order"], batch["lengths"]
@@ -325,6 +331,7 @@ class Reactron(BaseMechModel):
         # non-conserving, invalid product, a slightly-less-probable valid neighbour
         # takes its place.  The earlier per-cell stochastic sampling flipped
         # near-certain no-change cells at random and wrecked validity/conservation.
+        decode = self._sample_changes if self.hparams.decode == "sample" else self._topk_changes
         matrices = []
         cand_scores = []
         for bi in range(b):
@@ -332,11 +339,73 @@ class Reactron(BaseMechModel):
             bond_logits = self._bond_logits(h[bi : bi + 1, :size], dist[bi : bi + 1, :size, :size])
             bond_prob = torch.softmax(bond_logits[0], dim=-1).cpu().numpy()
             lone_prob = torch.softmax(lone_logits[bi, :size], dim=-1).cpu().numpy()
-            decoded = self._topk_changes(bond_prob, lone_prob, size, num_samples)
+            decoded = decode(bond_prob, lone_prob, size, num_samples)
             matrices.append([apply_changes(reactant_be[bi], changes) for changes, _ in decoded])
             cand_scores.append([score for _, score in decoded])
-        candidates = reconstruct(reactant_mols, matrices, cand_scores, product_smiles_from_be)
-        return [make_step_result(c, aggregate="max") for c in candidates]
+        return reconstruct(reactant_mols, matrices, cand_scores, product_mapped_smiles_from_be)
+
+    @staticmethod
+    def _changes_from_classes(cls: np.ndarray, ii: np.ndarray, jj: np.ndarray, n_bond: int) -> Changes:
+        """Turn a per-cell class assignment into the electron redistribution it encodes."""
+        delta = cls - _DELTA_RANGE
+        bond_delta, lone_delta = delta[:n_bond], delta[n_bond:]
+        nz = bond_delta != 0
+        return Changes(
+            bonds=list(zip(ii[nz].tolist(), jj[nz].tolist(), bond_delta[nz].tolist())),
+            lone=[(int(a), int(d)) for a, d in enumerate(lone_delta) if d != 0],
+        )
+
+    @staticmethod
+    def _sample_changes(
+        bond_prob: np.ndarray, lone_prob: np.ndarray, size: int, k: int
+    ) -> list[tuple[Changes, float]]:
+        """Draw ``k`` independent redistributions from the per-cell categoricals.
+
+        Every cell of the upper-triangular bond block and of the lone-pair vector is
+        sampled from its own categorical, so a draw is an unbiased sample from the
+        model's factorised posterior rather than its mode.  Each draw carries weight
+        1.0: duplicates are merged by summing, which ranks candidates by how often
+        the model drew them.
+
+        Unlike :meth:`_topk_changes` this applies no electron-conservation filter.
+        Sampling reports what the distribution actually contains, and screening the
+        draws would measure the filter instead of the model -- the conservation
+        metrics exist precisely to expose that difference.
+
+        Parameters
+        ----------
+        bond_prob : np.ndarray
+            ``(N, N, num_classes)`` bond-change probabilities.
+        lone_prob : np.ndarray
+            ``(N, num_classes)`` lone-pair-change probabilities.
+        size : int
+            Number of atoms in this molecule.
+        k : int
+            Number of draws.
+
+        Returns
+        -------
+        list of (Changes, float)
+            ``k`` sampled redistributions with their joint log-probabilities.
+        """
+        ii, jj = np.triu_indices(size, k=1)
+        n_bond = ii.size
+        prob = np.concatenate([bond_prob[:size, :size][ii, jj], lone_prob[:size]], axis=0)
+        # One uniform per cell per draw, turned into a class by inverse-CDF lookup:
+        # the whole (k, cells) sample is drawn in a single vectorised pass.
+        cumulative = prob.cumsum(axis=-1)
+        cumulative[:, -1] = 1.0
+        draws = np.random.random((k, prob.shape[0], 1))
+        classes = (draws > cumulative[None]).sum(axis=-1)
+        # The cells are independent, so a draw's joint log-probability is the sum
+        # of the chosen cells' log-probabilities -- the same quantity
+        # :meth:`_topk_changes` enumerates by, so the two decoders' scores are
+        # directly comparable.
+        logp = np.log(np.take_along_axis(prob[None], classes[..., None], axis=-1) + 1e-12)
+        return [
+            (Reactron._changes_from_classes(row, ii, jj, n_bond), float(total))
+            for row, total in zip(classes, logp.sum((1, 2)))
+        ]
 
     @staticmethod
     def _topk_changes(
@@ -419,12 +488,7 @@ class Reactron(BaseMechModel):
         for score, idxs in kept:
             cls = best.copy()
             cls[order[list(idxs)]] = second[order[list(idxs)]]
-            delta = cls - _DELTA_RANGE
-            bond_delta, lone_delta = delta[:n_bond], delta[n_bond:]
-            nz = bond_delta != 0
-            bonds = list(zip(ii[nz].tolist(), jj[nz].tolist(), bond_delta[nz].tolist()))
-            lone = [(int(a), int(d)) for a, d in enumerate(lone_delta) if d != 0]
-            out.append((Changes(bonds=bonds, lone=lone), score))
+            out.append((Reactron._changes_from_classes(cls, ii, jj, n_bond), score))
         return out
 
 
@@ -465,7 +529,7 @@ class ReactiveAttention(nn.Module):
         return self.norm_ff(x + self.ff(x))
 
 
-class ReactronFaithful(BaseMechModel):
+class ReactronFaithful(MappedCandidates, BaseMechModel):
     """Faithful Reactron (Chen et al., 2025): single-arrow ``k**2 + 1`` prediction.
 
     A reimplementation of Reactron following the paper's actual mechanism --
@@ -878,37 +942,46 @@ class ReactronFaithful(BaseMechModel):
     # ------------------------------------------------------------------
 
     @torch.no_grad()
-    def predict(self, batch: dict, num_samples: int) -> list[StepResult]:
-        """Roll out arrows from the reactant, beam-searching over the ``k**2 + 1``.
+    def mapped_candidates(self, batch: dict, num_samples: int) -> list[list[tuple[str, float]]]:
+        """Roll out arrows from the reactant over the ``k**2 + 1`` arrow classes.
 
-        Each beam carries its own running BE matrix; at every roll-out step the
-        intermediate graph is re-encoded, the classifier scores ``k**2`` arrows plus
-        the null (stop) class, and each beam either stops or applies its best arrows.
-        A stopped beam's BE matrix is the predicted product.
+        Each hypothesis carries its own running BE matrix; at every roll-out step
+        the intermediate graph is re-encoded, the classifier scores ``k**2`` arrows
+        plus the null (stop) class, and each hypothesis either stops or applies an
+        arrow.  A stopped hypothesis' BE matrix is the predicted product.  Under
+        ``decode="beam"`` hypotheses compete for the ``num_samples`` best
+        continuations; under ``decode="sample"`` each is an independent ancestral
+        draw over arrow sequences.
 
         Parameters
         ----------
         batch : dict
             Collated on-device batch.
         num_samples : int
-            Beam width.
+            Beams to search or arrow sequences to sample.
 
         Returns
         -------
-        list of StepResult
-            One result per step.
+        list of list of (str, float)
+            Per step, the ``(mapped_smiles_or_empty, score)`` candidates.
         """
         lengths = batch["lengths"]
         n = batch["atom_index"].size(1)
         node_mask = self._node_mask(lengths, n)
         reactant_mols, reactant_be = batch["reactant_mols"], batch["reactant_be"]
-        return [
-            self._beam_one(batch, bi, node_mask, reactant_be[bi], reactant_mols[bi], num_samples)
+        decoded = [
+            self._beam_one(batch, bi, node_mask, reactant_be[bi], num_samples)
             for bi in range(len(reactant_mols))
         ]
+        return reconstruct(
+            reactant_mols,
+            [matrices for matrices, _ in decoded],
+            [scores for _, scores in decoded],
+            product_mapped_smiles_from_be,
+        )
 
-    def _beam_one(self, batch, bi, node_mask, rbe, reactant_mol, beam):
-        """Arrow-roll-out beam search for one step ``bi`` -> ranked StepResult."""
+    def _beam_one(self, batch, bi, node_mask, rbe, beam):
+        """Arrow roll-out for one step ``bi`` -> (candidate matrices, scores)."""
         device = node_mask.device
         n = node_mask.size(1)
         n_real = rbe.shape[0]
@@ -916,7 +989,11 @@ class ReactronFaithful(BaseMechModel):
         atom_index = batch["atom_index"][bi : bi + 1]
         atom_scalars = batch["atom_scalars"][bi : bi + 1]
         mask1 = node_mask[bi : bi + 1]
-        beams = [(rbe.copy(), 0.0)]                     # (running BE, log-prob)
+        # (running BE, log-prob).  Beam search grows one root into the ``beam`` best
+        # continuations; sampling runs ``beam`` independent chains that never compete.
+        sampling = self.hparams.decode == "sample"
+        roots = beam if sampling else 1
+        beams = [(rbe.copy(), 0.0) for _ in range(roots)]
         finished: list[tuple] = []
         for _ in range(self.max_arrows):
             if not beams:
@@ -941,32 +1018,33 @@ class ReactronFaithful(BaseMechModel):
             k = src_pool.size(1)
             src_pairs = vidx.gather(1, src_pool.unsqueeze(-1).expand(m, k, 2)).cpu().numpy()
             sink_pairs = vidx.gather(1, sink_pool.unsqueeze(-1).expand(m, k, 2)).cpu().numpy()
-            candidates = []
+            per_live: list[list[tuple]] = []
             for li, (be, lp) in enumerate(beams):
-                candidates.append((lp + float(logp[li, k * k]), be, True))         # null = stop
-                topv, topi = logp[li, : k * k].topk(min(beam, k * k))
+                options = [(lp + float(logp[li, k * k]), be, True)]                # null = stop
+                # Beam search needs only its own width in continuations; a sampling
+                # chain draws from the whole arrow distribution, so it keeps them all.
+                width = k * k if sampling else min(beam, k * k)
+                topv, topi = logp[li, : k * k].topk(width)
                 for value, flat in zip(topv.tolist(), topi.tolist()):
                     # Chemically invalid combinations carry the _NEG mask fill.
                     if value > 0.5 * _NEG:
                         arrow = (*src_pairs[li, flat // k], *sink_pairs[li, flat % k])
                         if max(arrow) < n_real:
-                            candidates.append((lp + float(value), apply_arrow(be, arrow), False))
-            candidates.sort(key=lambda c: c[0], reverse=True)
+                            options.append((lp + float(value), apply_arrow(be, arrow), False))
+                per_live.append(options)
+            survivors = select_hypotheses(per_live, beams, beam, sampling)
             beams = []
-            for score, be, stop in candidates[:beam]:
+            for be, score, stop in survivors:
                 if stop:
                     finished.append((be, score))
                 else:
                     beams.append((be, score))
             finished = sorted(finished, key=lambda c: c[1], reverse=True)[:beam]
         finished.extend([(be, score) for be, score in beams])
-        return self._decode(finished, rbe, reactant_mol, beam)
+        return self._decode(finished, rbe, beam)
 
-    def _decode(self, finished, rbe, reactant_mol, beam):
-        """Rank finished beams' BE matrices into a StepResult."""
+    def _decode(self, finished, rbe, beam):
+        """Rank finished hypotheses' BE matrices into (matrices, scores)."""
         pairs = sorted(finished, key=lambda c: c[1], reverse=True)[:beam] or [(rbe.copy(), 0.0)]
-        matrices = [be for be, _ in pairs]
         top = max(s for _, s in pairs)
-        cand_scores = [math.exp(s - top) for _, s in pairs]
-        candidates = reconstruct([reactant_mol], [matrices], [cand_scores], product_smiles_from_be)
-        return make_step_result(candidates[0], aggregate="max")
+        return [be for be, _ in pairs], [math.exp(s - top) for _, s in pairs]

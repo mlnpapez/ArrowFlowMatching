@@ -97,6 +97,7 @@ class MolecularTransformer(BaseMechModel):
         ).to(self.device)
         memory, pad_mask = self._encode(src)
         beam = num_samples
+        sampling = self.hparams.decode == "sample"
         vocab = self.vocab
         results: list[StepResult] = []
         for start in range(0, memory.size(0), _EVAL_CHUNK):
@@ -108,10 +109,17 @@ class MolecularTransformer(BaseMechModel):
             gen_len = min(self.max_len, int(1.5 * int((~pm).sum(-1).max())) + 16)
             beams = cached_beam_search(
                 self.decoder, mem, pm, len(vocab), beam,
-                vocab.bos_id, vocab.eos_id, vocab.pad_id, gen_len,
+                vocab.bos_id, vocab.eos_id, vocab.pad_id, gen_len, sampling=sampling,
             )
             decoded = [[vocab.decode(tokens) for tokens, _ in per_input] for per_input in beams]
+            # Both decoders accumulate a real sequence log-probability, so the
+            # score is kept whichever one produced the candidate; the ranking rule
+            # decides whether it is used or the duplicates are counted instead.
             scores = [[score for _, score in per_input] for per_input in beams]
             for canon, scs in zip(canonicalize(decoded), scores):
-                results.append(make_step_result(list(zip(canon, scs)), aggregate="max"))
+                results.append(
+                    make_step_result(
+                        list(zip(canon, scs)), aggregate=self.aggregate, budget=num_samples
+                    )
+                )
         return results
