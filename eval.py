@@ -75,7 +75,13 @@ def main(cfg: DictConfig) -> None:
     metrics["num_params"] = sum(p.numel() for p in model.parameters())
 
     # The rollout pathway metric needs the model back in the loop, so it runs after
-    # the single-pass test epoch rather than inside it.
+    # the single-pass test epoch rather than inside it.  Release the test loop's
+    # cached blocks first: the rollout opens with a fresh cuBLAS handle, and on the
+    # models with the longest test phases the allocator was left fragmented enough
+    # that claiming its workspace failed outright (CUBLAS_STATUS_NOT_INITIALIZED).
+    del trainer
+    torch.cuda.empty_cache()
+
     steps = read_steps(os.path.join(cfg.data.root, f"{cfg.data.eval_split}.txt"))
     pathways = build_pathways(steps, cfg.rollout_pathways, cfg.seed)
     model.eval().to("cuda")

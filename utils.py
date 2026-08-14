@@ -276,6 +276,61 @@ def _pool(groups: list[list[tuple]]) -> dict[str, list[float]]:
     }
 
 
+#: The four pillars the overall score balances.  They are deliberately grouped
+#: rather than averaged flat: the three conservation checks move together (a model
+#: that drops an atom usually drops its electrons too), so scoring them
+#: individually would weight conservation three times as heavily as accuracy.
+COMPOSITE_PILLARS = ("step", "pathway", "validity", "conservation")
+
+
+def composite_score(metrics: dict) -> float:
+    """Rank a model across every metric at once, as one number in ``[0, 1]``.
+
+    The score is the geometric mean of four equally weighted pillars: top-1 step
+    accuracy, top-1 rollout pathway accuracy, validity, and conservation (itself
+    the mean of the electron, heavy-atom and proton checks).  All four are
+    fractions in ``[0, 1]`` where larger is better, so they combine without
+    rescaling.
+
+    The geometric mean, not the arithmetic one, is what makes the ranking fair
+    here.  An arithmetic mean lets a model buy back a catastrophic pillar with
+    surplus on the others -- a generator that is accurate but conserves nothing
+    would still place mid-table.  The geometric mean is dominated by a model's
+    *weakest* pillar and goes to zero if any pillar does, which matches what
+    "best across all metrics" has to mean for a mechanistic model: being right
+    about the product is worth nothing if the molecule is unphysical.
+
+    Parameters
+    ----------
+    metrics : dict
+        One run's metrics, as written by ``eval.py``.
+
+    Returns
+    -------
+    float
+        The composite score.
+
+    Notes
+    -----
+    Validity and conservation are read at the ``macro``/``meank`` protocol -- every
+    step weighted equally, every candidate in the budget scored.  At ``top1`` these
+    checks saturate near 1.0 for every model and carry no ranking information.
+    """
+    conservation = sum(
+        metrics[f"{name}_macro_meank"] for name in ("electron", "heavy_atom", "proton")
+    ) / 3.0
+    pillars = (
+        metrics["step_accuracy"][0],
+        metrics["pathway_accuracy"][0],
+        metrics["validity_macro_meank"],
+        conservation,
+    )
+    product = 1.0
+    for value in pillars:
+        product *= value
+    return product ** (1.0 / len(pillars))
+
+
 def compute_metrics(evals: list[StepEval], max_k: int = 10) -> dict:
     """Aggregate per-step predictions into the FlowER benchmark metrics.
 
@@ -360,13 +415,19 @@ def compute_metrics(evals: list[StepEval], max_k: int = 10) -> dict:
 # the recorded final product -- so any mechanistically distinct route to the same
 # product counts and only the endpoint has to match.
 #
-# The difference is not cosmetic.  Mechanism pathways branch: 12470 of the 31517
-# test pathways record two or more different products for one and the same
-# intermediate state.  Under teacher forcing those branches are mutually exclusive
-# at ``k = 1`` -- one reactant cannot have two different top-1 products -- so every
-# branching pathway is *unconditionally* wrong at ``k = 1`` however good the model
-# is, capping the teacher-forced number near 0.60 by the dataset's own structure.
+# The difference is not cosmetic.  Mechanism pathways branch: 12367 of the 31189
+# test pathways record two or more different products for one and the same mapped
+# reactant.  Under teacher forcing those branches are mutually exclusive at
+# ``k = 1`` -- a deterministic decoder answers one input with one top-1 product --
+# so every branching pathway is wrong at ``k = 1`` however good the model is,
+# capping the teacher-forced number at 0.6035 by the dataset's own structure.
 # That is most of why it reads so much lower than the 88.8% FlowER reports.
+#
+# The cap binds only for a deterministic decoder.  A sampling decoder draws each
+# step independently, so it answers two occurrences of one reactant with two
+# different top-1 products and can exceed 0.6035 -- by being *inconsistent* on
+# identical inputs, which is not a property worth rewarding.  That is a further
+# reason to read the rollout number below as the pathway metric.
 #
 # Rolling out feeds a predicted product back in as the next reactant, so the
 # prediction has to carry the atom map every reactant consumer indexes through.

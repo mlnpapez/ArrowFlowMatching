@@ -20,15 +20,25 @@ happened to emit more candidates dominate it -- the very artefact the equalised
 candidate budget exists to remove.
 """
 import json
+import sys
 from pathlib import Path
 from typing import Dict
 
 from pylatex import Document, NoEscape, TikZ
 
-from scripts.style import COMPARISON_SIZE, MODEL_COLORS, MODELS
+from utils import composite_score
+from scripts.style import (
+    COMPARISON_SIZE, MODEL_COLORS, MODEL_MARKS, MODEL_PATTERNS, MODELS,
+)
 
 RUNS_DIR = Path("outputs/runs")
-OUTPUT_FILE = Path("outputs/model_comparison")
+OUTPUT_FILE = Path("outputs/model_comparison")   # size suffix added at write time
+
+#: Size ladder rung to plot.  Defaults to the equal-budget comparison size; pass a
+#: size name on the command line to draw the same figure for another rung, which is
+#: how a rung with complete protocol coverage can be plotted while others are still
+#: being evaluated.
+SIZE = sys.argv[1] if len(sys.argv) > 1 else COMPARISON_SIZE
 
 #: The (decoder, ranking) protocols, one column of panels each.  Beam appears
 #: under score ranking only: it searches *for* the highest-scoring candidates, so
@@ -46,18 +56,26 @@ BAR_GROUPS = [
     ("proton", "Proton"),
 ]
 
-#: Panel rows.  The two top-k curves come first -- step accuracy, then the
-#: recursive-rollout pathway accuracy FlowER reports -- followed by the
-#: validity/conservation bars under each scoring selection: all of a step's
-#: predictions (``meank``) or only the one it reports (``top1``).
+#: Panel rows, in the same metric order as plot_params_vs_metrics so the two
+#: figures can be read against each other.  The three top-k curves come first:
+#: step accuracy, the recursive-rollout pathway accuracy FlowER reports, and the
+#: teacher-forced pathway conjunction (every step handed its recorded reactant,
+#: every step required correct -- capped at 0.6035 by branching in the data).
+#: Then the validity/conservation bars under each scoring selection: all of a
+#: step's predictions (``meank``) or only the one it reports (``top1``).
 ROWS = [
     ("curve", "step_accuracy", "Step Accuracy", r"Top-$k$ Step Accuracy"),
     ("curve", "pathway_accuracy", "Pathway Accuracy", r"Top-$k$ Pathway Accuracy"),
+    ("curve", "forced_pathway_accuracy", "Forced Pathway",
+     r"Top-$k$ Teacher-Forced Pathway"),
     ("bars", "meank", "Fraction", r"Macro, mean over $k$"),
     ("bars", "top1", "Fraction", r"Macro, $k=1$"),
+    ("composite", "", "Composite", "Overall score"),
 ]
-#: Panel index carrying the shared model legend.
-LEGEND_PANEL = 6
+#: Panel index carrying the shared model legend.  The legend is built from the
+#: full model list rather than from whatever this panel happens to plot, so it
+#: stays complete no matter which protocol it rides on.
+LEGEND_PANEL = 11
 
 
 def load_metrics(runs_dir: Path) -> Dict[str, Dict[str, dict]]:
@@ -78,7 +96,7 @@ def load_metrics(runs_dir: Path) -> Dict[str, Dict[str, dict]]:
     for decode, ranking, _ in PROTOCOLS:
         found = {}
         for model in MODELS:
-            path = (runs_dir / f"{model}_{COMPARISON_SIZE}"
+            path = (runs_dir / f"{model}_{SIZE}"
                     / f"metrics_{decode}_{ranking}.json")
             if path.exists():
                 found[model] = json.loads(path.read_text())
@@ -93,6 +111,7 @@ def create_document() -> Document:
     doc.packages.append(NoEscape(r"\usepackage{pgfplots}"))
     doc.packages.append(NoEscape(r"\pgfplotsset{compat=1.18}"))
     doc.packages.append(NoEscape(r"\usepgfplotslibrary{groupplots}"))
+    doc.packages.append(NoEscape(r"\usetikzlibrary{patterns}"))
     for i, (r, g, b) in enumerate(MODEL_COLORS):
         doc.packages.append(NoEscape(rf"\definecolor{{modelcolor{i}}}{{RGB}}{{{r},{g},{b}}}"))
     return doc
@@ -108,7 +127,7 @@ GAPS = {
 
 def _legend_label(model: str) -> str:
     """Legend text for a model, flagging any protocol it structurally cannot fill."""
-    name = f"{model}_{COMPARISON_SIZE}".replace("_", r"\_")
+    name = f"{model}_{SIZE}".replace("_", r"\_")
     return rf"{name} ({GAPS[model]})" if model in GAPS else name
 
 
@@ -133,11 +152,20 @@ def add_curve_panel(pic, metrics: Dict[str, dict], key: str, ylabel: str, title:
         r"grid style={dashed,opacity=0.3}, minor grid style={dotted,opacity=0.2}]"
     ))
     for model in sorted(metrics):
+        index = MODELS.index(model)
         coords = " ".join(f"({k + 1},{v:.4f})" for k, v in enumerate(metrics[model][key]))
+        # Marker shape is a second identity channel: at nine series colour alone
+        # cannot separate every pair, so each model keeps its own mark throughout.
         pic.append(NoEscape(
-            rf"\addplot [color=modelcolor{MODELS.index(model)}, mark=*, mark size=1pt, "
-            rf"thick] coordinates {{{coords}}};"
+            rf"\addplot [color=modelcolor{index}, mark={MODEL_MARKS[index]}, "
+            rf"mark size=1.6pt, thick] coordinates {{{coords}}};"
         ))
+
+
+def _pattern(index: int) -> str:
+    """Pattern overlay for a model's bars, or nothing for the solid slot."""
+    name = MODEL_PATTERNS[index]
+    return (rf", postaction={{pattern={name}, pattern color=white}}" if name else "")
 
 
 def add_bar_panel(
@@ -164,7 +192,8 @@ def add_bar_panel(
     # silently widening its neighbours.
     bar_width = 0.6 / len(MODELS)
     legend_style = (
-        r"legend style={font=\tiny,fill=none,draw=none}, legend pos=outer north east, "
+        r"legend style={font=\footnotesize,fill=none,draw=none,/tikz/every even column/"
+        r".append style={column sep=8pt}}, legend columns=3, legend to name=grouplegend, "
         if legend else ""
     )
     pic.append(NoEscape(
@@ -172,9 +201,9 @@ def add_bar_panel(
         # the group spacing, merging neighbouring groups; abutting them keeps each
         # group a compact block.  The default symbolic-coord margin is narrower than
         # half a group and clips the outermost bars, hence the enlarged x limits.
-        rf"\nextgroupplot[ybar=0pt, bar width={bar_width:.3f}cm, ylabel={{{ylabel}}}, "
+        rf"\nextgroupplot[ybar=1pt, bar width={bar_width:.3f}cm, ylabel={{{ylabel}}}, "
         rf"title={{{title}}}, "
-        rf"symbolic x coords={{{','.join(label for _, label in BAR_GROUPS)}}}, xtick=data, "
+        rf"symbolic x coords={{{'Overall' if selection == 'composite' else ','.join(label for _, label in BAR_GROUPS)}}}, xtick=data, "
         r"enlarge x limits=0.25, ymin=0, ymax=1.05, ytick={0,0.2,0.4,0.6,0.8,1}, "
         r"ymajorgrids=true, yminorgrids=true, minor y tick num=1, "
         r"grid style={dashed,opacity=0.3}, minor grid style={dotted,opacity=0.2}, "
@@ -182,15 +211,41 @@ def add_bar_panel(
     ))
     for model in sorted(metrics):
         index = MODELS.index(model)
-        coords = " ".join(
-            f"({label},{metrics[model][f'{key}_macro_{selection}']:.4f})"
-            for key, label in BAR_GROUPS
-        )
-        entry = rf"\addlegendentry{{{_legend_label(model)}}};" if legend else ""
+        if selection == "composite":
+            coords = f"(Overall,{composite_score(metrics[model]):.4f})"
+        else:
+            coords = " ".join(
+                f"({label},{metrics[model][f'{key}_macro_{selection}']:.4f})"
+                for key, label in BAR_GROUPS
+            )
         pic.append(NoEscape(
-            rf"\addplot [fill=modelcolor{index}, draw=modelcolor{index}] "
-            rf"coordinates {{{coords}}};{entry}"
+            rf"\addplot [fill=modelcolor{index}, draw=modelcolor{index}{_pattern(index)}] "
+            rf"coordinates {{{coords}}};"
         ))
+    if legend:
+        _add_full_legend(pic)
+
+
+def _add_full_legend(pic) -> None:
+    """Declare one legend entry per model, independent of what is plotted here.
+
+    Building the legend from the plotted series makes it silently incomplete: a
+    model that cannot fill this protocol -- or whose run has not landed -- drops
+    out of the key even though it appears in other panels.  Declaring the entries
+    from :data:`MODELS` with bare legend images keeps every model listed, in the
+    fixed colour order shared with the other figure.
+
+    Parameters
+    ----------
+    pic : pylatex.TikZ
+        Active TikZ picture.
+    """
+    for index, model in enumerate(MODELS):
+        pic.append(NoEscape(
+            rf"\addlegendimage{{color=modelcolor{index}, mark={MODEL_MARKS[index]}, "
+            rf"mark size=1.6pt, thick}}"
+        ))
+        pic.append(NoEscape(rf"\addlegendentry{{{_legend_label(model)}}}"))
 
 
 def build_figure(metrics: Dict[str, Dict[str, dict]], output_file: Path) -> None:
@@ -207,18 +262,23 @@ def build_figure(metrics: Dict[str, Dict[str, dict]], output_file: Path) -> None
     with doc.create(TikZ()) as pic:
         pic.append(NoEscape(r"\pgfplotsset{every tick label/.append style={font=\footnotesize}}"))
         pic.append(NoEscape(
-            rf"\begin{{groupplot}}[group style={{group size={len(PROTOCOLS)} by {len(ROWS)}, "
-            r"horizontal sep=60pt, vertical sep=45pt}, "
+            rf"\begin{{groupplot}}[group style={{group name=g, "
+            rf"group size={len(PROTOCOLS)} by {len(ROWS)}, "
+            r"horizontal sep=52pt, vertical sep=62pt}, "
             r"height=6cm, width=6.5cm, label style={font=\footnotesize}, "
-            r"title style={font=\footnotesize\bfseries, yshift=-6pt}]"
+            # Two-line, centred titles keep the long protocol label from running
+            # into the neighbouring column.
+            r"title style={font=\footnotesize\bfseries, align=center, yshift=-2pt}]"
         ))
         panel = 0
         for kind, key, ylabel, title in ROWS:
             for decode, ranking, label in PROTOCOLS:
                 found = metrics[f"{decode}_{ranking}"]
-                full_title = f"{chr(ord('a') + panel)}) {title} --- {label}"
+                full_title = rf"{chr(ord('a') + panel)}) {title}\\{label}"
                 if kind == "curve":
                     add_curve_panel(pic, found, key, ylabel, full_title)
+                elif kind == "composite":
+                    add_bar_panel(pic, found, "composite", ylabel, full_title, legend=False)
                 else:
                     # The legend rides on one bar panel only; every other panel
                     # repeats the same models in the same colours.
@@ -228,6 +288,16 @@ def build_figure(metrics: Dict[str, Dict[str, dict]], output_file: Path) -> None
                     )
                 panel += 1
         pic.append(NoEscape(r"\end{groupplot}"))
+        # Anchored under the *last* row, so adding a row cannot push the panels
+        # into the legend.
+        pic.append(NoEscape(
+            rf"\node[anchor=south, yshift=1.6cm, font=\large\bfseries] "
+            rf"at (g c2r1.north) {{Model size: {SIZE}}};"
+        ))
+        pic.append(NoEscape(
+            rf"\node[anchor=north, yshift=-1.1cm] at (g c2r{len(ROWS)}.south) "
+            r"{\pgfplotslegendfromname{grouplegend}};"
+        ))
 
     output_file.parent.mkdir(parents=True, exist_ok=True)
     doc.generate_pdf(str(output_file), clean_tex=False, compiler="pdflatex")
@@ -237,6 +307,6 @@ def build_figure(metrics: Dict[str, Dict[str, dict]], output_file: Path) -> None
 if __name__ == "__main__":
     data = load_metrics(RUNS_DIR)
     if any(data.values()):
-        build_figure(data, OUTPUT_FILE)
+        build_figure(data, Path(f"{OUTPUT_FILE}_{SIZE}"))
     else:
         print("No base-size runs yet; nothing to plot.")
