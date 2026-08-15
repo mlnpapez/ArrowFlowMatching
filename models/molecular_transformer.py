@@ -77,11 +77,35 @@ class MolecularTransformer(BaseMechModel):
         memory = self.encoder(self.src_embedding(src), src_key_padding_mask=pad_mask)
         return memory, pad_mask
 
+    def _source_ids(self, reactants: list[str]) -> torch.Tensor:
+        """Encode reactant SMILES into a padded ``(B, L)`` source tensor.
+
+        A reactant that tokenises to nothing falls back to BOS rather than PAD.  A
+        row of pure padding is masked at every position, so the decoder's
+        cross-attention attends over an all-masked memory and yields NaN, which
+        surfaces much later as a device-side assert inside ``multinomial``.  No
+        recorded reactant is empty, but rollout states are model-generated and can
+        represent to the empty string, so the case is reachable during pathway
+        rollout even though it never arises in a single-step test pass.
+
+        Parameters
+        ----------
+        reactants : list of str
+            Reactant representations, one per step.
+
+        Returns
+        -------
+        torch.Tensor
+            ``(B, L)`` padded token ids on the model's device.
+        """
+        return _pad(
+            [self.vocab.encode(r, add_bos_eos=False) or [self.vocab.bos_id] for r in reactants],
+            self.vocab.pad_id,
+        ).to(self.device)
+
     def training_loss(self, batch: dict) -> torch.Tensor:
         pad = self.vocab.pad_id
-        src = _pad(
-            [self.vocab.encode(r, add_bos_eos=False) or [pad] for r in batch["repr_reactants"]], pad
-        ).to(self.device)
+        src = self._source_ids(batch["repr_reactants"])
         tgt = _pad([self.vocab.encode(p) for p in batch["repr_products"]], pad).to(self.device)
         memory, pad_mask = self._encode(src)
         logp = self.decoder(tgt[:, :-1], memory, pad_mask, tgt[:, :-1] == pad)
@@ -91,10 +115,7 @@ class MolecularTransformer(BaseMechModel):
 
     @torch.no_grad()
     def predict(self, batch: dict, num_samples: int) -> list[StepResult]:
-        pad = self.vocab.pad_id
-        src = _pad(
-            [self.vocab.encode(r, add_bos_eos=False) or [pad] for r in batch["repr_reactants"]], pad
-        ).to(self.device)
+        src = self._source_ids(batch["repr_reactants"])
         memory, pad_mask = self._encode(src)
         beam = num_samples
         sampling = self.hparams.decode == "sample"

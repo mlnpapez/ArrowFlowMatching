@@ -75,17 +75,22 @@ def main(cfg: DictConfig) -> None:
     metrics["num_params"] = sum(p.numel() for p in model.parameters())
 
     # The rollout pathway metric needs the model back in the loop, so it runs after
-    # the single-pass test epoch rather than inside it.  Release the test loop's
-    # cached blocks first: the rollout opens with a fresh cuBLAS handle, and on the
-    # models with the longest test phases the allocator was left fragmented enough
-    # that claiming its workspace failed outright (CUBLAS_STATUS_NOT_INITIALIZED).
-    del trainer
-    torch.cuda.empty_cache()
-
+    # the single-pass test epoch rather than inside it.  It is wrapped in the same
+    # bf16 autocast the Trainer applies to the test epoch above, so step accuracy
+    # and pathway accuracy are measured at one precision instead of two.
+    #
+    # That also keeps the rollout off the fp32 cuBLAS path, which is broken on this
+    # cluster: torch 2.10.0+cu128 / CUDA 12.8 / driver 575.51.03 on the A100-40GB
+    # fails a plain `cublasSgemm` with CUBLAS_STATUS_NOT_INITIALIZED whenever the
+    # output width is 1 and the reduction width is 384 or 512 (verified standalone,
+    # with 39 GB of the card free).  Those are exactly the pooling heads --
+    # GraphAggregator.gate and reactron's source/sink heads -- at emb_dim 384/512,
+    # which is why electro/reactron_faithful/flower failed at just those two sizes.
     steps = read_steps(os.path.join(cfg.data.root, f"{cfg.data.eval_split}.txt"))
     pathways = build_pathways(steps, cfg.rollout_pathways, cfg.seed)
     model.eval().to("cuda")
-    metrics["pathway_accuracy"] = rollout_accuracy(model, dm.collate_eval, pathways)
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        metrics["pathway_accuracy"] = rollout_accuracy(model, dm.collate_eval, pathways)
     print(f"Rolled out {len(pathways)} pathways")
 
     out_dir = Path(cfg.outputs_dir) / "runs" / cfg.model_name
