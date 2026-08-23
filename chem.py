@@ -269,6 +269,15 @@ def mol_from_be_matrix(template: Chem.Mol, matrix: np.ndarray) -> Chem.Mol:
         atom.GetIntProp("molAtomMapNumber") - 1: atom.GetIdx()
         for atom in rw.GetAtoms()
     }
+    # The template was Kekulized without clearing its aromatic flags, so its atoms
+    # still claim an aromaticity that belonged to *its* bonds, not to the ones
+    # being installed here.  A BE matrix is a Kekulé structure and knows nothing of
+    # aromaticity, so the flags are stale by construction: left in place, RDKit
+    # writes lower-case atoms joined by explicit single/double bonds, and re-parsing
+    # that fails to kekulize whenever the step changed a ring.  Clearing them makes
+    # the round trip re-perceive aromaticity from the bond orders actually present.
+    for atom in rw.GetAtoms():
+        atom.SetIsAromatic(False)
     for bond in list(rw.GetBonds()):
         rw.RemoveBond(bond.GetBeginAtomIdx(), bond.GetEndAtomIdx())
     sym = matrix + matrix.T

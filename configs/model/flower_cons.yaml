@@ -1,0 +1,42 @@
+_target_: models.flower_cons.ConstrainedFlowER
+collate_fn:
+  _target_: models.flower_cons.CollateConstrained
+
+defaults:
+  - /model/common@_here_
+  - _self_
+
+# Constrained FlowER (.claude/flower_cons.tex): the same transformer stack and the
+# same BE-matrix featurisation as ``flower`` and ``flower_discrete``, with the
+# entrywise endpoint head replaced by a categorical head over the constrained move
+# alphabet.  Every architecture knob is kept at the ``flower_discrete`` value so
+# the three are directly comparable; ``flow_steps`` becomes ``max_moves``, the
+# roll-out budget in moves rather than in Euler steps.
+emb_dim: 512
+enc_num_layers: 6
+enc_heads: 16
+enc_filter_size: 2048
+dropout: 0.0
+max_moves: 12
+
+# Optimizer settings copied from flower_discrete.yaml, unchanged, for a
+# like-for-like run.
+warmup_steps: 4000
+weight_decay: 1.0e-2
+eps: 1.0e-9
+beta2: 0.998
+batch_size: 96
+# A roll-out holds ``eval_batch_size * num_eval_samples`` running states and their
+# O(N^2) attention at once, so the batch is a quarter of flower_discrete's; the
+# model additionally groups molecules internally to bound that product.
+eval_batch_size: 8
+
+# The moves are sequential, so unlike the two other flow models this one has a
+# factorisation for a beam to extend and an exact per-candidate trajectory
+# log-probability to rank by: all three protocols are available.
+decode: beam
+
+# 0.05% of steps admit no order of their moves through well-formed matrices; they
+# carry no usable target and are dropped from training (validation and test are
+# never filtered, so the metric still counts them).
+train_filter: true

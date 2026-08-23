@@ -181,7 +181,7 @@ def pathway_ids(evals: list[StepEval]) -> list[tuple]:
     return [union.find((ev.seq_idx, canonical[ev.reactant])) for ev in evals]
 
 
-def _composition(smiles: str) -> tuple[Counter, Counter, int] | None:
+def composition(smiles: str) -> tuple[Counter, Counter, int] | None:
     """Return ``(heavy_counter, all_atom_counter, electron_count)`` for a SMILES.
 
     Parameters
@@ -238,7 +238,7 @@ def _flags(reactant: tuple, product: tuple | None) -> tuple[bool, bool, bool, bo
     Parameters
     ----------
     reactant : tuple
-        Reactant composition from :func:`_composition`.
+        Reactant composition from :func:`composition`.
     product : tuple or None
         Predicted product composition, ``None`` when unparseable.
 
@@ -381,7 +381,7 @@ def compute_metrics(evals: list[StepEval], max_k: int = 10) -> dict:
 
     def _comp(smiles: str) -> tuple | None:
         if smiles not in comp_cache:
-            comp_cache[smiles] = _composition(smiles) if smiles else None
+            comp_cache[smiles] = composition(smiles) if smiles else None
         return comp_cache[smiles]
 
     meank: list[list[tuple]] = []

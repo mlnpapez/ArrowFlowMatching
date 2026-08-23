@@ -2,19 +2,20 @@
 
 The model list and the size ladder are read off the sweep definition in
 :mod:`scripts.submit_sizes`, so the figures cover exactly the runs that get
-submitted.  Colours and markers are indexed by the canonical model order, which
-keeps every model's appearance identical across both figures.
+submitted.  Colours, markers and bar patterns are keyed by model *name* rather
+than by position, so every model's appearance is identical across both figures
+and stays put when a model is added to the sweep.
 """
 from scripts.submit_sizes import SIZES as SWEEP
 
-#: Canonical models (sorted); the index of a model here fixes its colour/marker.
+#: Canonical models (sorted), the order legends and bar groups are laid out in.
 MODELS = sorted(SWEEP)
 #: Size suffixes, smallest to largest.
 SIZES = list(SWEEP[MODELS[0]])
 #: Size whose runs plot_model_comparison puts side by side (the ~20M budget).
 COMPARISON_SIZE = SIZES[-1]
 
-#: Categorical palette: ColorBrewer Dark2 (8 hues, published order) plus a ninth.
+#: Categorical palette: ColorBrewer Dark2 (8 hues, published order) plus two.
 #:
 #: The ninth is a light blue, which is the hue Dark2 leaves open -- its `#7570b3`
 #: is a purple-blue, not a true one.  It was picked by search rather than by eye:
@@ -23,43 +24,35 @@ COMPARISON_SIZE = SIZES[-1]
 #: the dE 15 floor against all eight (19.3 normal vision, 15.8 under colour-vision
 #: deficiency), and its lightness sits inside Dark2's own L 0.578-0.775 envelope.
 #:
+#: The tenth is a crimson, taking the one hue family the other nine leave unused.
+#: Its nearest neighbour is Dark2's orange at dE 38.9, comfortably above the
+#: 31.6 all-pairs floor of the nine it joins -- and, more to the point, it is far
+#: from the purple-blue of `flower_discrete`, which is the model a reader most
+#: often has to tell `flower_cons` apart from.
+#:
 #: Dark2's weak point is internal and no addition can fix it: its gold `#e6ab02`
 #: and brown `#a6761d` are only dE 9.9 apart (1.7 under CVD), which sets the
 #: palette's floor at nine slots.  Those two are therefore assigned to mecht5 and
 #: reactron -- models far apart in every metric and never read against each other
-#: -- while the two flow models, the pair most often compared, get orange and
-#: purple-blue.  Marker shapes and bar patterns carry identity wherever colour
-#: cannot.
-MODEL_COLORS = [
-    (27, 158, 119),   # electro                -- teal-green   (Dark2 1)
-    (217, 95, 2),     # flower                 -- orange       (Dark2 2)
-    (117, 112, 179),  # flower_discrete        -- purple-blue  (Dark2 3)
-    (231, 41, 138),   # graph2smiles           -- magenta      (Dark2 4)
-    (102, 166, 30),   # mechllama              -- green        (Dark2 5)
-    (230, 171, 2),    # mecht5                 -- gold         (Dark2 6)
-    (116, 183, 239),  # molecular_transformer  -- light blue   (added)
-    (166, 118, 29),   # reactron               -- brown        (Dark2 7)
-    (102, 102, 102),  # reactron_faithful      -- grey         (Dark2 8)
-]
-#: A distinct pgfplots marker per model, so each is identifiable by both colour
-#: and marker shape.
-MODEL_MARKS = [
-    "*", "square*", "halfcircle*", "triangle*", "diamond*", "pentagon*",
-    "oplus*", "otimes*", "star",
-]
+#: -- while the three flow models, the group most often compared, get orange,
+#: purple-blue and crimson.  Marker shapes and bar patterns carry identity
+#: wherever colour cannot.
+MODEL_STYLE: dict[str, tuple[tuple[int, int, int], str, str]] = {
+    # model                  colour (RGB)      marker          bar pattern
+    "electro":              ((27, 158, 119),  "*",             ""),
+    "flower":               ((217, 95, 2),    "square*",       "north east lines"),
+    "flower_discrete":      ((117, 112, 179), "halfcircle*",   "crosshatch"),
+    "flower_cons":          ((178, 24, 43),   "halfdiamond*",  "bricks"),
+    "graph2smiles":         ((231, 41, 138),  "triangle*",     "dots"),
+    "mechllama":            ((102, 166, 30),  "diamond*",      "horizontal lines"),
+    "mecht5":               ((230, 171, 2),   "pentagon*",     "vertical lines"),
+    "molecular_transformer": ((116, 183, 239), "oplus*",       "grid"),
+    "reactron":             ((166, 118, 29),  "otimes*",       "north west lines"),
+    "reactron_faithful":    ((102, 102, 102), "star",          "crosshatch dots"),
+}
 
-#: A distinct TikZ pattern per model, drawn in white over the model's fill.  Nine
-#: categories cannot be separated by hue alone -- no palette clears the all-pairs
-#: separation floor at this count -- so the bars carry a second identity channel
-#: exactly as the curves carry a marker.  It also survives greyscale printing.
-MODEL_PATTERNS = [
-    "",                     # electro               -- solid
-    "north east lines",     # flower
-    "crosshatch",           # flower_discrete
-    "dots",                 # graph2smiles
-    "horizontal lines",     # mechllama
-    "vertical lines",       # mecht5
-    "grid",                 # molecular_transformer
-    "north west lines",     # reactron
-    "crosshatch dots",      # reactron_faithful
-]
+#: The three channels, in the canonical model order, for the figures that index
+#: them positionally (a pgfplots colour is declared once per index).
+MODEL_COLORS = [MODEL_STYLE[m][0] for m in MODELS]
+MODEL_MARKS = [MODEL_STYLE[m][1] for m in MODELS]
+MODEL_PATTERNS = [MODEL_STYLE[m][2] for m in MODELS]

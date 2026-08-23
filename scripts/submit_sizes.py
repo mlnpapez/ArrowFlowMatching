@@ -65,6 +65,15 @@ SIZES: dict[str, dict[str, list[str]]] = {
         "small": ["model.emb_dim=384", "model.enc_filter_size=1536"],
         "base":  ["model.emb_dim=512", "model.enc_filter_size=2048"],
     },
+    # Constrained FlowER shares that stack too, so the three flow models sit on
+    # one width ladder and their curves are read against each other directly.
+    "flower_cons": {
+        "nano":  ["model.emb_dim=128", "model.enc_filter_size=512"],
+        "micro": ["model.emb_dim=128", "model.enc_filter_size=1536"],
+        "mini":  ["model.emb_dim=256", "model.enc_filter_size=1024"],
+        "small": ["model.emb_dim=384", "model.enc_filter_size=1536"],
+        "base":  ["model.emb_dim=512", "model.enc_filter_size=2048"],
+    },
     # molecular_transformer & graph2smiles generate long SMILES (up to 1536
     # tokens); their base batch_size=1024 is borderline even on a 140 GB H200 (the
     # B*L*vocab logits dominate) and OOMs on the 40 GB A100s the small sizes use,
