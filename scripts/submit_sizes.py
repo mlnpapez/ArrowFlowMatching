@@ -114,21 +114,24 @@ SIZES: dict[str, dict[str, list[str]]] = {
 #: (BE-delta) is compile-tuned for H200 and crawls on A100 (~7 h/epoch vs ~15 min),
 #: so ALL its sizes are forced onto H200.
 SMALL_PART = "amdgpuextralong"
-LARGE_PART = "h200long"
+LARGE_PART = "h200extralong"
 SMALL_SIZES = {"nano", "micro", "mini"}
 #: Models routed to H200 at EVERY size: reactron (compile-tuned, crawls on A100),
-#: and the transformer/LM models (long sequences / attention) whose micro+ sizes
-#: OOM the 40 GB A100 even at reduced batch.  The lighter electro/flower/
-#: reactron_faithful keep their small sizes on the abundant A100 partition.
-H200_ONLY = {"reactron", "molecular_transformer", "graph2smiles", "mecht5", "mechllama"}
+#: the transformer/LM models (long sequences / attention) whose micro+ sizes OOM
+#: the 40 GB A100 even at reduced batch, and flower_cons, whose roll-out holds a
+#: beam of running states and their O(N^2) attention at once.  The lighter
+#: electro/flower/reactron_faithful keep their small sizes on the A100 partition.
+H200_ONLY = {"reactron", "molecular_transformer", "graph2smiles", "mecht5",
+             "mechllama", "flower_cons"}
 #: amdgpuextralong caps at 21 days -- a single job comfortably covers 100 epochs.
 SMALL_WALLTIME = "6-00:00:00"
-#: h200long caps at 3 days, too short for 100 epochs on the slowest models, so
-#: these jobs are chained: each link auto-resumes from the previous link's
-#: checkpoint (train.py's existing ckpt_path=last.ckpt logic) via a SLURM
-#: --dependency=afterany, giving up to CHAIN_LINKS x ~3 days of wall-clock.
-LARGE_WALLTIME = "2-23:00:00"
-CHAIN_LINKS = 2
+#: h200extralong caps at 21 days, so one link covers 100 epochs on every model and
+#: no chaining is needed.  (The 3-day h200long previously used here forced a
+#: two-link chain, each link auto-resuming from the previous one's checkpoint via
+#: train.py's ckpt_path=last.ckpt logic; that machinery is kept at one link
+#: because a job killed for any other reason still resumes the same way.)
+LARGE_WALLTIME = "20-00:00:00"
+CHAIN_LINKS = 1
 #: A standalone eval is one beam-search pass over the test split, so it needs
 #: neither a long partition nor a training-sized reservation.  Measured H200 test
 #: phases of the base runs span 15 min (reactron) to 3 h (reactron_faithful).  The
@@ -149,7 +152,22 @@ SAMPLING_ONLY = {"flower", "flower_discrete"}
 FREQUENCY_ONLY = {"flower"}
 
 CPUS = 16
-MEM = "128000"
+#: Host RAM per job.  The demand is set by the DataLoader -- 16 forked workers
+#: prefetching dense (B, N, N) matrices over the shared 7.2 GB featurisation blob
+#: -- not by the model, whose weights and optimizer live on the GPU: measured peak
+#: RSS is 124.1 GB at flower_cons nano and 124.9 GB at mini, four times the width.
+#: Every run therefore sat right on the 125 GB previously requested, crossing it or
+#: not depending on whether the bucket sampler happened to serve a run of batches
+#: of very large molecules; mini was OOM-killed at epoch 57 and nano was not.
+#:
+#: How far over 125 GB mini actually went cannot be read off, because the kernel
+#: capped it there.  The bucket sampler holds batches to a token budget, so B*N is
+#: roughly fixed and a batch's O(B*N^2) matrix bytes grow only linearly in N: about
+#: 14 MB at the widest molecules against 5 MB at the median, and 32 batches are in
+#: flight across the workers.  The overshoot is therefore on the order of a gigabyte,
+#: not tens, so 133 GB -- 9 GB above the highest peak observed to complete -- is
+#: raised only as far as clearing the kill needs.
+MEM = "133000"
 MAX_EPOCHS = 100
 
 HEADER = """#!/bin/bash

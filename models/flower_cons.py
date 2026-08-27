@@ -59,7 +59,7 @@ from models.flower_discrete import (
     NUM_LONE_CODES,
     NUM_LONE_VALUES,
 )
-from models.recon import MappedCandidates, reconstruct
+from models.recon import MappedCandidates, canonicalize, reconstruct
 from models.utils import CollateFlower
 
 RDLogger.DisableLog("rdApp.*")
@@ -1007,6 +1007,62 @@ class ConstrainedFlowER(MappedCandidates, BaseMechModel):
                 block = slice(row * num_samples, (row + 1) * num_samples)
                 matrices.append([m[:size, :size] for m in grid[block]])
                 scores.append(values[block].tolist())
-        return reconstruct(
-            batch["reactant_mols"], matrices, scores, product_mapped_smiles_from_be
+        return _emit(
+            batch["reactant_mols"],
+            source.cpu().numpy(),
+            lengths,
+            reconstruct(batch["reactant_mols"], matrices, scores, product_mapped_smiles_from_be),
         )
+
+
+def _emit(mols, reactant, lengths, candidates):
+    """Replace any candidate the evaluation cannot read back with the reactant.
+
+    Sector membership is decided atom by atom, and that is not quite the same
+    predicate as "the evaluation can use this".  Aromaticity is perceived over a
+    *ring*: a state whose atoms are each admissible can still be one whose rings
+    RDKit marks aromatic and then cannot kekulise, and such a molecule has no
+    consistent form at all -- ``Chem.Kekulize`` raises on it just as re-parsing
+    does, so it cannot be written around either.  No per-atom table can see that
+    coming, so the table alone cannot make the emission total.
+
+    The test has to be the one the metric applies.  Rebuilding the matrix is not
+    it: the reconstruction *succeeds* on these states and hands back a full
+    aromatic SMILES, and only the canonicalisation that follows fails.  So the
+    candidates are canonicalised here, and a slot that comes back empty falls back
+    to the reactant -- a state the chain occupied, which reached the model as a
+    parsed molecule and always rebuilds.  This is the same device the roll-out
+    budget uses and not a repair: nothing is rounded, projected or patched.
+
+    Parameters
+    ----------
+    mols : list
+        Per-step reactant templates.
+    reactant : np.ndarray
+        ``(B, N, N)`` reactant matrices.
+    lengths : torch.Tensor
+        ``(B,)`` true atom counts.
+    candidates : list of list of (str, float)
+        Per step, the reconstructed ``(mapped_smiles, score)`` pairs.
+
+    Returns
+    -------
+    list of list of (str, float)
+        The same list with every unusable slot filled by the reactant.
+    """
+    usable = canonicalize([[smiles for smiles, _ in group] for group in candidates])
+    broken = [i for i, group in enumerate(usable) if not all(group)]
+    sizes = [int(lengths[i].item()) for i in broken]
+    rebuilt = reconstruct(
+        [mols[i] for i in broken],
+        [[reactant[i, :size, :size]] for i, size in zip(broken, sizes)],
+        [[0.0] for _ in broken],
+        product_mapped_smiles_from_be,
+    )
+    for i, group in zip(broken, rebuilt):
+        fallback = group[0][0]
+        candidates[i] = [
+            (smiles if canon else fallback, score)
+            for canon, (smiles, score) in zip(usable[i], candidates[i])
+        ]
+    return candidates
