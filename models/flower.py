@@ -15,7 +15,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from chem import ELEM_LIST, product_mapped_smiles_from_be
-from models.base import BaseMechModel
+from models.base import BaseMechModel, Score
 from models.recon import MappedCandidates, reconstruct
 
 _SAMPLE_BUDGET = 6_000_000  #: Cap on B*group*N*N when vectorising ODE noise samples (bounds attention memory).
@@ -350,12 +350,13 @@ class FlowER(MappedCandidates, BaseMechModel):
         return (((vt - target) * mask) ** 2).sum() / mask.sum()
 
     @torch.no_grad()
-    def mapped_candidates(self, batch: dict, num_samples: int) -> list[list[tuple[str, float]]]:
+    def mapped_candidates(self, batch: dict, num_samples: int) -> list[list[tuple[str, Score]]]:
         """Integrate the flow and reconstruct one mapped product per sample.
 
-        Every draw enters with weight 1.0, so summing the weights of identical
-        products counts how many draws produced each one and ranking by that sum
-        ranks by empirical frequency -- FlowER's own ranking rule.
+        Every draw leaves the ODE indistinguishable from every other, so each is
+        reported at log-probability 0 over a single decision: there is nothing to
+        rank by but how often a product came back, which is FlowER's own rule and
+        the reason this model has no score column.
 
         Parameters
         ----------
@@ -366,8 +367,8 @@ class FlowER(MappedCandidates, BaseMechModel):
 
         Returns
         -------
-        list of list of (str, float)
-            Per step, ``num_samples`` ``(mapped_smiles_or_empty, 1.0)`` candidates.
+        list of list of (str, Score)
+            Per step, ``num_samples`` ``(mapped_smiles_or_empty, score)`` candidates.
         """
         lengths = batch["lengths"]
         b, n, _ = batch["src"].shape
@@ -404,6 +405,6 @@ class FlowER(MappedCandidates, BaseMechModel):
             done += cur
 
         reactant_mols = batch["reactant_mols"]
-        scores = [[1.0] * ns for _ in range(b)]
+        scores = [[Score(0.0, 1)] * ns for _ in range(b)]
         return reconstruct(reactant_mols, matrices, scores, product_mapped_smiles_from_be)
 

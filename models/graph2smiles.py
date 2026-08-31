@@ -17,7 +17,7 @@ import torch
 from torch import nn
 
 from chem import ELEM_LIST, NUM_ATOM_SCALARS, SmilesVocab, represent
-from models.base import BaseMechModel, StepResult, make_step_result
+from models.base import BaseMechModel, Score, StepResult, make_step_result
 from models.recon import canonicalize
 from models.utils import SmilesDecoder, _pad, cached_beam_search
 
@@ -169,12 +169,19 @@ class Graph2SMILES(BaseMechModel):
             decoded = [[vocab.decode(tokens) for tokens, _ in per_input] for per_input in beams]
             # Both decoders accumulate a real sequence log-probability, so the
             # score is kept whichever one produced the candidate; the ranking rule
-            # decides whether it is used or the duplicates are counted instead.
-            scores = [[score for _, score in per_input] for per_input in beams]
+            # decides whether it is used, whether the duplicates are counted
+            # instead, or whether the token count it is reported with normalises it.
+            scores = [
+                [Score(score, len(tokens)) for tokens, score in per_input]
+                for per_input in beams
+            ]
             for canon, scs in zip(canonicalize(decoded), scores):
                 results.append(
                     make_step_result(
-                        list(zip(canon, scs)), aggregate=self.aggregate, budget=num_samples
+                        list(zip(canon, scs)),
+                        aggregate=self.aggregate,
+                        length_penalty=self.hparams.rank_length_penalty,
+                        budget=num_samples,
                     )
                 )
         return results

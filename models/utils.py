@@ -69,7 +69,7 @@ from chem import (
     sparse_to_be,
     tokenize_smiles,
 )
-from models.base import BaseMechModel
+from models.base import BaseMechModel, Score
 from models.recon import MappedCandidates, reconstruct
 
 _STOP = -1
@@ -1079,14 +1079,16 @@ class MechLM(MappedCandidates, BaseMechModel):
         ).loss
 
     @torch.no_grad()
-    def mapped_candidates(self, batch: dict, num_samples: int) -> list[list[tuple[str, float]]]:
+    def mapped_candidates(self, batch: dict, num_samples: int) -> list[list[tuple[str, Score]]]:
         """Generate MechSMILES move strings, then apply the electron changes.
 
         Under ``decode="beam"`` the move strings are the ``num_samples`` best
-        sequences found by beam search, scored by their rank; under
-        ``decode="sample"`` they are independent multinomial draws from the
-        model's own next-token distribution, each carrying one vote so that
-        duplicates rank by frequency.
+        sequences found by beam search; under ``decode="sample"`` they are
+        independent multinomial draws from the model's own next-token
+        distribution.  Either way a sequence carries its real log-probability and
+        the number of tokens that log-probability sums over, so the ranking rule
+        is free to use the score, to count duplicates instead, or to normalise the
+        score by its length.
 
         Parameters
         ----------
@@ -1097,12 +1099,12 @@ class MechLM(MappedCandidates, BaseMechModel):
 
         Returns
         -------
-        list of list of (str, float)
+        list of list of (str, Score)
             Per step, the ``(mapped_smiles_or_empty, score)`` candidates.
         """
         sampling = self.hparams.decode == "sample"
         reactants = batch["reactants"]
-        results: list[list[tuple[str, float]]] = []
+        results: list[list[tuple[str, Score]]] = []
         for start in range(0, len(reactants), _MECH_EVAL_CHUNK):
             chunk = reactants[start : start + _MECH_EVAL_CHUNK]
             input_ids, attention_mask, prompt_width = self._generation_inputs(chunk)
@@ -1141,9 +1143,13 @@ class MechLM(MappedCandidates, BaseMechModel):
                 None if sampling else generated.beam_indices,
                 normalize_logits=sampling,
             )
-            # Padding positions score -inf; they contribute nothing to the sum.
+            # Padding positions score -inf; they contribute nothing to the sum, and
+            # counting the positions that are not padding is the sequence's real
+            # length -- the number of terms the log-probability below sums.
+            token_count = torch.isfinite(transitions).sum(-1).clamp(min=1)
             sequence_logp = torch.nan_to_num(transitions, neginf=0.0).sum(-1)
             sequence_logp = sequence_logp.view(len(chunk), num_samples)
+            token_count = token_count.view(len(chunk), num_samples)
             generated = generated.sequences.view(len(chunk), num_samples, -1)
             chunk_mols, chunk_matrices, chunk_scores = [], [], []
             for bi, reactant in enumerate(chunk):
@@ -1160,7 +1166,9 @@ class MechLM(MappedCandidates, BaseMechModel):
                     changes.bonds = [(i, j, d) for i, j, d in changes.bonds if 0 <= i < size and 0 <= j < size]
                     changes.lone = [(i, d) for i, d in changes.lone if 0 <= i < size]
                     matrices.append(apply_changes(reactant_be, changes))
-                    scores.append(float(sequence_logp[bi, k]))
+                    scores.append(
+                        Score(float(sequence_logp[bi, k]), int(token_count[bi, k]))
+                    )
                 chunk_mols.append(reactant_mol)
                 chunk_matrices.append(matrices)
                 chunk_scores.append(scores)

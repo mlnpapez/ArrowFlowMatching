@@ -208,9 +208,114 @@ def composition(smiles: str) -> tuple[Counter, Counter, int] | None:
     return heavy, all_atoms, valence - charge
 
 
+#: Rank returned for a target the model never produced.  Larger than any ``k``
+#: the curves are read at, so it fails every one of them.
+_MISSING = 10 ** 6
+
+
 def _rank_of(ranked: list[str], target: str) -> int:
     """Return the 0-based rank of ``target`` in ``ranked`` (or a large sentinel)."""
-    return ranked.index(target) if target in ranked else 10 ** 6
+    return ranked.index(target) if target in ranked else _MISSING
+
+
+def _curve(ranks: list[int], max_k: int) -> list[float]:
+    """Fraction of ``ranks`` within each ``k``, for ``k = 1 .. max_k``."""
+    return [sum(r < k for r in ranks) / len(ranks) for k in range(1, max_k + 1)]
+
+
+def branch_targets(evals: list["StepEval"]) -> dict[str, frozenset]:
+    """Every product the split records for each mapped reactant.
+
+    The dataset's ground truth is set-valued and the default metric reads it as if
+    it were single-valued.  Mechanism pathways branch: one and the same
+    intermediate is carried forward to different products in different recorded
+    reactions, and 20.2% of test steps sit on a reactant that some other step
+    resolves differently.  A deterministic decoder answers such a reactant once,
+    so at most one of its recorded continuations can ever be scored correct --
+    which is what puts a ceiling below 1 on the default metric
+    (:func:`step_ceiling`).
+
+    Grouping the recorded products by reactant is what lets the same predictions
+    be scored the other way: a step counts as correct when the model returns *a*
+    product the split records for that reactant, rather than the particular one
+    this row happens to record.  That is the branch-aware reading, and it is the
+    only one under which a perfect model scores 1.
+
+    Parameters
+    ----------
+    evals : list of StepEval
+        Per-step prediction records over a whole evaluation split.
+
+    Returns
+    -------
+    dict
+        Mapped reactant SMILES -> the canonical products recorded for it.
+    """
+    targets: dict[str, set] = {}
+    for ev in evals:
+        targets.setdefault(ev.reactant, set()).add(ev.gt_product)
+    return {reactant: frozenset(products) for reactant, products in targets.items()}
+
+
+def step_ceiling(evals: list["StepEval"]) -> float:
+    """Highest Top-1 step accuracy any deterministic reactant -> product map can reach.
+
+    A deterministic decoder is a function of its input, so on a reactant carrying
+    several recorded products it can score only the most frequent one.  Summing
+    that best case over the split gives the exact ceiling of the default metric --
+    0.8840 on the test split, against which a measured 0.868 is 98% of what is
+    achievable rather than 87% of what is reported.
+
+    Parameters
+    ----------
+    evals : list of StepEval
+        Per-step prediction records over a whole evaluation split.
+
+    Returns
+    -------
+    float
+        The ceiling, in ``[0, 1]``.
+    """
+    counts: dict[str, Counter] = {}
+    for ev in evals:
+        counts.setdefault(ev.reactant, Counter())[ev.gt_product] += 1
+    return sum(c.most_common(1)[0][1] for c in counts.values()) / len(evals)
+
+
+def forced_pathway_ceiling(evals: list["StepEval"], ids: list[tuple]) -> float:
+    """Upper bound on the Top-1 teacher-forced pathway accuracy.
+
+    The conjunction requires every step of a pathway to be answered correctly at
+    once, so a pathway that itself contains two steps sharing a reactant and
+    recording different products is lost whatever the model does: one function
+    cannot return both.  The fraction of pathways free of such an internal
+    conflict bounds the metric from above -- 0.6035 on the test split.
+
+    The bound is not tight, because conflicts also run *between* pathways and are
+    only counted here when they fall inside one; resolving a shared reactant in
+    favour of one pathway can still cost another.  It is reported as the bound it
+    is, and the branch-aware conjunction is what removes the cap outright.
+
+    Parameters
+    ----------
+    evals : list of StepEval
+        Per-step prediction records over a whole evaluation split.
+    ids : list of tuple
+        The pathway identifier of each entry of ``evals``, from
+        :func:`pathway_ids`.
+
+    Returns
+    -------
+    float
+        The bound, in ``[0, 1]``.
+    """
+    seen: dict[tuple, dict[str, str]] = {}
+    conflicted: set[tuple] = set()
+    for ev, pid in zip(evals, ids):
+        recorded = seen.setdefault(pid, {})
+        if recorded.setdefault(ev.reactant, ev.gt_product) != ev.gt_product:
+            conflicted.add(pid)
+    return 1.0 - len(conflicted) / len(seen)
 
 
 #: The four scored properties of a single prediction, in reporting order.  They
@@ -283,7 +388,7 @@ def _pool(groups: list[list[tuple]]) -> dict[str, list[float]]:
 COMPOSITE_PILLARS = ("step", "pathway", "validity", "conservation")
 
 
-def composite_score(metrics: dict) -> float:
+def composite_score(metrics: dict, suffix: str = "") -> float:
     """Rank a model across every metric at once, as one number in ``[0, 1]``.
 
     The score is the geometric mean of four equally weighted pillars: top-1 step
@@ -304,6 +409,11 @@ def composite_score(metrics: dict) -> float:
     ----------
     metrics : dict
         One run's metrics, as written by ``eval.py``.
+    suffix : str
+        Which reading of the two accuracy pillars to score: ``""`` for the
+        recorded product, ``"_branch"`` for any product the split records for the
+        step's reactant.  Validity and conservation are properties of a molecule
+        rather than of the ground truth, so they are the same under both.
 
     Returns
     -------
@@ -320,8 +430,8 @@ def composite_score(metrics: dict) -> float:
         metrics[f"{name}_macro_meank"] for name in ("electron", "heavy_atom", "proton")
     ) / 3.0
     pillars = (
-        metrics["step_accuracy"][0],
-        metrics["pathway_accuracy"][0],
+        metrics[f"step_accuracy{suffix}"][0],
+        metrics[f"pathway_accuracy{suffix}"][0],
         metrics["validity_macro_meank"],
         conservation,
     )
@@ -359,18 +469,29 @@ def compute_metrics(evals: list[StepEval], max_k: int = 10) -> dict:
     accuracy above is defined, so a step whose predictions are all invalid fails
     every metric.
     """
-    ranks = [_rank_of(ev.ranked, ev.gt_product) for ev in evals]
-    step_acc = [sum(r < k for r in ranks) / len(ranks) for k in range(1, max_k + 1)]
-
+    ids = pathway_ids(evals)
+    targets = branch_targets(evals)
+    # Two readings of the same predictions, differing only in what counts as the
+    # answer: the particular product this row records, or any product the split
+    # records for this row's reactant.  Both are scored off one ranked list, so
+    # the branch-aware numbers cost nothing beyond a second pass over the ranks.
+    ranks = {
+        "": [_rank_of(ev.ranked, ev.gt_product) for ev in evals],
+        "_branch": [
+            min(_rank_of(ev.ranked, t) for t in targets[ev.reactant]) for ev in evals
+        ],
+    }
     # A pathway is correct at k iff its worst (largest-rank) step is within k.
     # Reuse the per-step ranks computed above instead of re-scanning ``ranked``
     # ``max_k`` times per pathway, and group on the recovered pathway identity
     # rather than on the dataset's reused ``seq_idx`` tag.
-    pathway_worst: dict[tuple, int] = {}
-    for pid, rank in zip(pathway_ids(evals), ranks):
-        pathway_worst[pid] = max(pathway_worst.get(pid, -1), rank)
-    worst_ranks = list(pathway_worst.values())
-    forced_acc = [sum(w < k for w in worst_ranks) / len(worst_ranks) for k in range(1, max_k + 1)]
+    curves: dict[str, list[float]] = {}
+    for suffix, per_step in ranks.items():
+        curves[f"step_accuracy{suffix}"] = _curve(per_step, max_k)
+        worst: dict[tuple, int] = {}
+        for pid, rank in zip(ids, per_step):
+            worst[pid] = max(worst.get(pid, -1), rank)
+        curves[f"forced_pathway_accuracy{suffix}"] = _curve(list(worst.values()), max_k)
 
     # Parse each molecule's composition at most once across the whole split
     # (reactants and products recur heavily within a pathway), and reuse the
@@ -393,8 +514,9 @@ def compute_metrics(evals: list[StepEval], max_k: int = 10) -> dict:
 
     pooled = {"meank": _pool(meank), "top1": _pool(top1)}
     return {
-        "step_accuracy": step_acc,
-        "forced_pathway_accuracy": forced_acc,
+        **curves,
+        "step_ceiling": step_ceiling(evals),
+        "forced_pathway_ceiling": forced_pathway_ceiling(evals, ids),
         **{
             f"{metric}_{aggregation}_{selection}": pooled[selection][aggregation][i]
             for selection in SELECTIONS
@@ -420,14 +542,26 @@ def compute_metrics(evals: list[StepEval], max_k: int = 10) -> dict:
 # reactant.  Under teacher forcing those branches are mutually exclusive at
 # ``k = 1`` -- a deterministic decoder answers one input with one top-1 product --
 # so every branching pathway is wrong at ``k = 1`` however good the model is,
-# capping the teacher-forced number at 0.6035 by the dataset's own structure.
-# That is most of why it reads so much lower than the 88.8% FlowER reports.
+# capping the teacher-forced number at 0.6035 by the dataset's own structure
+# (:func:`forced_pathway_ceiling`, which recomputes it from the split rather than
+# quoting it).  That is most of why it reads so much lower than the 88.8% FlowER
+# reports.  The same branching caps Top-1 step accuracy at 0.8840
+# (:func:`step_ceiling`), which is the number a step-accuracy figure has to be
+# read against; it barely touches the rollout, whose ceiling is 1.0000, because a
+# rollout has only its endpoint to match.
 #
 # The cap binds only for a deterministic decoder.  A sampling decoder draws each
 # step independently, so it answers two occurrences of one reactant with two
 # different top-1 products and can exceed 0.6035 -- by being *inconsistent* on
 # identical inputs, which is not a property worth rewarding.  That is a further
 # reason to read the rollout number below as the pathway metric.
+#
+# The other way out is to stop reading a set-valued ground truth as if it were
+# single-valued.  Every metric here is therefore also computed against the set of
+# products the split records for a step's reactant (:func:`branch_targets`), under
+# the ``_branch`` key suffix.  Those numbers answer a different question -- did the
+# model produce a continuation the data endorses, rather than the one this row
+# happens to hold -- and they are the only ones a perfect model scores 1 on.
 #
 # Rolling out feeds a predicted product back in as the next reactant, so the
 # prediction has to carry the atom map every reactant consumer indexes through.
@@ -466,10 +600,18 @@ class Pathway:
         Canonical map-free SMILES of the states that terminate the recorded
         mechanism.  Reaching any of them counts as reconstructing the pathway,
         which is what makes the metric indifferent to which branch was taken.
+    branch_targets : frozenset of str
+        The same, unioned over every pathway the split starts from this reactant.
+        A deterministic rollout leaves one initial state along one trajectory, so
+        two recorded mechanisms sharing a start are mutually exclusive under
+        ``targets`` however good the model is; scoring against the union instead
+        asks whether the model reached *a* terminus the data records for this
+        reactant, which is the reading with no ceiling below 1.
     """
 
     reactant: str
     targets: frozenset
+    branch_targets: frozenset
 
 
 def build_pathways(steps: list[tuple[str, str, str]], limit: int, seed: int) -> list[Pathway]:
@@ -529,15 +671,63 @@ def build_pathways(steps: list[tuple[str, str, str]], limit: int, seed: int) -> 
             continue
         raw.append((next(iter(sources)), sinks))
 
+    # Which termini the split records for a start is a property of the whole
+    # split, so the union is taken over every recovered pathway and not over the
+    # subsample that happens to be rolled out.
+    shared: dict[str, set] = {}
+    for start, sinks in raw:
+        shared.setdefault(start, set()).update(sinks)
+
     # Subsample before canonicalising, so the RDKit work is paid only on the
     # pathways actually rolled out.
     raw.sort(key=operator.itemgetter(0))
     if len(raw) > limit:
         raw = random.Random(seed).sample(raw, limit)
+    canonical: dict[str, str] = {}
+
+    def _canon(state: str) -> str:
+        if state not in canonical:
+            canonical[state] = canonical_match_smiles(state)
+        return canonical[state]
+
     return [
-        Pathway(reactant=start, targets=frozenset(canonical_match_smiles(s) for s in sinks))
+        Pathway(
+            reactant=start,
+            targets=frozenset(_canon(s) for s in sinks),
+            branch_targets=frozenset(_canon(s) for s in shared[start]),
+        )
         for start, sinks in raw
     ]
+
+
+def pathway_ceiling(pathways: list[Pathway]) -> float:
+    """Highest Top-1 rollout pathway accuracy any deterministic model can reach.
+
+    A rollout is a function of the initial state, so pathways that start from one
+    and the same reactant are answered with one and the same endpoint: only those
+    whose target set contains it can be scored correct.  The best case per shared
+    start is the endpoint covering the most of them, and summing that over the
+    scored pathways gives the ceiling of the default rollout metric.  Under
+    ``branch_targets`` the ceiling is 1 by construction, so it is not reported.
+
+    Parameters
+    ----------
+    pathways : list of Pathway
+        The pathways actually scored, from :func:`build_pathways`.
+
+    Returns
+    -------
+    float
+        The ceiling, in ``[0, 1]``.
+    """
+    groups: dict[str, list[frozenset]] = {}
+    for pathway in pathways:
+        groups.setdefault(pathway.reactant, []).append(pathway.targets)
+    covered = sum(
+        max(sum(endpoint in sinks for sinks in group) for endpoint in set().union(*group))
+        for group in groups.values()
+    )
+    return covered / len(pathways)
 
 
 @dataclass
@@ -591,7 +781,7 @@ def _expand(model, collate, nodes: list[_Node], width: int) -> list[list[tuple[s
 
 
 @torch.no_grad()
-def rollout_accuracy(model, collate, pathways: list[Pathway], max_k: int = 10) -> list[float]:
+def rollout_accuracy(model, collate, pathways: list[Pathway], max_k: int = 10) -> dict[str, list[float]]:
     """Measure top-k pathway accuracy by recursive rollout.
 
     Every pathway is searched from its initial reactant, expanding each live state
@@ -615,10 +805,14 @@ def rollout_accuracy(model, collate, pathways: list[Pathway], max_k: int = 10) -
 
     Returns
     -------
-    list of float
-        Top-k pathway accuracy for ``k = 1 … max_k``.
+    dict
+        ``pathway_accuracy`` and ``pathway_accuracy_branch``: the Top-k curves for
+        ``k = 1 … max_k`` under the pathway's own termini and under every terminus
+        the split records for its start.  Both come out of one search, since the
+        exact targets are a subset of the branch-aware ones and a branch reaching
+        either is on the same trajectory.
     """
-    best = [max_k] * len(pathways)
+    best = {"": [max_k] * len(pathways), "_branch": [max_k] * len(pathways)}
     live = [
         _Node(
             pathway=i,
@@ -637,11 +831,19 @@ def rollout_accuracy(model, collate, pathways: list[Pathway], max_k: int = 10) -
         for node, candidates in zip(live, predictions):
             for rank, (mapped, score) in enumerate(candidates[:max_k]):
                 worst = max(node.worst, rank)
-                if worst >= best[node.pathway]:
+                # Prune only where neither reading can still improve: a branch too
+                # deep for the exact targets may yet be the cheapest route to one
+                # of the branch-aware ones, and vice versa.
+                if all(worst >= column[node.pathway] for column in best.values()):
                     continue
                 canonical = canonical_match_smiles(mapped)
-                if canonical in pathways[node.pathway].targets:
-                    best[node.pathway] = worst
+                pathway = pathways[node.pathway]
+                if canonical in pathway.branch_targets:
+                    best["_branch"][node.pathway] = min(
+                        best["_branch"][node.pathway], worst
+                    )
+                if canonical in pathway.targets:
+                    best[""][node.pathway] = min(best[""][node.pathway], worst)
                     continue
                 # A prediction that changes nothing is the mechanism's own
                 # termination signal; it can never reach a target from here.
@@ -654,4 +856,7 @@ def rollout_accuracy(model, collate, pathways: list[Pathway], max_k: int = 10) -
         for pathway, nodes in grown.items():
             nodes.sort(key=lambda n: (n.worst, -n.score))
             live.extend(nodes[:WIDTH])
-    return [sum(w < k for w in best) / len(best) for k in range(1, max_k + 1)]
+    return {
+        f"pathway_accuracy{suffix}": _curve(column, max_k)
+        for suffix, column in best.items()
+    }

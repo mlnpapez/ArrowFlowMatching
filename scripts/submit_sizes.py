@@ -143,10 +143,18 @@ EVAL_WALLTIME = "23:00:00"
 
 #: The (decoder, ranking) protocols an eval sweep covers.  Sampling is scored
 #: under both ranking rules from the same generator, which is what separates "how
-#: candidates are made" from "how they are ordered".  Beam is reported under score
-#: ranking only: it searches *for* the highest-scoring candidates, so ranking the
-#: result by frequency instead would measure nothing the search did not already do.
-PROTOCOLS = (("beam", "score"), ("sample", "score"), ("sample", "frequency"))
+#: candidates are made" from "how they are ordered".  Beam is never scored by
+#: frequency: it searches *for* the highest-scoring candidates, so ranking the
+#: result by how often they arrived would measure nothing the search did not
+#: already do.  It is scored by ``marginal`` as well as by ``score``, which
+#: re-orders the very same beam by the summed length-penalised probability of
+#: every trajectory that reached each product instead of by the best single one.
+PROTOCOLS = (
+    ("beam", "score"),
+    ("sample", "score"),
+    ("sample", "frequency"),
+    ("beam", "marginal"),
+)
 SAMPLING_ONLY = {"flower", "flower_discrete"}
 #: Models with no per-candidate score, which can only ever rank by frequency.
 FREQUENCY_ONLY = {"flower"}
@@ -251,7 +259,7 @@ def _decode_jobs(jobs: list[tuple[str, str]], eval_only: bool) -> list[tuple[str
         for model, size in jobs
         for decode, ranking in PROTOCOLS
         if not (decode == "beam" and model in SAMPLING_ONLY)
-        and not (ranking == "score" and model in FREQUENCY_ONLY)
+        and not (ranking != "frequency" and model in FREQUENCY_ONLY)
     ]
 
 

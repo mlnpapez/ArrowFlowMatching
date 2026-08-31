@@ -31,16 +31,29 @@ RUNS_DIR = Path("outputs/runs")
 #: frequency, everything else by score -- so no single label could describe it
 #: honestly.  Fixing one regime instead means FlowER is simply absent from the two
 #: it cannot fill, which is the same structural gap the comparison figure shows.
-PROTOCOL = sys.argv[1] if len(sys.argv) > 1 else "sample_frequency"
+#: A regime may additionally name the ground truth it is scored against by ending
+#: in ``_branch``: the same run, read against every product the split records for
+#: a step's reactant rather than against the one that step happens to record.  The
+#: two share a metrics file, so only the key suffix changes.
+REGIME = sys.argv[1] if len(sys.argv) > 1 else "sample_frequency"
+SUFFIX = "_branch" if REGIME.endswith("_branch") else ""
+PROTOCOL = REGIME[: len(REGIME) - len(SUFFIX)] if SUFFIX else REGIME
 
 #: Human-readable regime names, keyed by protocol.
 REGIMES = {
     "beam_score": "Beam search, ranked by score",
+    "beam_marginal": "Beam search, ranked by marginal probability",
     "sample_score": "Sampling, ranked by score",
     "sample_frequency": "Sampling, ranked by frequency",
 }
 
-OUTPUT_FILE = Path(f"outputs/params_vs_metrics_{PROTOCOL}")
+#: How the ground truth is described in the title, keyed by suffix.
+GROUND_TRUTH = {
+    "": "recorded product",
+    "_branch": "any product the split records for the reactant",
+}
+
+OUTPUT_FILE = Path(f"outputs/params_vs_metrics_{REGIME}")
 
 #: Panel that declares and collects the shared legend.  The style and the entries
 #: must name the same panel, or the entries land on a different axis.
@@ -66,10 +79,24 @@ PANELS = [
     ("composite", False, "h) Overall Score", "Composite", "ymax=1.02"),
 ]
 
+#: The Top-1 ceiling belonging to each top-k panel: the highest a deterministic
+#: decoder can score there under the recorded-product reading.  Drawn as a dashed
+#: rule, because a scaling curve that flattens *at* its ceiling and one that
+#: flattens below it say opposite things about whether capacity is the limit.
+CEILINGS = {
+    "step_accuracy": "step_ceiling",
+    "pathway_accuracy": "pathway_ceiling",
+    "forced_pathway_accuracy": "forced_pathway_ceiling",
+}
+
 #: Everything a run must carry to be plottable.  Runs evaluated before a metric
 #: was added to utils.compute_metrics lack the newer keys, so they are skipped
 #: until ``submit_sizes.py <model> --eval-only`` rewrites their metrics file.
-REQUIRED = ["num_params", *(key for key, *_ in PANELS if key != "composite")]
+REQUIRED = [
+    "num_params",
+    *(f"{key}{SUFFIX}" for key, is_list, *_ in PANELS if key != "composite" and is_list),
+    *(key for key, is_list, *_ in PANELS if key != "composite" and not is_list),
+]
 
 
 def load_series(runs_dir: Path) -> Dict[str, List[dict]]:
@@ -101,10 +128,33 @@ def load_series(runs_dir: Path) -> Dict[str, List[dict]]:
 
 
 def _value(metrics: dict, key: str, is_list: bool) -> float:
-    """Top-1 entry of a top-k list, the composite score, or the scalar metric."""
+    """Top-1 entry of a top-k list, the composite score, or the scalar metric.
+
+    The ground-truth suffix applies to the accuracy curves and, through them, to
+    the composite score; validity and conservation are properties of a molecule
+    and carry no suffix.
+    """
     if key == "composite":
-        return composite_score(metrics)
-    return metrics[key][0] if is_list else metrics[key]
+        return composite_score(metrics, SUFFIX)
+    return metrics[f"{key}{SUFFIX}"][0] if is_list else metrics[key]
+
+
+def _ceiling(series: Dict[str, List[dict]], key: str) -> float | None:
+    """The Top-1 ceiling of a panel, or None where it has none.
+
+    The ceiling is a property of the split, so every run records the same value
+    and the first that carries it answers for the whole panel.  Under the
+    branch-aware reading a deterministic decoder can satisfy every recorded
+    continuation at once, which puts the ceiling at 1.
+    """
+    if key not in CEILINGS:
+        return None
+    if SUFFIX:
+        return 1.0
+    return next(
+        (run[CEILINGS[key]] for runs in series.values() for run in runs if CEILINGS[key] in run),
+        None,
+    )
 
 
 def build_figure(series: Dict[str, dict], output_file: Path) -> None:
@@ -145,6 +195,21 @@ def build_figure(series: Dict[str, dict], output_file: Path) -> None:
                       "legend to name=scalinglegend") if panel_idx == LEGEND_PANEL else ""
             extra = f", {axis_opts}" if axis_opts else ""
             pic.append(NoEscape(rf"\nextgroupplot[title={{{title}}}, ylabel={{{ylabel}}}{extra}{legend}]"))
+            # Drawn first, so no model's markers are hidden under it, and spanning
+            # the plotted parameter range rather than a fixed domain, since the
+            # x axis is logarithmic and auto-scaled to the runs that finished.
+            ceiling = _ceiling(series, key)
+            if ceiling is not None:
+                span = [m["num_params"] / 1e6 for runs in series.values() for m in runs]
+                pic.append(NoEscape(
+                    r"\addplot [black, densely dashed, line width=0.9pt, forget plot] "
+                    rf"coordinates {{({min(span):.4f},{ceiling:.4f}) "
+                    rf"({max(span):.4f},{ceiling:.4f})}};"
+                ))
+                pic.append(NoEscape(
+                    rf"\node[anchor=south east, font=\tiny, inner sep=1.5pt] "
+                    rf"at (axis cs:{max(span):.4f},{ceiling:.4f}) {{ceiling {ceiling:.4f}}};"
+                ))
             for model, runs in series.items():
                 ci = MODELS.index(model)
                 coords = " ".join(
@@ -162,8 +227,9 @@ def build_figure(series: Dict[str, dict], output_file: Path) -> None:
                     pic.append(NoEscape(rf"\addlegendentry{{{label}}}"))
         pic.append(NoEscape(r"\end{groupplot}"))
         pic.append(NoEscape(
-            rf"\node[anchor=south, yshift=1.3cm, font=\large\bfseries] "
-            rf"at (sg c2r1.north east) {{Regime: {REGIMES[PROTOCOL]}}};"
+            rf"\node[anchor=south, yshift=1.3cm, font=\large\bfseries, align=center] "
+            rf"at (sg c2r1.north east) {{Regime: {REGIMES[PROTOCOL]}\\"
+            rf"\normalsize Scored against the {GROUND_TRUTH[SUFFIX]}}};"
         ))
         pic.append(NoEscape(
             rf"\node[anchor=north, yshift=-1.0cm] at (sg c2r2.south east) "

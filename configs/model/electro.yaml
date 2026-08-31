@@ -38,6 +38,9 @@ train_filter: false
 # while `sum`-marginalizing over paths degrades under the penalty (short-path exp
 # scores dominate).  Best setting: max aggregate, length_penalty 1.0.
 length_penalty: 1.0
+# ...and because that correction is already applied to what this model reports,
+# the shared "marginal" ranking rule must not apply a second one on top of it.
+rank_length_penalty: 0.0
 # Loss weights: the action heads are the primary predictor; the continuation head
 # is weighted 1.0 (paper factorizes p^cont per graph).  Lone-pair localization is
 # reconstructed deterministically from the fixed-parity path (chem.electro_path_to_

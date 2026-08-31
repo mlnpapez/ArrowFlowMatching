@@ -44,7 +44,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from chem import ELEM_LIST, product_mapped_smiles_from_be
-from models.base import BaseMechModel
+from models.base import BaseMechModel, Score
 from models.flower import _SAMPLE_BUDGET, RelAttentionLayer, timestep_embedding
 from models.recon import MappedCandidates, reconstruct
 
@@ -376,7 +376,7 @@ class DiscreteFlowER(MappedCandidates, BaseMechModel):
         return torch.diagonal_scatter(bond, lone_logits.argmax(1), dim1=-2, dim2=-1)
 
     @torch.no_grad()
-    def mapped_candidates(self, batch: dict, num_samples: int) -> list[list[tuple[str, float]]]:
+    def mapped_candidates(self, batch: dict, num_samples: int) -> list[list[tuple[str, Score]]]:
         """Run independent chains and reconstruct one mapped product per chain.
 
         Each chain starts at the reactant matrix and takes ``flow_steps`` Euler
@@ -396,8 +396,11 @@ class DiscreteFlowER(MappedCandidates, BaseMechModel):
 
         Returns
         -------
-        list of list of (str, float)
-            Per step, ``num_samples`` ``(mapped_smiles_or_empty, log_prob)`` pairs.
+        list of list of (str, Score)
+            Per step, ``num_samples`` ``(mapped_smiles_or_empty, score)`` pairs.
+            The endpoint log-probability sums one factor per matrix entry, and
+            every candidate of a step sums the same ones, so the length a
+            length-penalised ranking would read is constant here.
         """
         source, node_mask, pair_mask, off_mask = self._integer_matrices(batch)
         lengths = batch["lengths"]
@@ -409,7 +412,7 @@ class DiscreteFlowER(MappedCandidates, BaseMechModel):
         # sized so the encoder's (B*group, N, N, .) pairwise tensors stay bounded.
         group = max(1, min(num_samples, _SAMPLE_BUDGET // (b * n * n)))
         matrices: list[list] = [[] for _ in range(b)]
-        scores: list[list[float]] = [[] for _ in range(b)]
+        scores: list[list[Score]] = [[] for _ in range(b)]
         done = 0
         while done < num_samples:
             cur = min(group, num_samples - done)
@@ -445,7 +448,7 @@ class DiscreteFlowER(MappedCandidates, BaseMechModel):
                 size = sizes[s]
                 for r in range(cur):
                     matrices[s].append(xg[s * cur + r, :size, :size])
-                    scores[s].append(float(sg[s * cur + r]))
+                    scores[s].append(Score(float(sg[s * cur + r]), size * (size + 1) // 2))
             done += cur
 
         return reconstruct(batch["reactant_mols"], matrices, scores, product_mapped_smiles_from_be)

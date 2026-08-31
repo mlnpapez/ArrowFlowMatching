@@ -29,6 +29,7 @@ from utils import (
     SELECTIONS,
     build_pathways,
     ignore_warnings,
+    pathway_ceiling,
     rollout_accuracy,
     set_seed,
 )
@@ -90,7 +91,8 @@ def main(cfg: DictConfig) -> None:
     pathways = build_pathways(steps, cfg.rollout_pathways, cfg.seed)
     model.eval().to("cuda")
     with torch.autocast("cuda", dtype=torch.bfloat16):
-        metrics["pathway_accuracy"] = rollout_accuracy(model, dm.collate_eval, pathways)
+        metrics.update(rollout_accuracy(model, dm.collate_eval, pathways))
+    metrics["pathway_ceiling"] = pathway_ceiling(pathways)
     print(f"Rolled out {len(pathways)} pathways")
 
     out_dir = Path(cfg.outputs_dir) / "runs" / cfg.model_name
@@ -102,11 +104,22 @@ def main(cfg: DictConfig) -> None:
         json.dump(metrics, f, indent=2)
 
     print(f"\n=== {cfg.model_name} ({cfg.model.decode} / {cfg.model.ranking}) ===")
-    print(f"Top-1  step accuracy:    {metrics['step_accuracy'][0]:.4f}")
+    # Each accuracy is printed under both readings of the ground truth, next to
+    # the ceiling the recorded-product reading carries: the dataset answers one
+    # reactant with several products, and a deterministic decoder can satisfy only
+    # one of them, so a Top-1 number is only legible against its own ceiling.
+    print(f"{'':<26}{'recorded':>10}{'branch':>10}{'ceiling':>10}")
+    for label, key, ceiling in (
+        ("Top-1  step accuracy", "step_accuracy", "step_ceiling"),
+        ("Top-1  pathway (forced)", "forced_pathway_accuracy", "forced_pathway_ceiling"),
+        ("Top-1  pathway (rollout)", "pathway_accuracy", "pathway_ceiling"),
+    ):
+        print(
+            f"{label:<26}{metrics[key][0]:>10.4f}{metrics[f'{key}_branch'][0]:>10.4f}"
+            f"{metrics[ceiling]:>10.4f}"
+        )
     print(f"Top-10 step accuracy:    {metrics['step_accuracy'][-1]:.4f}")
-    print(f"Top-1  pathway (forced): {metrics['forced_pathway_accuracy'][0]:.4f}")
     print(f"Top-10 pathway (forced): {metrics['forced_pathway_accuracy'][-1]:.4f}")
-    print(f"Top-1  pathway (rollout): {metrics['pathway_accuracy'][0]:.4f}")
     print(f"Top-10 pathway (rollout): {metrics['pathway_accuracy'][-1]:.4f}")
     print(f"{'':<10}" + "".join(f"{a + '/' + s:>16}" for s in SELECTIONS for a in AGGREGATIONS))
     for metric in METRICS:

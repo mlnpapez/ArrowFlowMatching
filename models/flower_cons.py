@@ -51,7 +51,7 @@ from torch import nn
 
 from chem import ELEM_LIST, electron_arrows, extract_changes, product_mapped_smiles_from_be
 from utils import composition
-from models.base import BaseMechModel
+from models.base import BaseMechModel, Score
 from models.flower import _SAMPLE_BUDGET, RelAttentionLayer, timestep_embedding
 from models.flower_discrete import (
     NUM_BOND_CODES,
@@ -924,9 +924,12 @@ class ConstrainedFlowER(MappedCandidates, BaseMechModel):
 
         Returns
         -------
-        state, score : torch.Tensor
-            ``(B * width, N, N)`` endpoint matrices and their trajectory
-            log-probabilities.
+        state, score, step : torch.Tensor
+            ``(B * width, N, N)`` endpoint matrices, their trajectory
+            log-probabilities, and how many moves each trajectory took.  The move
+            count is what a length-penalised ranking reads: a short trajectory
+            sums fewer negative terms than a long one and outranks it for no
+            reason beyond being short.
         """
         advance = DECODERS[self.hparams.decode]
         rows = atom_ids.shape[0] * width
@@ -966,10 +969,10 @@ class ConstrainedFlowER(MappedCandidates, BaseMechModel):
                 break
         # Only a slot that stopped from a state it was allowed to stop in emits
         # that state; every other slot emits the last state at which it was.
-        return torch.where((done & real)[:, None, None], state, settled), score
+        return torch.where((done & real)[:, None, None], state, settled), score, step
 
     @torch.no_grad()
-    def mapped_candidates(self, batch: dict, num_samples: int) -> list[list[tuple[str, float]]]:
+    def mapped_candidates(self, batch: dict, num_samples: int) -> list[list[tuple[str, Score]]]:
         """Reconstruct one mapped product per rolled-out move sequence.
 
         A candidate's score is the exact log-probability of its trajectory, which
@@ -985,7 +988,7 @@ class ConstrainedFlowER(MappedCandidates, BaseMechModel):
 
         Returns
         -------
-        list of list of (str, float)
+        list of list of (str, Score)
             Per step, ``num_samples`` ``(mapped_smiles_or_empty, score)`` pairs.
         """
         source = self._source(batch)
@@ -995,18 +998,24 @@ class ConstrainedFlowER(MappedCandidates, BaseMechModel):
         # at once, so molecules are processed in groups small enough to bound it.
         chunk = max(1, _SAMPLE_BUDGET // (num_samples * n * n))
         matrices: list[list[np.ndarray]] = []
-        scores: list[list[float]] = []
+        scores: list[list[Score]] = []
         for start in range(0, b, chunk):
             stop = min(start + chunk, b)
-            state, score = self._rollout(
+            state, score, moves = self._rollout(
                 batch["atom_ids"][start:stop], lengths[start:stop], source[start:stop], num_samples
             )
-            grid, values = state.cpu().numpy(), score.float().cpu().numpy()
+            grid = state.cpu().numpy()
+            values = score.float().cpu().numpy()
+            taken = moves.long().cpu().numpy()
             for row in range(stop - start):
                 size = int(lengths[start + row].item())
                 block = slice(row * num_samples, (row + 1) * num_samples)
                 matrices.append([m[:size, :size] for m in grid[block]])
-                scores.append(values[block].tolist())
+                # A trajectory of no moves still made one decision -- to stop at
+                # once -- so the penalised length never reaches zero.
+                scores.append(
+                    [Score(float(v), int(t) + 1) for v, t in zip(values[block], taken[block])]
+                )
         return _emit(
             batch["reactant_mols"],
             source.cpu().numpy(),
@@ -1056,7 +1065,7 @@ def _emit(mols, reactant, lengths, candidates):
     rebuilt = reconstruct(
         [mols[i] for i in broken],
         [[reactant[i, :size, :size]] for i, size in zip(broken, sizes)],
-        [[0.0] for _ in broken],
+        [[Score(0.0, 1)] for _ in broken],
         product_mapped_smiles_from_be,
     )
     for i, group in zip(broken, rebuilt):

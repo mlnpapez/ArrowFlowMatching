@@ -20,7 +20,7 @@ from concurrent.futures import ProcessPoolExecutor
 import numpy as np
 
 from chem import canonical_match_smiles
-from models.base import StepResult, make_step_result
+from models.base import Score, StepResult, make_step_result, rank_candidates
 
 _POOL: ProcessPoolExecutor | None = None
 
@@ -33,7 +33,7 @@ def _pool() -> ProcessPoolExecutor:
     return _POOL
 
 
-def _reconstruct_molecule(args: tuple) -> list[tuple[str, float]]:
+def _reconstruct_molecule(args: tuple) -> list[tuple[str, Score]]:
     """Reconstruct every candidate matrix for one molecule, memoizing duplicates.
 
     Parameters
@@ -43,12 +43,12 @@ def _reconstruct_molecule(args: tuple) -> list[tuple[str, float]]:
 
     Returns
     -------
-    list of (str, float)
+    list of (str, Score)
         Per-candidate ``(smiles, score)`` pairs.
     """
     mol, matrices, scores, builder = args
     cache: dict[bytes, str] = {}
-    out: list[tuple[str, float]] = []
+    out: list[tuple[str, Score]] = []
     for matrix, score in zip(matrices, scores):
         key = matrix.tobytes()
         smiles = cache.get(key)
@@ -62,9 +62,9 @@ def _reconstruct_molecule(args: tuple) -> list[tuple[str, float]]:
 def reconstruct(
     mols: list,
     matrices: list[list[np.ndarray]],
-    scores: list[list[float]],
+    scores: list[list[Score]],
     builder: Callable[..., str],
-) -> list[list[tuple[str, float]]]:
+) -> list[list[tuple[str, Score]]]:
     """Reconstruct ranked ``(smiles, score)`` candidates for a batch of molecules.
 
     Parameters
@@ -73,14 +73,16 @@ def reconstruct(
         Per-molecule RDKit template (reactant) molecules.
     matrices : list of list of np.ndarray
         ``matrices[i]`` are the candidate product BE matrices for molecule ``i``.
-    scores : list of list of float
-        ``scores[i]`` are the matching candidate scores.
+    scores : list of list of Score
+        ``scores[i]`` are the matching candidate scores.  They are carried through
+        untouched, so what a decoder reports about a candidate is whatever the
+        ranking rule later reads.
     builder : Callable
         Top-level ``(mol, matrix) -> str`` reconstruction function.
 
     Returns
     -------
-    list of list of (str, float)
+    list of list of (str, Score)
         Per molecule, the ``(smiles, score)`` candidates (``""`` if invalid).
     """
     tasks = list(zip(mols, matrices, scores, [builder] * len(mols)))
@@ -120,25 +122,23 @@ def canonicalize(groups: list[list[str]]) -> list[list[str]]:
     return list(_pool().map(_canonicalize_group, groups, chunksize=8))
 
 
-#: How duplicate candidates combine.  ``"frequency"`` counts arrivals, so each
-#: occurrence contributes 1.0 and the model's own score is ignored; ``"score"``
-#: keeps the best score the model gave the candidate.  Summing the scores instead
-#: of counting would be a frequency count only where every score is 1.0.
-_MERGE: dict[str, Callable[[float, float], float]] = {"frequency": operator.add, "score": max}
-_WEIGHT: dict[str, Callable[[float], float]] = {"frequency": lambda _: 1.0, "score": lambda s: s}
-
-
 def rank_samples(
-    candidates: list[list[tuple[str, float]]], aggregate: str, budget: int
+    candidates: list[list[tuple[str, Score]]],
+    aggregate: str,
+    length_penalty: float,
+    budget: int,
 ) -> list[StepResult]:
     """Canonicalise a sampler's per-step candidates and rank them.
 
     Parameters
     ----------
-    candidates : list of list of (str, float)
+    candidates : list of list of (str, Score)
         Per step, the ``(mapped_smiles_or_empty, score)`` pairs one per sample.
     aggregate : str
-        A key of :data:`_MERGE`, how duplicate candidates combine.
+        A key of :data:`models.base._MERGE`, how the trajectories of one product
+        combine.
+    length_penalty : float
+        ``alpha`` of :func:`models.base._penalised`.
     budget : int
         Candidate budget to pad short attempt lists up to; see
         :func:`models.base.make_step_result`.
@@ -153,6 +153,7 @@ def rank_samples(
         make_step_result(
             [(name, score) for name, (_, score) in zip(names, group)],
             aggregate=aggregate,
+            length_penalty=length_penalty,
             budget=budget,
         )
         for names, group in zip(canon, candidates)
@@ -224,8 +225,8 @@ class MappedCandidates:
 
     def mapped_candidates(
         self, batch: dict, num_samples: int
-    ) -> list[list[tuple[str, float]]]:
-        """Generate per-step ``(mapped_smiles_or_empty, score)`` candidates.
+    ) -> list[list[tuple[str, Score]]]:
+        """Generate per-step ``(mapped_smiles_or_empty, Score)`` candidates.
 
         Parameters
         ----------
@@ -236,7 +237,7 @@ class MappedCandidates:
 
         Returns
         -------
-        list of list of (str, float)
+        list of list of (str, Score)
             One candidate list per step, in generation order.
         """
         raise NotImplementedError
@@ -244,16 +245,23 @@ class MappedCandidates:
     def predict(self, batch: dict, num_samples: int) -> list[StepResult]:
         """Ranked map-free product predictions, one result per step."""
         return rank_samples(
-            self.mapped_candidates(batch, num_samples), self.aggregate, budget=num_samples
+            self.mapped_candidates(batch, num_samples),
+            self.aggregate,
+            self.hparams.rank_length_penalty,
+            budget=num_samples,
         )
 
     def predict_mapped(self, batch: dict, num_samples: int) -> list[list[tuple[str, float]]]:
         """Ranked atom-mapped product predictions, for recursive pathway rollout."""
-        return rank_mapped(self.mapped_candidates(batch, num_samples), self.aggregate)
+        return rank_mapped(
+            self.mapped_candidates(batch, num_samples),
+            self.aggregate,
+            self.hparams.rank_length_penalty,
+        )
 
 
 def rank_mapped(
-    candidates: list[list[tuple[str, float]]], aggregate: str
+    candidates: list[list[tuple[str, Score]]], aggregate: str, length_penalty: float
 ) -> list[list[tuple[str, float]]]:
     """Rank the same candidates but keep them atom-mapped, for pathway generation.
 
@@ -263,27 +271,27 @@ def rank_mapped(
 
     Parameters
     ----------
-    candidates : list of list of (str, float)
+    candidates : list of list of (str, Score)
         Per step, the ``(mapped_smiles_or_empty, score)`` pairs one per sample.
     aggregate : str
-        A key of :data:`_MERGE`, how duplicate candidates combine.
+        A key of :data:`models.base._MERGE`, how the trajectories of one product
+        combine.
+    length_penalty : float
+        ``alpha`` of :func:`models.base._penalised`.
 
     Returns
     -------
     list of list of (str, float)
         Per step, the ranked ``(mapped_smiles, score)`` candidates.
     """
-    merge, weigh = _MERGE[aggregate], _WEIGHT[aggregate]
-    results: list[list[tuple[str, float]]] = []
-    for group in candidates:
-        best: dict[str, list] = {}
-        for mapped, score in group:
-            key = canonical_match_smiles(mapped) if mapped else ""
-            if not key:
-                continue
-            weight = weigh(score)
-            best[key] = ([merge(best[key][0], weight), mapped] if key in best
-                         else [weight, mapped])
-        ranked = sorted(best.values(), key=lambda v: v[0], reverse=True)
-        results.append([(mapped, score) for score, mapped in ranked])
-    return results
+    return [
+        rank_candidates(
+            [
+                (canonical_match_smiles(mapped) if mapped else "", mapped, score)
+                for mapped, score in group
+            ],
+            aggregate,
+            length_penalty,
+        )
+        for group in candidates
+    ]

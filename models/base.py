@@ -12,6 +12,7 @@ from __future__ import annotations
 import abc
 import math
 from dataclasses import dataclass
+from typing import NamedTuple
 
 import lightning.pytorch as pl
 import torch
@@ -22,6 +23,101 @@ from utils import StepEval, compute_metrics
 
 #: A ranked list of ``(product_smiles, score)`` candidates for one step.
 Prediction = list[tuple[str, float]]
+
+
+class Score(NamedTuple):
+    """What a decoder reports about one candidate it generated.
+
+    Attributes
+    ----------
+    logp : float
+        Log-probability the model assigns the trajectory -- or, for a one-shot
+        model, the joint assignment -- that produced this candidate.
+    length : int
+        How many per-decision log-probabilities were summed into ``logp``.  For a
+        sequential decoder that is the trajectory's length, which varies between
+        the candidates of one step; for an entrywise or one-shot model every
+        candidate of a step sums the same number of factors, so the value is
+        constant there and the length penalty below is exactly a no-op.
+    """
+
+    logp: float
+    length: int
+
+
+def _penalised(score: Score, alpha: float) -> float:
+    """Length-penalised log-probability, in Wu et al.'s GNMT form.
+
+    A trajectory's log-probability is a sum of one negative term per decision, so
+    a search that ranks by it prefers short trajectories for no reason beyond
+    their being short.  Dividing by ``((5 + L) / 6) ** alpha`` discounts that
+    growth; ``alpha = 0`` leaves the raw log-probability untouched, and the
+    normalisation is a no-op wherever a step's candidates share one length.
+    """
+    return score.logp / ((5.0 + score.length) / 6.0) ** alpha
+
+
+def _logsumexp(values: list[float]) -> float:
+    """Log of the summed exponentials, shifted by the largest term."""
+    top = max(values)
+    return top + math.log(sum(math.exp(value - top) for value in values))
+
+
+#: How the scores of the trajectories that produced one and the same product
+#: combine into that product's ranking statistic.
+#:
+#: ``"score"``
+#:     the best single trajectory, which is what a beam search returns;
+#: ``"frequency"``
+#:     how many trajectories arrived at it, which ignores the model's own scores
+#:     and is the only rule available to a decoder that computes none;
+#: ``"marginal"``
+#:     the log-sum-exp of their length-penalised scores.  A product is reachable
+#:     by many trajectories -- most visibly by the orderings of one and the same
+#:     multiset of moves -- and the probability the model puts on *the product* is
+#:     the sum over them, not the largest one.  Taking the max instead discards
+#:     the mass of every ordering but one, and systematically so: it discards more
+#:     from the products with more routes into them.
+_MERGE = {
+    "score": lambda scores, alpha: max(s.logp for s in scores),
+    "frequency": lambda scores, alpha: float(len(scores)),
+    "marginal": lambda scores, alpha: _logsumexp([_penalised(s, alpha) for s in scores]),
+}
+
+
+def rank_candidates(
+    items: list[tuple[str, str, Score]], aggregate: str, length_penalty: float
+) -> Prediction:
+    """Merge the candidates that are the same product and order them.
+
+    Parameters
+    ----------
+    items : list of (key, payload, Score)
+        One entry per generated candidate: the canonical form duplicates are
+        merged on, the form to report, and the decoder's score.  An empty key
+        marks a candidate that failed to parse, which is dropped.
+    aggregate : str
+        A key of :data:`_MERGE`.
+    length_penalty : float
+        ``alpha`` of :func:`_penalised`; read only by the ``"marginal"`` rule.
+
+    Returns
+    -------
+    Prediction
+        The distinct products, each with its merged score, best first.  Ties keep
+        generation order, so the ranking is deterministic.
+    """
+    grouped: dict[str, list[Score]] = {}
+    reported: dict[str, str] = {}
+    for key, payload, score in items:
+        if not key:
+            continue
+        grouped.setdefault(key, []).append(score)
+        reported.setdefault(key, payload)
+    merge = _MERGE[aggregate]
+    ranked = [(reported[key], merge(scores, length_penalty)) for key, scores in grouped.items()]
+    ranked.sort(key=lambda pair: pair[1], reverse=True)
+    return ranked
 
 
 @dataclass
@@ -44,17 +140,19 @@ class StepResult:
 
 
 def make_step_result(
-    candidates: list[tuple[str, float]], aggregate: str, budget: int
+    candidates: list[tuple[str, Score]], aggregate: str, length_penalty: float, budget: int
 ) -> StepResult:
     """Aggregate raw candidates into a StepResult.
 
     Parameters
     ----------
-    candidates : list of (str, float)
-        Raw per-attempt ``(smiles, score)`` pairs, ``""`` for unparseable ones.
+    candidates : list of (str, Score)
+        Raw per-attempt ``(canonical_smiles, score)`` pairs, ``""`` for
+        unparseable ones.
     aggregate : str
-        ``"score"`` to order candidates by the best score the model gave them, or
-        ``"frequency"`` to order them by how many times it produced them.
+        A key of :data:`_MERGE`, how the trajectories of one product combine.
+    length_penalty : float
+        ``alpha`` of :func:`_penalised`.
     budget : int
         The candidate budget every model is held to.  A decoder that returns fewer
         attempts than this has its ``attempts`` padded with failures, so validity
@@ -66,19 +164,9 @@ def make_step_result(
     StepResult
         Aggregated, ranked result over the attempts actually generated.
     """
-    # Frequency counts occurrences and ignores the model's scores entirely; it must
-    # not sum them, which would be a frequency count only in the special case where
-    # every candidate carries weight 1.0, and which for log-probabilities would rank
-    # a repeated candidate *below* a single one.
-    counting = aggregate == "frequency"
-    scores: dict[str, float] = {}
-    for smiles, score in ((s, sc) for s, sc in candidates if s):
-        weight = 1.0 if counting else score
-        if smiles in scores:
-            scores[smiles] = scores[smiles] + weight if counting else max(scores[smiles], weight)
-        else:
-            scores[smiles] = weight
-    ranked = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
+    ranked = rank_candidates(
+        [(smiles, smiles, score) for smiles, score in candidates], aggregate, length_penalty
+    )
     attempts = [s for s, _ in candidates]
     attempts.extend([""] * (budget - len(attempts)))
     return StepResult(ranked=ranked, attempts=attempts)
@@ -167,12 +255,15 @@ class BaseMechModel(pl.LightningModule, abc.ABC):
         map from noise to a bond-electron matrix, with no sequential factorisation
         to search over, so there is nothing for a beam to extend.
     ranking : str
-        How the generated candidates are ordered: ``"score"`` by the model's own
-        per-candidate score, ``"frequency"`` by how many times it produced each
-        one.  Independent of ``decode``, so generation and ordering can be varied
-        separately.  ``flower`` is frequency-only: every ODE draw leaves with
-        weight 1.0, so it has no per-candidate score to order by -- precisely the
-        deficiency ``flower_discrete`` was built to remove.
+        How the generated candidates are ordered; a key of :data:`_MERGE`.
+        Independent of ``decode``, so generation and ordering can be varied
+        separately.  ``flower`` is frequency-only: every ODE draw leaves
+        indistinguishable from every other, so it has no per-candidate score to
+        order by -- precisely the deficiency ``flower_discrete`` was built to
+        remove.
+    rank_length_penalty : float
+        ``alpha`` of :func:`_penalised`, the length correction the ``"marginal"``
+        rule applies before summing.  Read by that rule only.
     monitor : str
         Metric to monitor for early stopping and checkpointing.
     patience : int
@@ -203,6 +294,7 @@ class BaseMechModel(pl.LightningModule, abc.ABC):
         num_eval_samples: int = 10,
         decode: str = "beam",
         ranking: str = "score",
+        rank_length_penalty: float = 0.6,
         monitor: str = "val_loss",
         patience: int = 10,
         schedule: str = "cosine",
@@ -227,7 +319,10 @@ class BaseMechModel(pl.LightningModule, abc.ABC):
         ordered by the model's own estimate of them.  Under ``"frequency"`` every
         candidate enters weighted 1.0 and duplicates sum, so candidates are ordered
         by how often the model produced them -- the rule FlowER uses, and the only
-        one available to a model that scores no candidate individually.
+        one available to a model that scores no candidate individually.  Under
+        ``"marginal"`` duplicates are summed in probability rather than maximised
+        over, after each trajectory's log-probability is length-penalised: see
+        :data:`_MERGE`.
 
         Ranking is deliberately independent of :attr:`decode`.  Tying the two
         would confound *how candidates are generated* with *how they are ordered*,

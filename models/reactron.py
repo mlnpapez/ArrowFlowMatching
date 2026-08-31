@@ -21,7 +21,6 @@ are not consulted at decode time.
 from __future__ import annotations
 
 import heapq
-import math
 
 import numpy as np
 import torch
@@ -35,7 +34,7 @@ from chem import (
     apply_changes,
     product_mapped_smiles_from_be,
 )
-from models.base import BaseMechModel
+from models.base import BaseMechModel, Score
 from models.recon import MappedCandidates, reconstruct, select_hypotheses
 
 _DELTA_RANGE = 2  #: Bond-order changes span [-2, +2] -> 5 classes.
@@ -290,7 +289,7 @@ class Reactron(MappedCandidates, BaseMechModel):
         return bond_loss + lone_loss + self.aux_weight * (source_loss + sink_loss)
 
     @torch.no_grad()
-    def mapped_candidates(self, batch: dict, num_samples: int) -> list[list[tuple[str, float]]]:
+    def mapped_candidates(self, batch: dict, num_samples: int) -> list[list[tuple[str, Score]]]:
         """Decode discrete BE-matrix changes from the head distributions.
 
         Under ``decode="beam"`` the ``num_samples`` most probable redistributions
@@ -308,7 +307,7 @@ class Reactron(MappedCandidates, BaseMechModel):
 
         Returns
         -------
-        list of list of (str, float)
+        list of list of (str, Score)
             Per step, the ``(mapped_smiles_or_empty, score)`` candidates.
         """
         h, _ = self._encode(
@@ -333,7 +332,7 @@ class Reactron(MappedCandidates, BaseMechModel):
         # near-certain no-change cells at random and wrecked validity/conservation.
         decode = self._sample_changes if self.hparams.decode == "sample" else self._topk_changes
         matrices = []
-        cand_scores = []
+        cand_scores: list[list[Score]] = []
         for bi in range(b):
             size = sizes[bi]
             bond_logits = self._bond_logits(h[bi : bi + 1, :size], dist[bi : bi + 1, :size, :size])
@@ -341,7 +340,13 @@ class Reactron(MappedCandidates, BaseMechModel):
             lone_prob = torch.softmax(lone_logits[bi, :size], dim=-1).cpu().numpy()
             decoded = decode(bond_prob, lone_prob, size, num_samples)
             matrices.append([apply_changes(reactant_be[bi], changes) for changes, _ in decoded])
-            cand_scores.append([score for _, score in decoded])
+            # The joint log-probability sums one factor per decoded cell -- the
+            # upper-triangular bond pairs plus the lone-pair vector -- and every
+            # candidate of a step sums the same cells, so the length a
+            # length-penalised ranking reads is constant within a step.
+            cand_scores.append(
+                [Score(score, size * (size + 1) // 2) for _, score in decoded]
+            )
         return reconstruct(reactant_mols, matrices, cand_scores, product_mapped_smiles_from_be)
 
     @staticmethod
@@ -942,7 +947,7 @@ class ReactronFaithful(MappedCandidates, BaseMechModel):
     # ------------------------------------------------------------------
 
     @torch.no_grad()
-    def mapped_candidates(self, batch: dict, num_samples: int) -> list[list[tuple[str, float]]]:
+    def mapped_candidates(self, batch: dict, num_samples: int) -> list[list[tuple[str, Score]]]:
         """Roll out arrows from the reactant over the ``k**2 + 1`` arrow classes.
 
         Each hypothesis carries its own running BE matrix; at every roll-out step
@@ -962,7 +967,7 @@ class ReactronFaithful(MappedCandidates, BaseMechModel):
 
         Returns
         -------
-        list of list of (str, float)
+        list of list of (str, Score)
             Per step, the ``(mapped_smiles_or_empty, score)`` candidates.
         """
         lengths = batch["lengths"]
@@ -989,18 +994,20 @@ class ReactronFaithful(MappedCandidates, BaseMechModel):
         atom_index = batch["atom_index"][bi : bi + 1]
         atom_scalars = batch["atom_scalars"][bi : bi + 1]
         mask1 = node_mask[bi : bi + 1]
-        # (running BE, log-prob).  Beam search grows one root into the ``beam`` best
-        # continuations; sampling runs ``beam`` independent chains that never compete.
+        # ((running BE, arrows drawn so far), log-prob).  The arrow count rides
+        # along because it is the trajectory's length, which a length-penalised
+        # ranking has to divide by; beam search grows one root into the ``beam``
+        # best continuations, sampling runs ``beam`` chains that never compete.
         sampling = self.hparams.decode == "sample"
         roots = beam if sampling else 1
-        beams = [(rbe.copy(), 0.0) for _ in range(roots)]
+        beams = [((rbe.copy(), 0), 0.0) for _ in range(roots)]
         finished: list[tuple] = []
         for _ in range(self.max_arrows):
             if not beams:
                 break
             m = len(beams)
             bos = torch.zeros(m, n, n, device=device)
-            for li, (be, _) in enumerate(beams):
+            for li, ((be, _), _) in enumerate(beams):
                 blk = be.copy()
                 np.fill_diagonal(blk, 0.0)
                 bos[li, :n_real, :n_real] = torch.as_tensor(blk, dtype=torch.float, device=device)
@@ -1019,8 +1026,10 @@ class ReactronFaithful(MappedCandidates, BaseMechModel):
             src_pairs = vidx.gather(1, src_pool.unsqueeze(-1).expand(m, k, 2)).cpu().numpy()
             sink_pairs = vidx.gather(1, sink_pool.unsqueeze(-1).expand(m, k, 2)).cpu().numpy()
             per_live: list[list[tuple]] = []
-            for li, (be, lp) in enumerate(beams):
-                options = [(lp + float(logp[li, k * k]), be, True)]                # null = stop
+            for li, ((be, arrows), lp) in enumerate(beams):
+                # Stopping is itself a decision the score pays for, so a stopped
+                # trajectory is one step longer than the arrows it drew.
+                options = [(lp + float(logp[li, k * k]), (be, arrows + 1), True)]   # null = stop
                 # Beam search needs only its own width in continuations; a sampling
                 # chain draws from the whole arrow distribution, so it keeps them all.
                 width = k * k if sampling else min(beam, k * k)
@@ -1030,21 +1039,26 @@ class ReactronFaithful(MappedCandidates, BaseMechModel):
                     if value > 0.5 * _NEG:
                         arrow = (*src_pairs[li, flat // k], *sink_pairs[li, flat % k])
                         if max(arrow) < n_real:
-                            options.append((lp + float(value), apply_arrow(be, arrow), False))
+                            options.append(
+                                (lp + float(value), (apply_arrow(be, arrow), arrows + 1), False)
+                            )
                 per_live.append(options)
             survivors = select_hypotheses(per_live, beams, beam, sampling)
             beams = []
-            for be, score, stop in survivors:
-                if stop:
-                    finished.append((be, score))
-                else:
-                    beams.append((be, score))
+            for payload, score, stop in survivors:
+                (finished if stop else beams).append((payload, score))
             finished = sorted(finished, key=lambda c: c[1], reverse=True)[:beam]
-        finished.extend([(be, score) for be, score in beams])
+        finished.extend(beams)
         return self._decode(finished, rbe, beam)
 
     def _decode(self, finished, rbe, beam):
-        """Rank finished hypotheses' BE matrices into (matrices, scores)."""
-        pairs = sorted(finished, key=lambda c: c[1], reverse=True)[:beam] or [(rbe.copy(), 0.0)]
-        top = max(s for _, s in pairs)
-        return [be for be, _ in pairs], [math.exp(s - top) for _, s in pairs]
+        """Rank finished hypotheses' BE matrices into ``(matrices, Scores)``."""
+        pairs = sorted(finished, key=lambda c: c[1], reverse=True)[:beam] or [((rbe.copy(), 1), 0.0)]
+        # Shifted to put the best candidate of a step at 0.  The shift is common to
+        # the step, so it changes no ordering; it keeps the log-probabilities of
+        # steps with very different arrow counts on a comparable scale.
+        top = max(score for _, score in pairs)
+        return (
+            [be for (be, _), _ in pairs],
+            [Score(score - top, arrows) for (_, arrows), score in pairs],
+        )

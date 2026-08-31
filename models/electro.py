@@ -26,8 +26,6 @@ https://github.com/john-bradshaw/electro
 
 from __future__ import annotations
 
-import math
-
 import torch
 from torch import nn
 
@@ -39,7 +37,7 @@ from chem import (
     electro_path_to_changes,
     product_mapped_smiles_from_be,
 )
-from models.base import BaseMechModel
+from models.base import BaseMechModel, Score
 from models.recon import MappedCandidates, reconstruct, select_hypotheses
 
 STOP = -1  #: Sentinel appended to every target path to mark termination.
@@ -406,7 +404,7 @@ class Electro(MappedCandidates, BaseMechModel):
     # ------------------------------------------------------------------
 
     @torch.no_grad()
-    def mapped_candidates(self, batch: dict, num_samples: int) -> list[list[tuple[str, float]]]:
+    def mapped_candidates(self, batch: dict, num_samples: int) -> list[list[tuple[str, Score]]]:
         """Search or sample electron paths, re-encoding ``M_t`` at every step.
 
         Each hypothesis carries its own partial path; at every step the
@@ -427,7 +425,7 @@ class Electro(MappedCandidates, BaseMechModel):
 
         Returns
         -------
-        list of list of (str, float)
+        list of list of (str, Score)
             Per step, the ``(mapped_smiles_or_empty, score)`` candidates.
         """
         lengths = batch["lengths"]
@@ -553,7 +551,7 @@ class Electro(MappedCandidates, BaseMechModel):
         return True
 
     def _decode_paths(self, paths, rbe, beam):
-        """Turn ranked ``(path, score)`` beams into candidate matrices and scores.
+        """Turn ranked ``(path, score)`` beams into candidate matrices and Scores.
 
         The product is reconstructed deterministically from the fixed-parity path
         (:func:`chem.electro_path_to_changes`): each edge's remove/add follows its
@@ -561,13 +559,23 @@ class Electro(MappedCandidates, BaseMechModel):
         follow from electron conservation.  This is faithful to the reference,
         which likewise reconstructs by replaying the typed remove/add actions.
         """
-        matrices, norm = [], []
+        matrices, scores = [], []
         for path, score in paths[:beam]:
             changes = electro_path_to_changes(path, rbe) if len(path) >= 2 else Changes()
             matrices.append(apply_changes(rbe, changes))
-            norm.append(score / (len(path) + 1) ** self.length_penalty)
+            # This model normalises its own scores, with an exponent tuned for its
+            # own path lengths (see configs/model/electro.yaml), so what it reports
+            # is already length-corrected and the shared ranking rule leaves it
+            # alone -- ``rank_length_penalty`` is 0 in that config.  The length is
+            # reported all the same, since it is what the correction used.
+            scores.append(
+                Score(score / (len(path) + 1) ** self.length_penalty, len(path) + 1)
+            )
         if not matrices:
             matrices.append(rbe.copy())
-            norm.append(0.0)
-        top = max(norm)
-        return matrices, [math.exp(s - top) for s in norm]
+            scores.append(Score(0.0, 1))
+        # Shifted to put the best candidate of every step at 0, which leaves the
+        # ordering within a step untouched and keeps the numbers comparable across
+        # steps of very different path lengths.
+        top = max(score.logp for score in scores)
+        return matrices, [Score(score.logp - top, score.length) for score in scores]
