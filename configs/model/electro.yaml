@@ -40,6 +40,13 @@ train_filter: false
 length_penalty: 1.0
 # ...and because that correction is already applied to what this model reports,
 # the shared "marginal" ranking rule must not apply a second one on top of it.
+# Marginalizing still degrades this model badly even with the second penalty off
+# (base, Top-1: step -0.025, forced pathway -0.052, rollout -0.132), which is the
+# same degradation the sweep above found: dividing each path's log-probability by
+# its own length before summing compresses long and short paths together, so the
+# sum is dominated by how many near-identical short paths the beam happened to
+# hold rather than by the model's belief.  Reported all the same -- the marginal
+# column measures the rule, not this model.
 rank_length_penalty: 0.0
 # Loss weights: the action heads are the primary predictor; the continuation head
 # is weighted 1.0 (paper factorizes p^cont per graph).  Lone-pair localization is

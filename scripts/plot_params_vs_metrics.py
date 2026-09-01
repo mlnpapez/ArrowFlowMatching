@@ -15,7 +15,7 @@ from typing import Dict, List
 from pylatex import Document, NoEscape, TikZ
 
 from utils import composite_score
-from scripts.style import MODEL_COLORS, MODEL_MARKS, MODELS, SIZES
+from scripts.style import GAPS, MODEL_COLORS, MODEL_MARKS, MODELS, SIZES, full_legend
 
 RUNS_DIR = Path("outputs/runs")
 
@@ -58,6 +58,17 @@ OUTPUT_FILE = Path(f"outputs/params_vs_metrics_{REGIME}")
 #: Panel that declares and collects the shared legend.  The style and the entries
 #: must name the same panel, or the entries land on a different axis.
 LEGEND_PANEL = 0
+
+
+def _legend_label(model: str) -> str:
+    """Legend text for a model, flagging any regime it structurally cannot fill.
+
+    Named identically to the comparison figure's labels, minus the size suffix
+    that figure carries, so the two legends list the same models in the same
+    colours and a reader moving between them is not re-learning the key.
+    """
+    name = model.replace("_", r"\_")
+    return rf"{name} ({GAPS[model]})" if model in GAPS else name
 
 #: (metrics key, is-top-k-list, panel title, y-axis label, extra axis opts).  The
 #: validity/conservation metrics are fractions capped at 1, so their panels pin
@@ -195,6 +206,11 @@ def build_figure(series: Dict[str, dict], output_file: Path) -> None:
                       "legend to name=scalinglegend") if panel_idx == LEGEND_PANEL else ""
             extra = f", {axis_opts}" if axis_opts else ""
             pic.append(NoEscape(rf"\nextgroupplot[title={{{title}}}, ylabel={{{ylabel}}}{extra}{legend}]"))
+            # Declared before any data plot, and from the full model list rather
+            # than from the models this regime happens to have: see
+            # :func:`scripts.style.full_legend`.
+            if panel_idx == LEGEND_PANEL:
+                pic.append(NoEscape(full_legend(_legend_label)))
             # Drawn first, so no model's markers are hidden under it, and spanning
             # the plotted parameter range rather than a fixed domain, since the
             # x axis is logarithmic and auto-scaled to the runs that finished.
@@ -219,12 +235,6 @@ def build_figure(series: Dict[str, dict], output_file: Path) -> None:
                     rf"\addplot [color=modelcolor{ci}, only marks, mark={MODEL_MARKS[ci]}, "
                     rf"mark size=2.4pt] coordinates {{{coords}}};"
                 ))
-                # Entries must be emitted in the very panel that declares
-                # ``legend to name``; split across panels they attach to an axis
-                # with no named legend and render on top of its data instead.
-                if panel_idx == LEGEND_PANEL:
-                    label = model.replace("_", r"\_")
-                    pic.append(NoEscape(rf"\addlegendentry{{{label}}}"))
         pic.append(NoEscape(r"\end{groupplot}"))
         pic.append(NoEscape(
             rf"\node[anchor=south, yshift=1.3cm, font=\large\bfseries, align=center] "

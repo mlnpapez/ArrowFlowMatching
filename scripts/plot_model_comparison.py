@@ -43,7 +43,8 @@ from pylatex import Document, NoEscape, TikZ
 
 from utils import composite_score
 from scripts.style import (
-    COMPARISON_SIZE, MODEL_COLORS, MODEL_MARKS, MODEL_PATTERNS, MODELS,
+    COMPARISON_SIZE, GAPS, MODEL_COLORS, MODEL_MARKS, MODEL_PATTERNS, MODELS,
+    full_legend,
 )
 
 RUNS_DIR = Path("outputs/runs")
@@ -97,7 +98,12 @@ COLUMN_NOTES = [
      r"a length penalty, since a score that sums one negative term per decision "
      r"otherwise prefers short trajectories for no reason beyond their being "
      r"short. Generation, model and ground truth are unchanged: the whole "
-     r"difference from the first column is the ordering rule."),
+     r"difference from the first column is the ordering rule. That the sum is the "
+     r"right quantity does not make it the better ranking, and measured here it is "
+     r"not uniformly one: it pays where a decoder really does reach one product by "
+     r"many distinct routes --- an enumerated joint assignment, an unordered "
+     r"multiset of moves or arrows --- and costs where a beam instead holds near "
+     r"duplicates of one route, whose mass it then double-counts."),
     ("Beam, branch-aware ground truth",
      r"The predictions and the ordering of the first column, scored differently. "
      r"The dataset's ground truth is set-valued -- 20.2\% of test steps sit on a "
@@ -143,15 +149,15 @@ ROWS = [
     ("bars", "top1", "Fraction", r"Macro, $k=1$"),
     ("composite", "", "Composite", "Overall score"),
 ]
-#: Panel index carrying the shared model legend, derived from the layout rather
-#: than fixed: only a bar panel declares it, so a hard-coded index silently stops
-#: naming one when a column or a row is added and the legend disappears from the
-#: figure entirely.  The legend is built from the full model list rather than from
-#: whatever this panel happens to plot, so it stays complete no matter which
-#: protocol it rides on.
-LEGEND_PANEL = next(
-    i for i, (kind, *_) in enumerate(ROWS) if kind == "bars"
-) * len(PROTOCOLS)
+#: Panel index carrying the shared model legend.  It rides the first panel, which
+#: is a *curve* panel, so pgfplots draws each swatch the way that axis draws its
+#: plots -- a line with the model's marker on it.  On a bar panel the swatches
+#: come out as bar glyphs instead, which throws away the marker shape, and marker
+#: shape is the second identity channel here: at ten series colour alone cannot
+#: separate every pair.  Both panel builders can carry the legend, so this may
+#: name any panel; what it must not do is name one that plots a subset of the
+#: models, which is why the entries are declared from :data:`MODELS` instead.
+LEGEND_PANEL = 0
 
 
 def load_metrics(runs_dir: Path) -> Dict[str, Dict[str, dict]]:
@@ -195,14 +201,6 @@ def create_document() -> Document:
     return doc
 
 
-#: Why a model is missing from a protocol column, shown in the legend so an empty
-#: slot reads as a property of the model rather than as a run that failed.
-GAPS = {
-    "flower": "no beam, no score",
-    "flower_discrete": "no beam",
-}
-
-
 def _legend_label(model: str) -> str:
     """Legend text for a model, flagging any protocol it structurally cannot fill."""
     name = f"{model}_{SIZE}".replace("_", r"\_")
@@ -233,7 +231,8 @@ def _ceiling(metrics: Dict[str, dict], key: str, suffix: str) -> float | None:
 
 
 def add_curve_panel(
-    pic, metrics: Dict[str, dict], key: str, suffix: str, ylabel: str, title: str
+    pic, metrics: Dict[str, dict], key: str, suffix: str, ylabel: str, title: str,
+    legend: bool,
 ) -> None:
     """Append a groupplot panel with one Top-k curve per model.
 
@@ -251,20 +250,34 @@ def add_curve_panel(
         product the split records for the step's reactant.
     ylabel, title : str
         Axis label and panel title.
+    legend : bool
+        Whether this panel carries the shared model legend.
     """
     pic.append(NoEscape(
         rf"\nextgroupplot[xlabel={{Top-$k$}}, ylabel={{{ylabel}}}, title={{{title}}}, "
         r"xtick={1,2,...,10}, ymin=0, ymax=1.02, minor tick num=1, "
         r"xmajorgrids=true, ymajorgrids=true, xminorgrids=true, yminorgrids=true, "
-        r"grid style={dashed,opacity=0.3}, minor grid style={dotted,opacity=0.2}]"
+        r"grid style={dashed,opacity=0.3}, minor grid style={dotted,opacity=0.2}, "
+        rf"{_legend_style(legend)}]"
     ))
+    # Before any data plot: see :func:`scripts.style.full_legend` for why.
+    if legend:
+        pic.append(NoEscape(full_legend(_legend_label)))
     # Drawn before the model curves so it never covers one, and kept out of the
-    # legend, which is declared by hand from the model list.
+    # legend, which is declared by hand from the model list.  The segment spans
+    # only the neighbourhood of ``k = 1`` because that is the whole of what it
+    # bounds: a Top-2 number is free to exceed the Top-1 ceiling, and does, so a
+    # rule drawn the full width of the axis would read as a cap on the curve
+    # rather than on its first point.
     ceiling = _ceiling(metrics, key, suffix)
     if ceiling is not None:
         pic.append(NoEscape(
             r"\addplot [black, densely dashed, line width=0.9pt, forget plot] "
-            rf"coordinates {{(1,{ceiling:.4f}) (10,{ceiling:.4f})}};"
+            rf"coordinates {{(0.6,{ceiling:.4f}) (2.4,{ceiling:.4f})}};"
+        ))
+        pic.append(NoEscape(
+            rf"\node[anchor=west, font=\tiny, inner sep=2pt] "
+            rf"at (axis cs:2.4,{ceiling:.4f}) {{{ceiling:.4f}}};"
         ))
     scored = f"{key}{suffix}"
     for model in sorted(metrics):
@@ -276,6 +289,15 @@ def add_curve_panel(
             rf"\addplot [color=modelcolor{index}, mark={MODEL_MARKS[index]}, "
             rf"mark size=1.6pt, thick] coordinates {{{coords}}};"
         ))
+
+
+def _legend_style(legend: bool) -> str:
+    """Axis options that make a panel collect the shared legend, or nothing."""
+    return (
+        r"legend style={font=\footnotesize,fill=none,draw=none,/tikz/every even column/"
+        r".append style={column sep=8pt}}, legend columns=3, legend to name=grouplegend, "
+        if legend else ""
+    )
 
 
 def _panel_label(index: int) -> str:
@@ -322,13 +344,17 @@ def _column_key() -> str:
         r"trained models on the same test split. What changes between them is how "
         r"candidates are generated, how they are ordered, and what counts as the "
         r"right answer --- never the model or its weights. "
-        r"\textbf{Dashed line:} the highest Top-1 a deterministic decoder can reach "
-        r"in that panel. A decoder is a function of its input, so where the data "
-        r"records several products for one reactant it can satisfy only one of "
-        r"them; the recorded-product columns are therefore capped below 1 (0.8840 "
-        r"for step accuracy, 0.6035 for the teacher-forced conjunction, 1.0000 for "
-        r"the rollout, which needs only its endpoint to match), and a Top-1 number "
-        r"is read against that cap rather than against 1."
+        r"\textbf{Dashed segment at $k = 1$:} the highest Top-1 a deterministic "
+        r"decoder can reach in that panel, so the leftmost point of every curve is "
+        r"read against it rather than against 1. A decoder is a function of its "
+        r"input, so where the data records several products for one reactant it "
+        r"can satisfy only one of them; the recorded-product columns are therefore "
+        r"capped below 1 (0.8840 for step accuracy, 0.6035 for the teacher-forced "
+        r"conjunction, 1.0000 for the rollout, which needs only its endpoint to "
+        r"match). It bounds $k = 1$ only --- a Top-2 number may exceed it, and a "
+        r"\emph{sampling} decoder may exceed it even at $k = 1$, by answering two "
+        r"occurrences of one reactant differently, which is inconsistency rather "
+        r"than accuracy."
         r"\par\medskip"
         r"\begin{tabular}{@{}p{5.4cm}p{29.6cm}@{}}"
         rf"{rows}"
@@ -369,11 +395,6 @@ def add_bar_panel(
     # panel, so a model missing under one decoder leaves a visible gap rather than
     # silently widening its neighbours.
     bar_width = 0.6 / len(MODELS)
-    legend_style = (
-        r"legend style={font=\footnotesize,fill=none,draw=none,/tikz/every even column/"
-        r".append style={column sep=8pt}}, legend columns=3, legend to name=grouplegend, "
-        if legend else ""
-    )
     pic.append(NoEscape(
         # ``ybar``'s default 2pt inter-bar gap widens a group of nine bars to nearly
         # the group spacing, merging neighbouring groups; abutting them keeps each
@@ -385,8 +406,12 @@ def add_bar_panel(
         r"enlarge x limits=0.25, ymin=0, ymax=1.05, ytick={0,0.2,0.4,0.6,0.8,1}, "
         r"ymajorgrids=true, yminorgrids=true, minor y tick num=1, "
         r"grid style={dashed,opacity=0.3}, minor grid style={dotted,opacity=0.2}, "
-        rf"{legend_style}]"
+        rf"{_legend_style(legend)}]"
     ))
+    # Before any data plot: see :func:`scripts.style.full_legend` for why the
+    # order matters.
+    if legend:
+        pic.append(NoEscape(full_legend(_legend_label)))
     for model in sorted(metrics):
         index = MODELS.index(model)
         if selection == "composite":
@@ -400,30 +425,6 @@ def add_bar_panel(
             rf"\addplot [fill=modelcolor{index}, draw=modelcolor{index}{_pattern(index)}] "
             rf"coordinates {{{coords}}};"
         ))
-    if legend:
-        _add_full_legend(pic)
-
-
-def _add_full_legend(pic) -> None:
-    """Declare one legend entry per model, independent of what is plotted here.
-
-    Building the legend from the plotted series makes it silently incomplete: a
-    model that cannot fill this protocol -- or whose run has not landed -- drops
-    out of the key even though it appears in other panels.  Declaring the entries
-    from :data:`MODELS` with bare legend images keeps every model listed, in the
-    fixed colour order shared with the other figure.
-
-    Parameters
-    ----------
-    pic : pylatex.TikZ
-        Active TikZ picture.
-    """
-    for index, model in enumerate(MODELS):
-        pic.append(NoEscape(
-            rf"\addlegendimage{{color=modelcolor{index}, mark={MODEL_MARKS[index]}, "
-            rf"mark size=1.6pt, thick}}"
-        ))
-        pic.append(NoEscape(rf"\addlegendentry{{{_legend_label(model)}}}"))
 
 
 def build_figure(metrics: Dict[str, Dict[str, dict]], output_file: Path) -> None:
@@ -453,18 +454,15 @@ def build_figure(metrics: Dict[str, Dict[str, dict]], output_file: Path) -> None
             for decode, ranking, suffix, label in PROTOCOLS:
                 found = metrics[f"{decode}_{ranking}{suffix}"]
                 full_title = rf"{_panel_label(panel)}) {title}\\{label}"
+                # The legend rides on one panel only; every other panel repeats
+                # the same models in the same colours.
+                carries = panel == LEGEND_PANEL
                 if kind == "curve":
-                    add_curve_panel(pic, found, key, suffix, ylabel, full_title)
-                elif kind == "composite":
-                    add_bar_panel(
-                        pic, found, "composite", suffix, ylabel, full_title, legend=False
-                    )
+                    add_curve_panel(pic, found, key, suffix, ylabel, full_title, carries)
                 else:
-                    # The legend rides on one bar panel only; every other panel
-                    # repeats the same models in the same colours.
                     add_bar_panel(
-                        pic, found, key, suffix, ylabel, full_title,
-                        legend=(panel == LEGEND_PANEL),
+                        pic, found, "composite" if kind == "composite" else key,
+                        suffix, ylabel, full_title, carries,
                     )
                 panel += 1
         pic.append(NoEscape(r"\end{groupplot}"))

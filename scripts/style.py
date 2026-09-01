@@ -6,6 +6,8 @@ submitted.  Colours, markers and bar patterns are keyed by model *name* rather
 than by position, so every model's appearance is identical across both figures
 and stays put when a model is added to the sweep.
 """
+from collections.abc import Callable
+
 from scripts.submit_sizes import SIZES as SWEEP
 
 #: Canonical models (sorted), the order legends and bar groups are laid out in.
@@ -56,3 +58,48 @@ MODEL_STYLE: dict[str, tuple[tuple[int, int, int], str, str]] = {
 MODEL_COLORS = [MODEL_STYLE[m][0] for m in MODELS]
 MODEL_MARKS = [MODEL_STYLE[m][1] for m in MODELS]
 MODEL_PATTERNS = [MODEL_STYLE[m][2] for m in MODELS]
+
+
+#: Why a model is missing from a protocol column or a regime figure, shown in the
+#: legend so an empty slot reads as a property of the model rather than as a run
+#: that failed.  The note describes the model, not the panel, so it is the same
+#: wherever the model appears.
+GAPS = {
+    "flower": "no beam, no score",
+    "flower_discrete": "no beam",
+}
+
+
+def full_legend(label: Callable[[str], str]) -> str:
+    """LaTeX declaring one legend entry per model, in the canonical colour order.
+
+    Building a legend from the series a panel happens to plot makes it silently
+    incomplete *and* silently wrong.  Incomplete, because a model that cannot fill
+    this protocol drops out of the key even though it appears in other panels.
+    Wrong, because pgfplots binds ``\addlegendentry`` to the axis' plots in order:
+    entries emitted after the data attach to the *data* plots first and only then
+    to the images meant for them, so on a panel holding eight of ten models every
+    label from the second on names the wrong colour.
+
+    Both are fixed the same way -- declare every model from :data:`MODELS` with a
+    bare legend image, and emit the whole block *before* any data plot, so the
+    only legend-eligible plots at that point are the ten images and the labels
+    land on them one for one.
+
+    Parameters
+    ----------
+    label : callable
+        Model name -> the text to show; the two figures name their series
+        differently (one carries the size suffix, the other does not).
+
+    Returns
+    -------
+    str
+        The ``\addlegendimage``/``\addlegendentry`` block, images first.
+    """
+    return "".join(
+        f"\\addlegendimage{{color=modelcolor{i}, mark={MODEL_MARKS[i]}, "
+        f"mark size=1.6pt, thick}}"
+        f"\\addlegendentry{{{label(model)}}}"
+        for i, model in enumerate(MODELS)
+    )
