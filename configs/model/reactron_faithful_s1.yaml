@@ -1,7 +1,0 @@
-# Sweep: corrected faithful Reactron with the paper's optimizer (AdamW 1e-4).
-defaults:
-  - /model/reactron_faithful@_here_
-  - _self_
-
-lr: 1.0e-4
-max_epochs: 8

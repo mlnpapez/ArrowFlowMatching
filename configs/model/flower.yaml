@@ -6,8 +6,8 @@ defaults:
   - /model/common@_here_
   - _self_
 
-# Reduced-size FlowER variant (faster to train than the paper model); use
-# model=flower_large for the paper-faithful 12-layer / 32-head configuration.
+# Reduced-size FlowER variant, faster to train than the paper model's 12-layer /
+# 32-head stack.
 # RBF range, sigma and the optimizer settings still follow the FlowER authors'
 # settings.py so only the transformer capacity is scaled down.
 # Scaled to ~20.6M params to match the largest model (MechT5): emb_dim 256->512
@@ -22,13 +22,13 @@ enc_filter_size: 2048
 dropout: 0.0
 sigma: 0.15
 rbf_low: 0.0
-# rbf_high spans the electron-count range of flower_new_dataset (the FlowER
-# large run uses 12 for this dataset; the paper text's 8 is for original USPTO).
+# rbf_high spans the electron-count range of flower_new_dataset (the paper text's
+# 8 is for the original USPTO).
 rbf_high: 12.0
 rbf_gap: 0.1
 ode_steps: 10
 
-# FlowER optimizer overrides (settings.py): see flower_large.yaml.  FlowER's
+# FlowER optimizer overrides (settings.py).  FlowER's
 # 30000-step Noam warmup is dropped for a shorter cosine warmup: this model
 # already converges, but the probe showed the cosine ramp reaching 0.0023 by
 # step 500 where the long Noam warmup was still at 0.0058, with the same final

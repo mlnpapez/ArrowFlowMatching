@@ -1,7 +1,0 @@
-# Low rate, faster second-moment (beta2 0.98) + decay.
-defaults: [/model/electro@_here_, _self_]
-lr: 7.0e-5
-warmup_steps: 1500
-weight_decay: 1.0e-4
-beta2: 0.98
-max_epochs: 6

@@ -1,6 +1,0 @@
-# Very conservative rate.
-defaults: [/model/electro@_here_, _self_]
-lr: 5.0e-5
-warmup_steps: 1000
-weight_decay: 1.0e-5
-max_epochs: 6

@@ -1,9 +1,0 @@
-# Sweep: corrected faithful Reactron with a wider reactive pool — the vertex set
-# now spans atoms AND bonds (~2x candidates), so k=8 is tighter than the paper's.
-defaults:
-  - /model/reactron_faithful@_here_
-  - _self_
-
-lr: 3.0e-4
-pool_k: 12
-max_epochs: 8

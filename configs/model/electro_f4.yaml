@@ -1,6 +1,0 @@
-# Faithful ELECTRO: deeper GGNN propagation (param-free: the cell is shared).
-defaults: [/model/electro@_here_, _self_]
-lr: 5.0e-4
-warmup_steps: 2000
-ggnn_layers: 6
-max_epochs: 12

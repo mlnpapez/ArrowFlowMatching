@@ -1,8 +1,0 @@
-# Sweep: BE-delta reactron at the current width with faster second-moment decay
-# (beta2 0.98, the one AdamW knob never swept for this model).
-defaults:
-  - /model/reactron@_here_
-  - _self_
-
-beta2: 0.98
-max_epochs: 10

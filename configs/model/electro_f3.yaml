@@ -1,5 +1,0 @@
-# Faithful ELECTRO: aggressive rate (self-bond parity removed the old instability).
-defaults: [/model/electro@_here_, _self_]
-lr: 1.0e-3
-warmup_steps: 3000
-max_epochs: 12

@@ -1,6 +1,0 @@
-# 2e-4 with a long warmup + decay (tests whether long warmup tames the higher rate).
-defaults: [/model/electro@_here_, _self_]
-lr: 2.0e-4
-warmup_steps: 4000
-weight_decay: 1.0e-4
-max_epochs: 6

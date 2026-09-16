@@ -1,8 +1,0 @@
-# Sweep: corrected faithful Reactron, proven 5e-4 rate, doubled batch.
-defaults:
-  - /model/reactron_faithful@_here_
-  - _self_
-
-batch_size: 128
-budget_size: 128
-max_epochs: 8

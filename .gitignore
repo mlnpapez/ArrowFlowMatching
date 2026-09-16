@@ -13,7 +13,6 @@ __pycache__/
 .claude
 CLAUDE.md
 
-papers
+paper
 docs
-outputs_old/
 models/local_table.npy
