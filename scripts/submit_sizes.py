@@ -65,9 +65,9 @@ SIZES: dict[str, dict[str, list[str]]] = {
         "small": ["model.emb_dim=384", "model.enc_filter_size=1536"],
         "base":  ["model.emb_dim=512", "model.enc_filter_size=2048"],
     },
-    # Constrained FlowER shares that stack too, so the three flow models sit on
+    # Arrow Flow Matching shares that stack too, so the three flow models sit on
     # one width ladder and their curves are read against each other directly.
-    "flower_cons": {
+    "afm": {
         "nano":  ["model.emb_dim=128", "model.enc_filter_size=512"],
         "micro": ["model.emb_dim=128", "model.enc_filter_size=1536"],
         "mini":  ["model.emb_dim=256", "model.enc_filter_size=1024"],
@@ -118,11 +118,11 @@ LARGE_PART = "h200extralong"
 SMALL_SIZES = {"nano", "micro", "mini"}
 #: Models routed to H200 at EVERY size: reactron (compile-tuned, crawls on A100),
 #: the transformer/LM models (long sequences / attention) whose micro+ sizes OOM
-#: the 40 GB A100 even at reduced batch, and flower_cons, whose roll-out holds a
+#: the 40 GB A100 even at reduced batch, and afm, whose roll-out holds a
 #: beam of running states and their O(N^2) attention at once.  The lighter
 #: electro/flower/reactron_faithful keep their small sizes on the A100 partition.
 H200_ONLY = {"reactron", "molecular_transformer", "graph2smiles", "mecht5",
-             "mechllama", "flower_cons"}
+             "mechllama", "afm"}
 #: amdgpuextralong caps at 21 days -- a single job comfortably covers 100 epochs.
 SMALL_WALLTIME = "6-00:00:00"
 #: h200extralong caps at 21 days, so one link covers 100 epochs on every model and
@@ -163,7 +163,7 @@ CPUS = 16
 #: Host RAM per job.  The demand is set by the DataLoader -- 16 forked workers
 #: prefetching dense (B, N, N) matrices over the shared 7.2 GB featurisation blob
 #: -- not by the model, whose weights and optimizer live on the GPU: measured peak
-#: RSS is 124.1 GB at flower_cons nano and 124.9 GB at mini, four times the width.
+#: RSS is 124.1 GB at afm nano and 124.9 GB at mini, four times the width.
 #: Every run therefore sat right on the 125 GB previously requested, crossing it or
 #: not depending on whether the bucket sampler happened to serve a run of batches
 #: of very large molecules; mini was OOM-killed at epoch 57 and nano was not.

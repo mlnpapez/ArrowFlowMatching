@@ -1,12 +1,12 @@
-_target_: models.flower_cons.ConstrainedFlowER
+_target_: models.afm.ArrowFlowMatching
 collate_fn:
-  _target_: models.flower_cons.CollateConstrained
+  _target_: models.afm.CollateAFM
 
 defaults:
   - /model/common@_here_
   - _self_
 
-# Constrained FlowER (.claude/flower_cons.tex): the same transformer stack and the
+# Arrow Flow Matching (.claude/afm.tex): the same transformer stack and the
 # same BE-matrix featurisation as ``flower`` and ``flower_discrete``, with the
 # entrywise endpoint head replaced by a categorical head over the constrained move
 # alphabet.  Every architecture knob is kept at the ``flower_discrete`` value so

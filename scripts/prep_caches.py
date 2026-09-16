@@ -14,14 +14,14 @@ import os
 import sys
 
 from data import FeaturizedDataset, _cache_path, load_steps
-from models.flower_cons import CollateConstrained
+from models.afm import CollateAFM
 from models.utils import CollateElectro, CollateReactronFaithful
 
 ROOT = "data/flower_new_dataset"
 WORKERS = int(os.environ.get("SLURM_CPUS_PER_TASK", "16"))
 
 #: The collates whose featurisation is expensive enough to be worth pre-building.
-COLLATES = (CollateConstrained, CollateReactronFaithful, CollateElectro)
+COLLATES = (CollateAFM, CollateReactronFaithful, CollateElectro)
 
 
 def main() -> None:

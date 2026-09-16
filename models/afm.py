@@ -1,6 +1,6 @@
-"""Constrained FlowER: a generative model that cannot emit an impossible molecule.
+"""Arrow Flow Matching: a generative model that cannot emit an impossible molecule.
 
-Design note: ``.claude/flower_cons.tex``.
+Design note: ``.claude/afm.tex``.
 
 ``flower_discrete`` transports the reactant bond--electron matrix to the product
 matrix by flipping every entry independently, which is a product measure over
@@ -422,7 +422,7 @@ def _dense(n: int, sparse: tuple) -> np.ndarray:
     return matrix
 
 
-class CollateConstrained(CollateFlower):
+class CollateAFM(CollateFlower):
     """FlowER's bond--electron tensors, plus the step's cached move sequence.
 
     The featurisation is FlowER's, so the input side of the two models is
@@ -614,7 +614,7 @@ def masked_log_probs(
 # Network
 # ---------------------------------------------------------------------------
 
-class ConstrainedFlowEREncoder(nn.Module):
+class ArrowFlowMatchingEncoder(nn.Module):
     """Graph transformer scoring every move of the alphabet at the current state.
 
     The body is ``flower_discrete``'s, unchanged: the joint ``(reactant, current)``
@@ -798,7 +798,7 @@ def _beam_step(log_probs, score, done, width):
 DECODERS = {"sample": _sample_step, "beam": _beam_step}
 
 
-class ConstrainedFlowER(MappedCandidates, BaseMechModel):
+class ArrowFlowMatching(MappedCandidates, BaseMechModel):
     """Sequential model over the constrained move alphabet (see module docstring).
 
     Parameters
@@ -830,7 +830,7 @@ class ConstrainedFlowER(MappedCandidates, BaseMechModel):
     ):
         super().__init__(**kwargs)
         self.max_moves = max_moves
-        self.encoder = ConstrainedFlowEREncoder(
+        self.encoder = ArrowFlowMatchingEncoder(
             emb_dim, enc_num_layers, enc_heads, enc_filter_size, dropout
         )
         self.register_buffer("table", torch.as_tensor(local_table()), persistent=False)
@@ -840,7 +840,7 @@ class ConstrainedFlowER(MappedCandidates, BaseMechModel):
 
     @property
     def model_name(self) -> str:
-        return "flower_cons"
+        return "afm"
 
     @staticmethod
     def _source(batch: dict) -> torch.Tensor:

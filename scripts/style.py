@@ -30,7 +30,7 @@ COMPARISON_SIZE = SIZES[-1]
 #: Its nearest neighbour is Dark2's orange at dE 38.9, comfortably above the
 #: 31.6 all-pairs floor of the nine it joins -- and, more to the point, it is far
 #: from the purple-blue of `flower_discrete`, which is the model a reader most
-#: often has to tell `flower_cons` apart from.
+#: often has to tell `afm` apart from.
 #:
 #: Dark2's weak point is internal and no addition can fix it: its gold `#e6ab02`
 #: and brown `#a6761d` are only dE 9.9 apart (1.7 under CVD), which sets the
@@ -44,7 +44,7 @@ MODEL_STYLE: dict[str, tuple[tuple[int, int, int], str, str]] = {
     "electro":              ((27, 158, 119),  "*",             ""),
     "flower":               ((217, 95, 2),    "square*",       "north east lines"),
     "flower_discrete":      ((117, 112, 179), "halfcircle*",   "crosshatch"),
-    "flower_cons":          ((178, 24, 43),   "halfdiamond*",  "bricks"),
+    "afm":                  ((178, 24, 43),   "halfdiamond*",  "bricks"),
     "graph2smiles":         ((231, 41, 138),  "triangle*",     "dots"),
     "mechllama":            ((102, 166, 30),  "diamond*",      "horizontal lines"),
     "mecht5":               ((230, 171, 2),   "pentagon*",     "vertical lines"),

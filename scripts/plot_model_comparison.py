@@ -24,7 +24,7 @@ a bond-electron matrix, with no sequential factorisation for a beam to extend.
 FlowER also has no score column: every ODE draw leaves with weight 1.0, so it has
 no per-candidate score to order by -- exactly the deficiency flower_discrete was
 built to remove.  Discrete FlowER has no beam column for the same reason as
-FlowER, but does rank by score.  Constrained FlowER fills all five: its moves are
+FlowER, but does rank by score.  Arrow Flow Matching fills all five: its moves are
 sequential, so a beam has something to extend and a trajectory has an exact
 log-probability to be ranked by -- and to be summed over, which is what the
 marginal column needs.
