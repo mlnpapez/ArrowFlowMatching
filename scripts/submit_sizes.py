@@ -178,22 +178,65 @@ CPUS = 16
 MEM = "133000"
 MAX_EPOCHS = 100
 
+#: The one-line reservation a GPU job adds to :data:`HEADER`; a CPU-only job
+#: (cache prep, plotting) passes an empty string in its place.
+GPU = "#SBATCH --gres=gpu:1"
+
+#: Job preamble shared by every script this repository submits.  ``job`` names both
+#: the queue entry and its log file, ``logs`` is the directory that log lands in --
+#: so a study can keep its own logs apart from the sweep's -- and ``extra`` carries
+#: whichever optional directives the job has, built by :func:`directives`.
 HEADER = """#!/bin/bash
 #SBATCH --partition={partition}
 #SBATCH --cpus-per-task={cpus}
 #SBATCH --mem={mem}
-#SBATCH --gres=gpu:1
 #SBATCH --time={walltime}
-#SBATCH --job-name={name}_{decode}_{ranking}
-#SBATCH --output=outputs/logs/{name}_{decode}_{ranking}_%j.out
-{dependency}
-set -e
+#SBATCH --job-name={job}
+#SBATCH --output={logs}/{job}_%j.out
+{extra}set -e
 cd {root}
 source /mnt/appl/software/Anaconda3/2024.02-1/etc/profile.d/conda.sh
 conda activate basic
 export PYTHONPATH=.
 export PYTORCH_ALLOC_CONF=expandable_segments:True
 """
+
+
+def directives(*lines: str) -> str:
+    """Join a job's optional ``#SBATCH`` lines into the ``extra`` slot of :data:`HEADER`.
+
+    Empty entries are dropped rather than written out as blank lines.  SLURM reads
+    directives only up to the first line that is not a comment, so a blank line
+    standing in for an absent directive would silence every directive after it.
+
+    Parameters
+    ----------
+    *lines : str
+        Directive lines, each either a full ``#SBATCH ...`` line or empty.
+
+    Returns
+    -------
+    str
+        The lines that are present, each newline-terminated.
+    """
+    return "".join(f"{line}\n" for line in lines if line)
+
+
+def partition_for(model: str, size: str) -> tuple[str, str]:
+    """The training partition and walltime a run of this model and size belongs on.
+
+    Parameters
+    ----------
+    model, size : str
+        Sweep coordinates, as keyed by :data:`SIZES`.
+
+    Returns
+    -------
+    tuple of str
+        Partition name and its walltime.
+    """
+    small = size in SMALL_SIZES and model not in H200_ONLY
+    return (SMALL_PART, SMALL_WALLTIME) if small else (LARGE_PART, LARGE_WALLTIME)
 
 
 def sbatch(job_script: str) -> str:
@@ -272,12 +315,7 @@ def main() -> None:
     ):
         overrides = SIZES[model][size]
         name = f"{model}_{size}"
-        partition = (
-            LARGE_PART if model in H200_ONLY
-            else SMALL_PART if size in SMALL_SIZES
-            else LARGE_PART
-        )
-        walltime = LARGE_WALLTIME if partition == LARGE_PART else SMALL_WALLTIME
+        partition, walltime = partition_for(model, size)
         # An eval pass is a single test-split sweep, so it needs neither the training
         # chain nor its multi-day reservation on a long partition.
         n_links = 1 if eval_only else CHAIN_LINKS if partition == LARGE_PART else 1
@@ -300,7 +338,8 @@ def main() -> None:
             dependency = f"#SBATCH --dependency=afterany:{prev_id}" if prev_id else ""
             script = HEADER.format(
                 partition=partition, cpus=CPUS, mem=MEM, walltime=walltime,
-                name=name, decode=decode, ranking=ranking, dependency=dependency, root=root,
+                job=f"{name}_{decode}_{ranking}", logs="outputs/logs",
+                extra=directives(GPU, dependency), root=root,
             ) + body
             job_id = sbatch(script)
             after = f" after {prev_id}" if prev_id else ""

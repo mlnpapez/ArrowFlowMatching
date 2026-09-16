@@ -371,7 +371,13 @@ class MechDataModule(pl.LightningDataModule):
             # covers (ELECTRO's paper filters to the LEF subset); validation and
             # test are never filtered.
             trainable = type(self.collate_train).trainable if self.cfg.model.get("train_filter", False) else None
-            self.train_ds = self._featurized("train", train_steps, (limit, subsample, self.cfg.seed), trainable)
+            # The seed selects *which* steps are drawn only when ``subsample`` is
+            # set; over the full split every seed yields the same list, so it is
+            # pinned out of the cache key.  Otherwise a repeated-seed study would
+            # rebuild the whole multi-gigabyte featurisation once per seed for a
+            # file it already has.
+            cache_seed = self.cfg.seed * (subsample is not None)
+            self.train_ds = self._featurized("train", train_steps, (limit, subsample, cache_seed), trainable)
             self.val_ds = self._featurized("val", val_steps, ())
         if stage == "test":
             # ``eval_split`` (default "test") lets the eval entrypoint score the

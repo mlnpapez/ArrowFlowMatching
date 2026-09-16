@@ -60,6 +60,35 @@ MODEL_MARKS = [MODEL_STYLE[m][1] for m in MODELS]
 MODEL_PATTERNS = [MODEL_STYLE[m][2] for m in MODELS]
 
 
+#: How each model is named in prose and in the paper's tables, as against the
+#: run-directory key used everywhere else.  Kept here so the figures and the table
+#: name the same model the same way.
+DISPLAY_NAMES = {
+    "molecular_transformer": "Molecular Transformer",
+    "graph2smiles": "Graph2SMILES",
+    "mecht5": "MechT5",
+    "mechllama": "MechLLaMa",
+    "electro": "ELECTRO",
+    "reactron": "Reactron",
+    "reactron_faithful": "Reactron (faithful)",
+    "flower": "Continuous FlowER",
+    "flower_discrete": "Discrete FlowER",
+    "afm": "Arrow Flow Matching",
+}
+
+#: The models of the paper's headline table, in its row order: the six baselines
+#: first, then the three flow models, which is the grouping the table rules off.
+#: ``reactron_faithful`` is in the sweep but not in the table -- it is the
+#: published Reactron at its published width, kept as a reference point for the
+#: retuned ``reactron`` rather than as a competitor at the equal budget.
+TABLE_MODELS = (
+    "molecular_transformer", "graph2smiles", "mecht5", "mechllama", "electro",
+    "reactron", "flower", "flower_discrete", "afm",
+)
+#: Index the table draws its horizontal rule before, separating the baselines from
+#: the flow models.
+TABLE_RULE = TABLE_MODELS.index("flower")
+
 #: Why a model is missing from a protocol column or a regime figure, shown in the
 #: legend so an empty slot reads as a property of the model rather than as a run
 #: that failed.  The note describes the model, not the panel, so it is the same
