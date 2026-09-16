@@ -5,9 +5,9 @@ several sweep jobs start together, and keeps the (hours-long, CPU-bound) RDKit
 work off the GPU partitions.  Name the collates to build on the command line;
 with no arguments every collate listed in :data:`COLLATES` is built.
 
-Run on a CPU node::
+Run on a CPU compute node, inside the environment::
 
-    srun -p amdfast --cpus-per-task=16 --mem=128000 python scripts/prep_caches.py
+    python scripts/prep_caches.py
 """
 
 import os

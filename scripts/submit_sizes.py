@@ -4,13 +4,13 @@
 Each model is trained at sizes nano < micro < mini < small < base (base == the
 canonical ~20M config), then evaluated on the full test split.  Runs are named
 ``{model}_{size}`` so plot_params_vs_metrics.py can group them and
-plot_model_comparison.py can read the ``_base`` entries.  Small sizes go to the
-abundant A100 partition; the two largest (tuned for H200 memory) go to H200,
-chained across multiple jobs so 100 epochs fits within h200long's 3-day cap.
+plot_model_comparison.py can read the ``_base`` entries.  Small sizes of the
+lighter models train on the A100 queue, everything else on the H200 queue; both
+queues are defined in :mod:`scripts.slurm`.
 """
-import subprocess
 import sys
-from pathlib import Path
+
+from scripts.slurm import EVAL, GPU, TRAIN_A100, TRAIN_H200, submit
 
 #: Per-model, per-size Hydra overrides (width knobs), pinned from
 #: scripts/param_scan.py measurements to span ~1-6M (nano) .. ~20M (base).  Every
@@ -108,38 +108,21 @@ SIZES: dict[str, dict[str, list[str]]] = {
     },
 }
 
-#: Partition routing.  The ``*fast`` partitions cap at 4 h wall-clock -- far too
-#: short for a 25-epoch run -- so small sizes go to the abundant 21-day A100
-#: partition and the H200-tuned large sizes to the 3-day H200 partition.  Reactron
-#: (BE-delta) is compile-tuned for H200 and crawls on A100 (~7 h/epoch vs ~15 min),
-#: so ALL its sizes are forced onto H200.
-SMALL_PART = "amdgpuextralong"
-LARGE_PART = "h200extralong"
+#: Sizes the lighter models train at on the A100 queue.  The ``*fast`` queues
+#: cap at 4 h wall-clock, far too short for 100 epochs, so every training run goes
+#: to a long queue.
 SMALL_SIZES = {"nano", "micro", "mini"}
-#: Models routed to H200 at EVERY size: reactron (compile-tuned, crawls on A100),
-#: the transformer/LM models (long sequences / attention) whose micro+ sizes OOM
-#: the 40 GB A100 even at reduced batch, and afm, whose roll-out holds a
-#: beam of running states and their O(N^2) attention at once.  The lighter
-#: electro/flower/reactron_faithful keep their small sizes on the A100 partition.
+#: Models routed to H200 at EVERY size: reactron (compile-tuned, crawls on A100 at
+#: ~7 h/epoch vs ~15 min), the transformer/LM models (long sequences / attention)
+#: whose micro+ sizes OOM the 40 GB A100 even at reduced batch, and afm, whose
+#: roll-out holds a beam of running states and their O(N^2) attention at once.
+#: The lighter electro/flower/reactron_faithful keep their small sizes on A100.
 H200_ONLY = {"reactron", "molecular_transformer", "graph2smiles", "mecht5",
              "mechllama", "afm"}
-#: amdgpuextralong caps at 21 days -- a single job comfortably covers 100 epochs.
-SMALL_WALLTIME = "6-00:00:00"
-#: h200extralong caps at 21 days, so one link covers 100 epochs on every model and
-#: no chaining is needed.  (The 3-day h200long previously used here forced a
-#: two-link chain, each link auto-resuming from the previous one's checkpoint via
-#: train.py's ckpt_path=last.ckpt logic; that machinery is kept at one link
-#: because a job killed for any other reason still resumes the same way.)
-LARGE_WALLTIME = "20-00:00:00"
+#: Jobs per training run.  The H200 queue's 21-day limit covers 100 epochs in one
+#: job on every model, so no chaining is needed; the machinery is kept at one link
+#: because a job killed for any other reason still resumes from ``last.ckpt``.
 CHAIN_LINKS = 1
-#: A standalone eval is one beam-search pass over the test split, so it needs
-#: neither a long partition nor a training-sized reservation.  Measured H200 test
-#: phases of the base runs span 15 min (reactron) to 3 h (reactron_faithful).  The
-#: h200 queue does not move, so these go to the abundant 1-day A100 partition; the
-#: walltime carries ~4x headroom over the slowest measured pass because the A100 is
-#: the slower card here (markedly so for the torch.compile'd reactron).
-EVAL_PART = "amdgpu"
-EVAL_WALLTIME = "23:00:00"
 
 #: The (decoder, ranking) protocols an eval sweep covers.  Sampling is scored
 #: under both ranking rules from the same generator, which is what separates "how
@@ -159,7 +142,6 @@ SAMPLING_ONLY = {"flower", "flower_discrete"}
 #: Models with no per-candidate score, which can only ever rank by frequency.
 FREQUENCY_ONLY = {"flower"}
 
-CPUS = 16
 #: Host RAM per job.  The demand is set by the DataLoader -- 16 forked workers
 #: prefetching dense (B, N, N) matrices over the shared 7.2 GB featurisation blob
 #: -- not by the model, whose weights and optimizer live on the GPU: measured peak
@@ -178,52 +160,8 @@ CPUS = 16
 MEM = "133000"
 MAX_EPOCHS = 100
 
-#: The one-line reservation a GPU job adds to :data:`HEADER`; a CPU-only job
-#: (cache prep, plotting) passes an empty string in its place.
-GPU = "#SBATCH --gres=gpu:1"
-
-#: Job preamble shared by every script this repository submits.  ``job`` names both
-#: the queue entry and its log file, ``logs`` is the directory that log lands in --
-#: so a study can keep its own logs apart from the sweep's -- and ``extra`` carries
-#: whichever optional directives the job has, built by :func:`directives`.
-HEADER = """#!/bin/bash
-#SBATCH --partition={partition}
-#SBATCH --cpus-per-task={cpus}
-#SBATCH --mem={mem}
-#SBATCH --time={walltime}
-#SBATCH --job-name={job}
-#SBATCH --output={logs}/{job}_%j.out
-{extra}set -e
-cd {root}
-source /mnt/appl/software/Anaconda3/2024.02-1/etc/profile.d/conda.sh
-conda activate basic
-export PYTHONPATH=.
-export PYTORCH_ALLOC_CONF=expandable_segments:True
-"""
-
-
-def directives(*lines: str) -> str:
-    """Join a job's optional ``#SBATCH`` lines into the ``extra`` slot of :data:`HEADER`.
-
-    Empty entries are dropped rather than written out as blank lines.  SLURM reads
-    directives only up to the first line that is not a comment, so a blank line
-    standing in for an absent directive would silence every directive after it.
-
-    Parameters
-    ----------
-    *lines : str
-        Directive lines, each either a full ``#SBATCH ...`` line or empty.
-
-    Returns
-    -------
-    str
-        The lines that are present, each newline-terminated.
-    """
-    return "".join(f"{line}\n" for line in lines if line)
-
-
-def partition_for(model: str, size: str) -> tuple[str, str]:
-    """The training partition and walltime a run of this model and size belongs on.
+def train_queue(model: str, size: str) -> tuple[str, str]:
+    """The queue a training run of this model and size belongs on.
 
     Parameters
     ----------
@@ -233,18 +171,10 @@ def partition_for(model: str, size: str) -> tuple[str, str]:
     Returns
     -------
     tuple of str
-        Partition name and its walltime.
+        ``(partition, walltime)`` from :mod:`scripts.slurm`.
     """
     small = size in SMALL_SIZES and model not in H200_ONLY
-    return (SMALL_PART, SMALL_WALLTIME) if small else (LARGE_PART, LARGE_WALLTIME)
-
-
-def sbatch(job_script: str) -> str:
-    """Submit ``job_script`` via stdin and return the job id."""
-    result = subprocess.run(["sbatch", "--parsable"], input=job_script, capture_output=True, text=True)
-    if result.returncode != 0:
-        sys.exit(f"sbatch failed: {result.stderr.strip() or result.stdout.strip()}")
-    return result.stdout.strip()
+    return TRAIN_A100 if small else TRAIN_H200
 
 
 #: CLI flag re-running only the evaluation of already-trained runs (e.g. after a
@@ -307,7 +237,6 @@ def _decode_jobs(jobs: list[tuple[str, str]], eval_only: bool) -> list[tuple[str
 
 
 def main() -> None:
-    root = Path(__file__).parent.parent
     args = sys.argv[1:]
     eval_only = EVAL_ONLY_FLAG in args
     for model, size, decode, ranking in _decode_jobs(
@@ -315,12 +244,10 @@ def main() -> None:
     ):
         overrides = SIZES[model][size]
         name = f"{model}_{size}"
-        partition, walltime = partition_for(model, size)
         # An eval pass is a single test-split sweep, so it needs neither the training
-        # chain nor its multi-day reservation on a long partition.
-        n_links = 1 if eval_only else CHAIN_LINKS if partition == LARGE_PART else 1
-        partition = EVAL_PART if eval_only else partition
-        walltime = EVAL_WALLTIME if eval_only else walltime
+        # chain nor its multi-day reservation on a long queue.
+        queue = EVAL if eval_only else train_queue(model, size)
+        n_links = CHAIN_LINKS if queue == TRAIN_H200 else 1
         ov = " ".join(overrides)
         train = "" if eval_only else (
             f"echo '=== Training {name} ==='\n"
@@ -335,16 +262,13 @@ def main() -> None:
         )
         prev_id = ""
         for link in range(n_links):
-            dependency = f"#SBATCH --dependency=afterany:{prev_id}" if prev_id else ""
-            script = HEADER.format(
-                partition=partition, cpus=CPUS, mem=MEM, walltime=walltime,
-                job=f"{name}_{decode}_{ranking}", logs="outputs/logs",
-                extra=directives(GPU, dependency), root=root,
-            ) + body
-            job_id = sbatch(script)
+            job_id = submit(
+                f"{name}_{decode}_{ranking}", queue, MEM, body, gres=GPU,
+                after=prev_id, kind="afterany",
+            )
             after = f" after {prev_id}" if prev_id else ""
             print(f"Submitted {name} ({decode}/{ranking}) link {link + 1}/{n_links} "
-                  f"as job {job_id} on {partition}{after}")
+                  f"as job {job_id} on {queue[0]}{after}")
             prev_id = job_id
 
 
