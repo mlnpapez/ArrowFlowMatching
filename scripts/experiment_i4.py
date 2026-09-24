@@ -26,7 +26,7 @@ import numpy as np
 from rdkit import Chem
 
 from scripts.utils import (
-    ANALYSIS_CPU, BA, CHEMIST_GROUPS, LB, ROOT, chemist_form, chemist_sources, color, experiment, heads,
+    ANALYSIS_CPU, BA, CHEMIST_GROUPS, LB, PLACES_NOTE, ROOT, chemist_form, chemist_sources, color, experiment, heads,
     jaccard, load_dump, load_results, load_truth, paired_rows, pmap, random_part, recovered_arrows,
     save_figure, split_rows, symmetry_classes, tails, up_to_symmetry,
 )
@@ -128,7 +128,7 @@ def report(results: dict) -> None:
         r"\emph{own} rows read the mechanism the model computed: Arrow Flow Matching's trajectory, ELECTRO's "
         r"electron path, and the chains of the two FlowER models. On a correct candidate a recovered row equals "
         r"the ceiling by construction, so the incorrect candidates carry the information, but each row is "
-        r"averaged over its own model's errors; the paired table compares models on the same steps."
+        r"averaged over its own model's errors; the paired table compares models on the same steps." + PLACES_NOTE
     )
     save_figure(ROOT / "outputs" / NAME / "source_sink_agreement", table,
                 "I4. Do the arrows start and end on the chemist's atoms?", caption, "19cm")
@@ -143,7 +143,7 @@ def report(results: dict) -> None:
         r"zero, and its difference from Arrow Flow Matching recovered from its product. \emph{Both wrong}: the "
         r"difference on the steps where both models' top-1 candidates are wrong, so that errors are compared on "
         r"the same steps. Differences carry 95\% paired-bootstrap intervals; an interval that excludes zero is a "
-        r"difference the steps support."
+        r"difference the steps support." + PLACES_NOTE
     )
     save_figure(ROOT / "outputs" / NAME / "source_sink_paired", table, "I4. Tails compared on the same steps",
                 caption, "17cm")

@@ -85,6 +85,13 @@ def main(cfg: DictConfig) -> None:
         # fresh run.
         print(f"Auto-resuming from {last_ckpt}")
         ckpt_path = str(last_ckpt)
+    elif cfg.get("finetune_from"):
+        # Fine-tune: the weights and extra state of another run, with a fresh
+        # optimizer, schedule and epoch count.
+        checkpoint = torch.load(cfg.finetune_from, map_location="cpu", weights_only=False)
+        model.on_load_checkpoint(checkpoint)
+        model.load_state_dict(checkpoint["state_dict"])
+        ckpt_path = None
     else:
         model.build_vocab(dm.train_ds.steps)
         ckpt_path = None
@@ -94,10 +101,16 @@ def main(cfg: DictConfig) -> None:
         ckpt_dir=ckpt_dir,
     )
 
+    # Several GPUs train data-parallel, one process per GPU launched by ``srun``.
+    # The bucketed batch sampler shards itself by rank, so Lightning must not
+    # replace it with its own distributed sampler.
+    devices = cfg.model.get("devices", 1)
     trainer = pl.Trainer(
         max_epochs=cfg.model.get("max_epochs", cfg.max_epochs),
         accelerator="gpu",
-        devices=1,
+        devices=devices,
+        strategy="ddp" if devices > 1 else "auto",
+        use_distributed_sampler=False,
         precision="bf16-mixed",
         gradient_clip_val=cfg.gradient_clip_val,
         accumulate_grad_batches=cfg.accumulate_grad_batches,

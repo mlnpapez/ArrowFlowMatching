@@ -51,8 +51,8 @@ from chem import (
 )
 from data import FeaturizedDataset, _cache_path, load_steps, read_steps
 from models.afm import (
-    BOND_TO_LONE, COLLIGATION, DECODERS, DII, DJJ, HOMOLYSIS, LONE_TO_BOND, NUM_MOVES, CollateAFM,
-    _beam_step, apply_move, decompose, in_sector, pair_moves, scatter_moves,
+    BOND_TO_LONE, COLLIGATION, DECODERS, HOMOLYSIS, LONE_TO_BOND, NUM_MOVES, CollateAFM,
+    _beam_step, apply_move, decompose, in_sector, odd_moves, pair_moves, scatter_moves,
 )
 from models.flower import _SAMPLE_BUDGET
 from models.recon import reconstruct
@@ -75,6 +75,12 @@ ENV = "basic"
 TRAIN_A100 = ("amdgpuextralong", "6-00:00:00")
 TRAIN_H200 = ("h200extralong", "20-00:00:00")
 EVAL = ("amdgpu", "23:00:00")
+#: Models trained data-parallel on the GPUs of one node, and how many.  Their
+#: config sets the epochs, batch and rate, so that a run fits the fast queue.
+MULTI_GPU = {"afm": 4}
+TRAIN_MULTI = ("amdgpufast", "4:00:00")
+#: Jobs of a multi-GPU training chain, each resuming from ``last.ckpt``.
+MULTI_LINKS = 2
 #: The full RDKit featurisation of the training split takes hours of CPU time.
 PREP = ("amdlong", "2-00:00:00")
 #: Plotting is a few LaTeX compiles.
@@ -375,7 +381,8 @@ DISPLAY_NAMES = {
 #: Row names of the sources of arrows in the interpretability tables.  Arrow Flow
 #: Matching appears twice: read from its own trajectory, and recovered from its
 #: top-1 product exactly as every other model is, so that one row compares it with
-#: the baselines on equal terms.
+#: the baselines on equal terms.  The three flow models fine-tuned on the curated
+#: PMechDB steps (``experiment_finetune``) appear as rows of their own.
 ARROW_SOURCES = {
     "reference": "recovered from the recorded product (ceiling)",
     "afm": "Arrow Flow Matching, own trajectory",
@@ -383,12 +390,13 @@ ARROW_SOURCES = {
     "electro_native": "ELECTRO, own electron path",
     "flower_discrete_native": "Discrete FlowER, own chain",
     "flower_native": "Continuous FlowER, own path, rounded",
+    "afm_finetuned": "Arrow Flow Matching fine-tuned, own trajectory",
+    "afm_finetuned_recovered": "Arrow Flow Matching fine-tuned, recovered from its product",
+    "flower_discrete_finetuned": "Discrete FlowER fine-tuned",
+    "flower_finetuned": "Continuous FlowER fine-tuned",
 }
 #: Row name of every source of arrows and of every model.
 ROW_NAMES = {**DISPLAY_NAMES, **ARROW_SOURCES}
-#: The model each source of arrows belongs to, whose correctness it shares.
-SOURCE_MODEL = {"afm_recovered": "afm", "electro_native": "electro", "flower_discrete_native": "flower_discrete",
-                "flower_native": "flower"}
 
 #: The models of the paper's headline table, in its row order: the six baselines
 #: first, then the three flow models, which is the grouping the table rules off.
@@ -501,6 +509,8 @@ PAPER_TIKZ = r"""
 #: Colours of the first, second and third best entry of a table column, matching
 #: the paper's ``okc`` / ``elec`` / ``nogo``.
 PLACE_COLORS = ("okc", "elec", "nogo")
+#: The caption sentence of a table whose columns colour their first three places.
+PLACES_NOTE = r" The first three places of each column are coloured as in the paper's table; the ceiling does not compete."
 
 
 def document(tikz: bool = True) -> Document:
@@ -578,8 +588,11 @@ def captioned(body: str, title: str, caption: str, width: str) -> str:
     )
 
 
-def save_figure(path: Path, body: str, title: str, caption: str, width: str = "17cm", fit: bool = False) -> None:
+def save_figure(path: Path, body: str, title: str, caption: str, width: str = "17cm") -> None:
     """Compile one captioned figure or table to ``path.pdf``.
+
+    The body is set at its natural size, never scaled, so that every molecule
+    drawing shares one scale for atoms, bonds, arrows and fonts.
 
     Parameters
     ----------
@@ -587,13 +600,15 @@ def save_figure(path: Path, body: str, title: str, caption: str, width: str = "1
         Output path without extension.
     body, title, caption, width
         As for :func:`captioned`.
-    fit : bool
-        Whether to scale the body to the width, as the paper does with its
-        molecule drawings.
     """
     doc = document()
-    doc.append(NoEscape(captioned(rf"\resizebox{{{width}}}{{!}}{{{body}}}" if fit else body, title, caption, width)))
+    doc.append(NoEscape(captioned(body, title, caption, width)))
     compile_pdf(doc, path)
+
+
+def drawing_width(width: float) -> str:
+    """The width of the captioned block around a drawing ``width`` cm wide."""
+    return f"{max(width + 2.0, 12.0):.1f}cm"
 
 
 #: Axis options that print each segment of a horizontal stacked bar inside its right end.
@@ -616,6 +631,35 @@ def colored(text: str, place: int) -> str:
     """Colour a table entry by its place, as the paper's table does."""
     styled = [rf"{{\color{{{name}}}\boldmath {text}}}" for name in PLACE_COLORS] + [text]
     return styled[min(place, len(PLACE_COLORS))]
+
+
+def ranked_cells(cells: list[list], ranked: list[bool], higher: bool = True,
+                 show: Callable[[tuple], str] = lambda s: interval(s)) -> list[list[str]]:
+    """Table cells with the first three places of every column coloured as in the paper's table.
+
+    Parameters
+    ----------
+    cells : list of list
+        One list per row.  A tuple ``(mean, low, high)`` is a ranked value, set
+        by ``show``; a string (a count, a dash) is set as it is.
+    ranked : list of bool
+        Which rows compete for the places; a ceiling or a reference row does not.
+    higher : bool
+        Whether a higher mean is better.
+    show : callable
+        How a ranked value is printed.
+
+    Returns
+    -------
+    list of list of str
+        The cells, row by row.
+    """
+    out = [[c if isinstance(c, str) else show(c) for c in row] for row in cells]
+    for j in range(len(cells[0])):
+        rows = [r for r, row in enumerate(cells) if ranked[r] and not isinstance(row[j], str)]
+        for r, place in zip(rows, places([cells[r][j][0] for r in rows], higher)):
+            out[r][j] = colored(out[r][j], place)
+    return out
 
 
 def latex_escape(text: str) -> str:
@@ -824,13 +868,21 @@ def analysis_subset() -> list[tuple[str, str, str]]:
 PAPER_PROTOCOL = ("model.decode=sample", "model.ranking=frequency")
 
 
+#: Suffix of a model key, and of its run directory, for the run fine-tuned on the
+#: curated PMechDB training steps (``scripts.experiment_finetune``).
+FINETUNED = "_finetuned"
+#: The models fine-tuned, the three flow models, so that the contrast is fair.
+FINETUNE_MODELS = ("flower", "flower_discrete", "afm")
+
+
 def load_model(model: str, size: str = ANALYSIS_SIZE, trained: bool = True, overrides: tuple[str, ...] = ()):
     """Build a model at its sweep width and load its best checkpoint onto the GPU.
 
     Parameters
     ----------
     model : str
-        Model key of :data:`SIZES`.
+        Model key of :data:`SIZES`, or such a key with :data:`FINETUNED` appended
+        for its fine-tuned run.
     size : str
         Width on the ladder.
     trained : bool
@@ -845,17 +897,17 @@ def load_model(model: str, size: str = ANALYSIS_SIZE, trained: bool = True, over
         ``(network, collate, cfg)``: the network in eval mode, the evaluation
         collate of its config, and the composed config.
     """
+    base = model.removesuffix(FINETUNED)
+    run = f"{base}_{size}{model[len(base):]}"
     with initialize(config_path="../configs", version_base=None):
         cfg = compose(
             config_name="default_eval",
-            overrides=[f"model={model}", f"model_name={model}_{size}", *SIZES[model][size], *overrides],
+            overrides=[f"model={base}", f"model_name={run}", *SIZES[base][size], *overrides],
         )
     torch.manual_seed(0)
     network = hydra.utils.instantiate(cfg.model)
-    checkpoint = torch.load(
-        ROOT / "outputs" / "runs" / f"{model}_{size}" / "checkpoints" / "best.ckpt",
-        map_location="cpu", weights_only=False,
-    )
+    checkpoint = torch.load(ROOT / "outputs" / "runs" / run / "checkpoints" / "best.ckpt",
+                            map_location="cpu", weights_only=False)
     network.on_load_checkpoint(checkpoint)
     network.load_state_dict(checkpoint["state_dict"] if trained else network.state_dict())
     collate = hydra.utils.instantiate(cfg.model.collate_fn, eval_mode=True)
@@ -908,7 +960,7 @@ def load_truth() -> dict:
         ``steps`` (the subset), ``product`` (canonical recorded product of each
         step), ``branches`` (every canonical product the test split records for
         the step's reactant) and ``reference`` (the move decomposition of each
-        step, None where the alphabet cannot express it).
+        step, None where the training bridge cannot write it).
     """
     path = output_dir("experiment_dump") / "truth.pkl"
     if path.exists():
@@ -941,46 +993,17 @@ def top1_mapped(record: dict) -> str:
     return record["mapped"][0] if record["mapped"] else ""
 
 
-def half_arrow_moves(changes) -> list[tuple] | None:
-    """The single-electron moves of a step whose diagonal changes by an odd amount.
-
-    A bond whose order drops by ``d`` is broken by ``d`` homolyses, and a bond
-    whose order rises by ``d`` is made by ``d`` colligations.  This is how a
-    chemist's half-arrows read, two leaving one bond or two reaching one bond, and
-    how the RMechDB codes are read in :func:`rmechdb_readings`.  A hydrogen
-    abstraction is then one homolysis and one colligation.  The reading is accepted
-    only when these moves change every diagonal entry exactly as the step does.
-
-    Parameters
-    ----------
-    changes : chem.Changes
-        The step's bond changes (in electrons, two per bond order) and lone-pair
-        changes.
-
-    Returns
-    -------
-    list of (kind, i, j) or None
-        The moves, or None when no such reading exists.
-    """
-    moves = [(HOMOLYSIS if d < 0 else COLLIGATION, i, j) for i, j, d in changes.bonds for _ in range(abs(d) // 2)]
-    lone = Counter()
-    for kind, i, j in moves:
-        lone[i] += DII[kind]
-        lone[j] += DJJ[kind]
-    return moves if {a: d for a, d in lone.items() if d} == dict(changes.lone) else None
-
-
 def recovery_moves(reactant_be: np.ndarray, product_be: np.ndarray) -> list[tuple] | None:
     """The move multiset of the recovery operator, which reads a product as curly arrows.
 
-    The net change is factorised the way the training bridge factorises it
-    (:func:`models.afm.pair_moves` for pair steps), with two differences that make
-    the reading neutral to the model it is applied to.  Single-electron steps are
-    read by :func:`half_arrow_moves`, which covers every radical step the
-    curators drew, not only the single homolyses the bridge writes.  And nothing
-    is asked of the product beyond conserving electrons: it need not pass
-    Arrow Flow Matching's table, and the moves are not ordered, since the arrows of
-    one elementary step are concerted and compared as a multiset.
+    The net change is factorised exactly as the training bridge factorises it
+    (:func:`models.afm.odd_moves` for steps of odd parity, which reads them by
+    half-arrows as the RMechDB curators draw them, and
+    :func:`models.afm.pair_moves` otherwise).  Two conditions of the bridge are
+    dropped so that the reading is neutral to the model it is applied to: the
+    product need not pass Arrow Flow Matching's table, and the moves are not
+    ordered, since the arrows of one elementary step are concerted and compared as
+    a multiset.  Only conservation of electrons is asked.
 
     Returns
     -------
@@ -994,7 +1017,7 @@ def recovery_moves(reactant_be: np.ndarray, product_be: np.ndarray) -> list[tupl
     if changes.is_empty():
         return []
     odd = any(d % 2 for _, d in changes.lone)
-    return half_arrow_moves(changes) if odd else pair_moves(reactant_be, product_be)
+    return odd_moves(reactant_be, product_be, changes) if odd else pair_moves(reactant_be, product_be)
 
 
 def recovered_arrows(task: tuple[str, str]) -> Counter | None:
@@ -1035,6 +1058,9 @@ def chemist_sources(truth: dict, index: list[int]) -> tuple[dict, dict]:
     atom-mapped model recovered from its top-1 product, and the arrows four models
     compute themselves: Arrow Flow Matching's own trajectory, ELECTRO's electron
     path, and the chains of the two FlowER models read by :func:`internal_arrows`.
+    The fine-tuned flow models enter like the models they come from, recovered
+    from their products and, for Arrow Flow Matching, also read from its own
+    trajectory.
 
     Parameters
     ----------
@@ -1051,16 +1077,17 @@ def chemist_sources(truth: dict, index: list[int]) -> tuple[dict, dict]:
     steps = truth["steps"]
     arrows = {"reference": pmap(recovered_arrows, [steps[i][:2] for i in index])}
     correct = {"reference": [True] * len(index)}
-    for model in MAPPED_MODELS:
-        records = load_dump(model)
-        key = f"{model}_recovered" if model == "afm" else model
+    for name in (*MAPPED_MODELS, *(m + FINETUNED for m in FINETUNE_MODELS)):
+        records = load_dump(name)
+        model = name.removesuffix(FINETUNED)
+        key = f"{name}_recovered" if model == "afm" else name
         correct[key] = [bool(records[i]["ranked"]) and records[i]["ranked"][0] == truth["product"][i] for i in index]
         arrows[key] = pmap(recovered_arrows, [(steps[i][0], top1_mapped(records[i])) for i in index])
         if model == "afm":
-            arrows["afm"] = [chemist_form(records[i]["trace"][0]["moves"]) if records[i]["ranked"]
-                             and not records[i]["trace"][0]["fallback"] else None for i in index]
-            correct["afm"] = correct[key]
-        if model in ("electro", "flower", "flower_discrete"):
+            arrows[name] = [chemist_form(records[i]["trace"][0]["moves"]) if records[i]["ranked"]
+                            and not records[i]["trace"][0]["fallback"] else None for i in index]
+            correct[name] = correct[key]
+        if name in ("electro", "flower", "flower_discrete"):
             payload = [records[i]["paths"][0] if model == "electro" else records[i]["states"] for i in index]
             usable = [records[i]["ranked"] and p is not None for i, p in zip(index, payload)]
             tasks = [(model, steps[i][0], p, top1_mapped(records[i])) for i, p, u in zip(index, payload, usable) if u]
@@ -1074,7 +1101,8 @@ def chemist_sources(truth: dict, index: list[int]) -> tuple[dict, dict]:
 #: mechanism of its own appears twice, read from that mechanism and recovered
 #: from its product, so that native and like-for-like rows sit together.
 SOURCE_ORDER = ("reference", "afm", "afm_recovered", "electro_native", "electro", "flower_discrete_native",
-                "flower_discrete", "flower_native", "flower", "mecht5", "mechllama", "reactron")
+                "flower_discrete", "flower_native", "flower", "mecht5", "mechllama", "reactron", "afm_finetuned",
+                "afm_finetuned_recovered", "flower_discrete_finetuned", "flower_finetuned")
 #: The like-for-like row every other source is paired against.
 PAIRED_AGAINST = "afm_recovered"
 
@@ -1105,19 +1133,20 @@ def split_rows(measure: Callable, arrows: dict, correct: dict, drawn: list, clas
     -------
     list of str
         One LaTeX row per source: the step count and every component of the
-        measure, for correct and then for incorrect candidates.
+        measure, for correct and then for incorrect candidates, the first three
+        places of each column coloured (the ceiling does not compete).
     """
-    rows = []
+    cells = []
     width = len(measure(drawn[members[0]], drawn[members[0]], classes[members[0]]))
     for source in SOURCE_ORDER:
-        cells = []
+        row = []
         for want in (True, False):
             idx = [k for k in members if correct[source][k] == want]
             scores = np.array([measure(arrows[source][k], drawn[k], classes[k]) for k in idx]).reshape(-1, width)
-            cells += [str(len(idx))] + [interval(bootstrap(scores[:, j].tolist())) if len(idx) >= 5 else "--"
-                                        for j in range(width)]
-        rows.append(f"{ROW_NAMES[source]} & " + " & ".join(cells) + r" \\")
-    return rows
+            row += [str(len(idx))] + [bootstrap(scores[:, j].tolist()) if len(idx) >= 5 else "--" for j in range(width)]
+        cells.append(row)
+    shown = ranked_cells(cells, [source != "reference" for source in SOURCE_ORDER])
+    return [f"{ROW_NAMES[source]} & " + " & ".join(row) + r" \\" for source, row in zip(SOURCE_ORDER, shown)]
 
 
 def paired_rows(measure: Callable, arrows: dict, correct: dict, drawn: list, classes: list, members: list[int]) -> list[str]:
@@ -1127,17 +1156,18 @@ def paired_rows(measure: Callable, arrows: dict, correct: dict, drawn: list, cla
     all steps, where a correct product counts as it scores and a missing arrow
     set as zero, and over the steps on which both models are wrong, where the two
     are compared on errors of the same steps.  Each difference is the source
-    minus :data:`PAIRED_AGAINST`, with a 95% paired-bootstrap interval.
+    minus :data:`PAIRED_AGAINST`, with a 95% paired-bootstrap interval.  The first
+    three places of each column are coloured (the ceiling does not compete).
     """
-    rows = []
+    cells = []
     base = [measure(arrows[PAIRED_AGAINST][k], drawn[k], classes[k])[0] for k in members]
     for source in SOURCE_ORDER:
         mine = [measure(arrows[source][k], drawn[k], classes[k])[0] for k in members]
         both = [n for n, k in enumerate(members) if not correct[source][k] and not correct[PAIRED_AGAINST][k]]
-        cells = [interval(bootstrap(mine)), interval(paired_difference(mine, base)), str(len(both)),
-                 interval(paired_difference([mine[n] for n in both], [base[n] for n in both])) if len(both) >= 5 else "--"]
-        rows.append(f"{ROW_NAMES[source]} & " + " & ".join(cells) + r" \\")
-    return rows
+        cells.append([bootstrap(mine), paired_difference(mine, base), str(len(both)),
+                      paired_difference([mine[n] for n in both], [base[n] for n in both]) if len(both) >= 5 else "--"])
+    shown = ranked_cells(cells, [source != "reference" for source in SOURCE_ORDER])
+    return [f"{ROW_NAMES[source]} & " + " & ".join(row) + r" \\" for source, row in zip(SOURCE_ORDER, shown)]
 
 
 def delta_units(reactant_be: np.ndarray, product_be: np.ndarray, classes: np.ndarray) -> Counter:
@@ -1160,18 +1190,17 @@ def why_inexpressible(pair: tuple[str, str]) -> str:
     """Why the training bridge cannot write a step, as one short reason.
 
     The reasons follow the order in which :func:`models.afm.decompose` tests: the
-    product must be a state the stop gate accepts, a single-electron step must be
-    one homolysis or one colligation, the pair change must factor into arrows, and
-    some order of the moves must keep every prefix admissible.
+    product must be a state the stop gate accepts, the change must factor into
+    moves (half-arrows and pair arrows for a step of odd parity, pair arrows
+    otherwise), and some order of the moves must keep every prefix admissible.
     """
     ids, rbe, pbe = step_matrices(*pair)
     changes = extract_changes(rbe, pbe)
     odd = any(d % 2 for _, d in changes.lone)
-    moves = half_arrow_moves(changes) if odd else pair_moves(rbe, pbe)
+    moves = odd_moves(rbe, pbe, changes) if odd else pair_moves(rbe, pbe)
     order = (
         (not in_sector(pbe, ids.astype(np.int64)), "product outside the table"),
-        (odd and moves is not None and len(moves) > 1, "radical step of several half-arrow pairs"),
-        (odd and moves is None, "radical step that mixes pair and single-electron changes"),
+        (odd and moves is None, "radical step with no factorisation into moves"),
         (moves is None, "no factorisation into arrows"),
         (decompose(ids.astype(np.int64), rbe, pbe) is None, "no admissible order of the moves"),
     )
@@ -1808,6 +1837,14 @@ _TABLE = Chem.GetPeriodicTable()
 DRAW_SCALE = 0.82
 #: Distance of a lone-pair dot from its atom's centre.
 LP_RADIUS = 0.50
+#: Radius in cm of a heavy atom's circle and of a hydrogen's, as :data:`PAPER_TIKZ` draws them.
+ATOM_RADIUS = (0.32, 0.26)
+#: Bends tried for an arrow, in degrees, the gentler first.
+ARROW_BENDS = (35, -35, 50, -50, 20, -20, 65, -65, 80, -80)
+#: Room in cm an arrow keeps outside every atom circle when it can.
+ARROW_CLEARANCE = 0.12
+#: Widest drawing in cm, beyond which panels wrap onto a new row.
+DRAW_WIDTH = 30.0
 
 
 def formal_charge(symbol: str, matrix: np.ndarray, i: int) -> int:
@@ -1873,6 +1910,10 @@ class Scene:
         self.pos = {i: tuple(float(v) for v in xy[slot[i]]) for i in self.atoms}
         self.stubs = [(i, tuple(float(v) for v in xy[slot[i]] + 0.45 * (xy[e] - xy[slot[i]])))
                       for (i, _), e in zip(stubs, ends)]
+        #: Offset and lone-pair directions of every state drawn, by node prefix,
+        #: which the arrows drawn on that state are routed around.
+        self.origin: dict[str, np.ndarray] = {}
+        self.pairs: dict[str, dict[int, list[float]]] = {}
 
     def _free_angles(self, i: int, matrix: np.ndarray, count: int) -> list[float]:
         """Directions around atom ``i`` furthest from its bonds, for its lone pairs."""
@@ -1909,6 +1950,8 @@ class Scene:
         """
         before = matrix if previous is None else previous
         dx, dy = shift
+        self.origin[name] = np.array(shift)
+        self.pairs[name] = {}
         lines = [rf"\coordinate ({name}-{i}) at ({x + dx:.3f},{y + dy:.3f});" for i, (x, y) in self.pos.items()]
         for i, (sx, sy) in self.stubs:
             lines.append(rf"\draw[bnd,muted!45] ({name}-{i}) -- ({sx + dx:.3f},{sy + dy:.3f});")
@@ -1930,53 +1973,96 @@ class Scene:
             lines.append(rf"\node[{style}] ({name}-{i}a) at ({name}-{i}) {{{label}}};")
             lone = int(round(matrix[i, i]))
             angles = self._free_angles(i, matrix, lone // 2 + lone % 2)
+            self.pairs[name][i] = angles[: lone // 2]
             if lone // 2:
                 lines.append(rf"\lp{{{name}-{i}}}{{{','.join(f'{a:.0f}' for a in angles[: lone // 2])}}}{{{LP_RADIUS}}}")
             if lone % 2:
                 lines.append(rf"\node[el] at ($({name}-{i})+({angles[-1]:.0f}:{LP_RADIUS})$) {{}};")
         return "\n".join(lines)
 
+    def _clearance(self, name: str, curve: tuple) -> float:
+        """How far a curve stays outside every atom circle of a drawn state, in cm."""
+        points = np.array([_bezier(*curve, t) for t in np.linspace(0.12, 0.88, 20)])
+        centres = np.array([self.pos[i] for i in self.atoms]) + self.origin[name]
+        radii = np.array([ATOM_RADIUS[self.symbols[i] == "H"] for i in self.atoms])
+        return float((np.linalg.norm(points[:, None] - centres[None], axis=-1) - radii).min())
 
-def arrow_tikz(name: str, arrow: tuple, style: str = "pairarrow", label: str = "") -> str:
-    """TikZ of one chemist arrow drawn on a state named ``name``.
+    def _route(self, name: str, start: np.ndarray, end: np.ndarray) -> tuple[tuple, float]:
+        """The curve from ``start`` to ``end``, bent as little as keeps it off the atoms."""
+        curves = [(start, *_bend_controls(start, end, bend), end) for bend in ARROW_BENDS]
+        clear = [self._clearance(name, curve) for curve in curves]
+        best = next((k for k, c in enumerate(clear) if c >= ARROW_CLEARANCE), int(np.argmax(clear)))
+        return curves[best], clear[best]
 
-    A lone-pair arrow leaves its atom towards the atom it bonds to, a bond arrow
-    leaves the middle of its bond, and a migration ends at the middle of the bond
-    it forms.  Homolysis and colligation are drawn as two half-arrows.
+    def arrow(self, name: str, arrow: tuple, style: str = "pairarrow", label: str = "") -> str:
+        """TikZ of one chemist arrow drawn on the state ``name``, routed around the atoms.
 
-    Parameters
-    ----------
-    name : str
-        Node prefix of the state, as given to :meth:`Scene.draw`.
-    arrow : tuple
-        A chemist arrow, see :data:`LB`.
-    style : str
-        TikZ style of the arrow.
-    label : str
-        Text set at the middle of the arrow, such as a probability.
+        A lone-pair arrow leaves one of its atom's lone pairs and points at the
+        atom it bonds to, a bond arrow leaves the middle of its bond, and a
+        migration ends at the middle of the bond it forms.  Homolysis and
+        colligation are drawn as two half-arrows.  Every end point has a mirror
+        variant, and every curve is bent to one side or the other by a few angles;
+        the variant and the bends that keep the arrow farthest outside the atom
+        circles are drawn, the least bent first among those that clear them.
 
-    Returns
-    -------
-    str
-        TikZ commands.
-    """
-    kind, *atoms = arrow
-    at = [f"{name}-{a}" for a in atoms]
-    text = rf" node[midway,font=\tiny,fill=white,inner sep=0.6pt,text opacity=1] {{{label}}}" if label else ""
-    hook = style.replace("pairarrow", "hook")
-    paths = {
-        LB: lambda i, j: [(style, f"($({i})!0.36!35:({j})$)", f"($({j})!0.40!-30:({i})$)", 50)],
-        BA: lambda i, b: [(style, f"($({i})!0.5!({b})$)", f"($({b})!0.42!150:({i})$)", 60)],
-        BB: lambda i, b, k: [(style, f"($({i})!0.5!({b})$)", f"($({b})!0.5!({k})$)", 55)],
-        HO: lambda i, j: [(hook, f"($({i})!0.5!({j})$)", f"($({i})!0.40!40:({j})$)", 45),
-                          (hook, f"($({i})!0.5!({j})$)", f"($({j})!0.40!-40:({i})$)", -45)],
-        CO: lambda i, j: [(hook, f"($({i})!0.40!40:({j})$)", f"($({i})!0.5!({j})$)", 45),
-                          (hook, f"($({j})!0.40!-40:({i})$)", f"($({i})!0.5!({j})$)", -45)],
-    }[kind](*at)
-    return "\n".join(
-        rf"\draw[{s}] {a} to[bend left={bend}]{text if k == 0 else ''} {b};"
-        for k, (s, a, b, bend) in enumerate(paths)
-    )
+        Parameters
+        ----------
+        name : str
+            Node prefix of the state, as given to :meth:`draw`.
+        arrow : tuple
+            A chemist arrow, see :data:`LB`.
+        style : str
+            TikZ style of the arrow.
+        label : str
+            Text set at the middle of the arrow, such as a probability.
+
+        Returns
+        -------
+        str
+            TikZ commands.
+        """
+        kind, *atoms = arrow
+        p = {a: np.array(self.pos[a]) + self.origin[name] for a in atoms}
+        hook = style.replace("pairarrow", "hook")
+        mid = lambda a, b: (p[a] + p[b]) / 2
+        near = lambda a, b, frac, angle: p[a] + frac * _rotate(p[b] - p[a], angle)
+        pair = lambda i, j: [p[i] + LP_RADIUS * np.array([math.cos(math.radians(a)), math.sin(math.radians(a))])
+                             for a in self.pairs[name].get(i, [])] or [near(i, j, 0.36, s) for s in (35, -35)]
+        variants = {
+            LB: lambda i, j: [[(style, s, near(j, i, 0.40, e))] for s in pair(i, j) for e in (-30, 30)],
+            BA: lambda i, b: [[(style, mid(i, b), near(b, i, 0.42, s))] for s in (150, -150)],
+            BB: lambda i, b, k: [[(style, mid(i, b), mid(b, k))]],
+            HO: lambda i, j: [[(hook, mid(i, j), near(i, j, 0.40, s)), (hook, mid(i, j), near(j, i, 0.40, -s))]
+                              for s in (40, -40)],
+            CO: lambda i, j: [[(hook, near(i, j, 0.40, s), mid(i, j)), (hook, near(j, i, 0.40, -s), mid(i, j))]
+                              for s in (40, -40)],
+        }[kind](*atoms)
+        routed = [[(s, *self._route(name, a, b)) for s, a, b in segments] for segments in variants]
+        score = [min(c for _, _, c in segments) for segments in routed]
+        chosen = routed[next((k for k, c in enumerate(score) if c >= ARROW_CLEARANCE), int(np.argmax(score)))]
+        lines = [rf"\draw[{s}] ({a[0]:.3f},{a[1]:.3f}) .. controls ({b[0]:.3f},{b[1]:.3f}) and "
+                 rf"({c[0]:.3f},{c[1]:.3f}) .. ({d[0]:.3f},{d[1]:.3f});" for s, (a, b, c, d), _ in chosen]
+        middle = _bezier(*chosen[0][1], 0.5)
+        text = (rf"\node[font=\tiny,fill=white,inner sep=0.6pt] at ({middle[0]:.3f},{middle[1]:.3f}) {{{label}}};"
+                if label else "")
+        return "\n".join(lines) + text
+
+
+def _rotate(v: np.ndarray, angle: float) -> np.ndarray:
+    """``v`` turned by ``angle`` degrees counter-clockwise."""
+    c, s = math.cos(math.radians(angle)), math.sin(math.radians(angle))
+    return np.array([c * v[0] - s * v[1], s * v[0] + c * v[1]])
+
+
+def _bend_controls(start: np.ndarray, end: np.ndarray, bend: float) -> tuple[np.ndarray, np.ndarray]:
+    """The control points TikZ's ``bend left=bend`` gives a curve from ``start`` to ``end``."""
+    reach = 0.3915 * (end - start)
+    return start + _rotate(reach, bend), end - _rotate(reach, -bend)
+
+
+def _bezier(a: np.ndarray, b: np.ndarray, c: np.ndarray, d: np.ndarray, t: float) -> np.ndarray:
+    """The point at parameter ``t`` of the cubic Bezier curve with control points ``a`` to ``d``."""
+    return (1 - t) ** 3 * a + 3 * (1 - t) ** 2 * t * b + 3 * (1 - t) * t ** 2 * c + t ** 3 * d
 
 
 def atom_name(symbols: list[str], i: int) -> str:
@@ -1991,8 +2077,11 @@ def move_label(symbols: list[str], move: tuple) -> str:
 
 
 def trajectory_tikz(scene: Scene, states: list[np.ndarray], moves: list[tuple], captions: list[str],
-                    per_row: int = 4, gap: float = 2.4, prefix: str = "s") -> tuple[str, float]:
+                    width: float = DRAW_WIDTH, gap: float = 2.4, prefix: str = "s") -> tuple[str, float, float]:
     """TikZ of a move sequence, one state per panel, the moves as labelled arrows.
+
+    Every panel is drawn at the one scale of :data:`DRAW_SCALE`, and the panels
+    wrap onto a new row where the next one would pass ``width``.
 
     Parameters
     ----------
@@ -2004,8 +2093,8 @@ def trajectory_tikz(scene: Scene, states: list[np.ndarray], moves: list[tuple], 
         The move between each consecutive pair of states.
     captions : list of str
         Text under each state.
-    per_row : int
-        Panels per row.
+    width : float
+        Widest row in cm.
     gap : float
         Horizontal room between panels, where the move arrows go.
     prefix : str
@@ -2014,10 +2103,12 @@ def trajectory_tikz(scene: Scene, states: list[np.ndarray], moves: list[tuple], 
     Returns
     -------
     tuple
-        The TikZ commands and how far they reach below the origin, captions
-        included; above the origin they reach ``scene.height``.
+        The TikZ commands, how far they reach below the origin, captions
+        included (above the origin they reach ``scene.height``), and how wide
+        they are.
     """
     step_x, step_y = scene.width + gap, scene.height + 1.9
+    per_row = max(1, int((width - scene.width) // step_x) + 1)
     lines = []
     for k, state in enumerate(states):
         row, col = divmod(k, per_row)
@@ -2030,4 +2121,4 @@ def trajectory_tikz(scene: Scene, states: list[np.ndarray], moves: list[tuple], 
             lines.append(rf"\node[font=\tiny,anchor=south,align=center] at ({(start + x - 0.35) / 2:.3f},{y + scene.height / 2 + 0.1:.3f}) "
                          rf"{{{move_label(scene.symbols, moves[k - 1])}}};")
     rows = (len(states) - 1) // per_row + 1
-    return "\n".join(lines), (rows - 1) * step_y + 0.8
+    return "\n".join(lines), (rows - 1) * step_y + 0.8, min(len(states), per_row) * step_x - gap

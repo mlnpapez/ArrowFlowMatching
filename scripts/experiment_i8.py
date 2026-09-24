@@ -21,8 +21,9 @@ import torch
 from chem import canonical_match_smiles
 from scripts.experiment_dump import afm_candidates
 from scripts.utils import (
-    ANALYSIS_GPU, GPU, ROOT, SOURCE_TAGS, Scene, afm_trace, autocast, batches, bootstrap, electro_candidates, experiment, load_model,
-    load_truth, prefix_states, save_figure, STACKED_LABELS, stacked, step_matrices, trajectory_tikz,
+    ANALYSIS_GPU, GPU, ROOT, SOURCE_TAGS, STACKED_LABELS, Scene, afm_trace, autocast, batches, bootstrap, drawing_width,
+    electro_candidates, experiment, load_model, load_truth, prefix_states, save_figure, stacked, step_matrices,
+    trajectory_tikz,
 )
 
 NAME = "experiment_i8"
@@ -167,13 +168,14 @@ def draw_example(results: dict, kinds: dict) -> None:
                key=lambda i: sizes[i])
     reactant, product, _ = steps[pick]
     ids, rbe, _ = step_matrices(reactant, product)
-    blocks, cursor = [], 0.0
+    blocks, cursor, widest = [], 0.0, 0.0
     both = [prefix_states(rbe, runs[k][pick]["moves"]) for k in (0, 1)]
     scene = Scene(ids, both[0] + both[1][1:])
     for k, title in ((0, "(a) unedited: the recorded product"), (1, "(b) second move forced: another recorded product")):
         moves = runs[k][pick]["moves"]
         labels = [r"$B^r$"] + [rf"$x_{{{j}}}$" for j in range(1, len(moves))] + [r"product"]
-        drawing, depth = trajectory_tikz(scene, both[k], moves, labels, per_row=4, prefix=f"k{k}s")
+        drawing, depth, width = trajectory_tikz(scene, both[k], moves, labels, prefix=f"k{k}s")
+        widest = max(widest, width)
         y = cursor - scene.height - 1.0
         cursor = y - depth - 0.5
         blocks.append(rf"\begin{{scope}}[shift={{(0,{y:.3f})}}]\node[pcap, anchor=south west] at (-0.3,{scene.height + 0.5:.3f}) "
@@ -186,7 +188,7 @@ def draw_example(results: dict, kinds: dict) -> None:
     )
     save_figure(ROOT / "outputs" / NAME / "counterfactual_examples",
                 r"\begin{tikzpicture}[font=\small]" + "".join(blocks) + r"\end{tikzpicture}",
-                "I8. An edited arrow completed to another recorded product", caption, "17cm", fit=True)
+                "I8. An edited arrow completed to another recorded product", caption, drawing_width(widest))
 
 
 if __name__ == "__main__":

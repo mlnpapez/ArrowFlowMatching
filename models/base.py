@@ -488,8 +488,8 @@ class BaseMechModel(pl.LightningModule, abc.ABC):
     def on_validation_epoch_end(self) -> None:
         """Log the epoch's validation Top-1 accuracy and validity to the progress bar."""
         if self._val_count > 0:
-            self.log("val_top1", self._val_hits / self._val_count, prog_bar=True)
-            self.log("val_validity", self._val_valid / self._val_count, prog_bar=True)
+            self.log("val_top1", self._val_hits / self._val_count, prog_bar=True, sync_dist=True)
+            self.log("val_validity", self._val_valid / self._val_count, prog_bar=True, sync_dist=True)
 
     def on_test_epoch_start(self) -> None:
         """Initialize per-test-epoch accumulators."""

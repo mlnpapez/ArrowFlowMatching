@@ -38,7 +38,7 @@ from sklearn.preprocessing import StandardScaler
 from chem import ELEM_LIST
 from scripts.utils import (
     ANALYSIS_GPU, DISPLAY_NAMES, GPU, NUM_MOVES, ROOT, autocast, batches, color, experiment, load_model,
-    load_truth, prefix_states, random_part, save_figure, step_matrices,
+    load_truth, prefix_states, random_part, ranked_cells, save_figure, step_matrices,
 )
 
 NAME = "experiment_i7"
@@ -207,17 +207,19 @@ def report(results: dict) -> None:
     )
     save_figure(ROOT / "outputs" / NAME / "probe_precision", body,
                 "I7. What do the encoders know about electron flow?", caption, "16.5cm")
-    rows = " ".join(
-        f"{text} & " + " & ".join(f"{scores[key][label][0]:.3f} & {scores[key][label][1]:.3f}" for label in LABELS) + r" \\"
-        for key, text, _ in series
-    )
+    # The random label is a control at its base rate, so its column does not compete.
+    grid = [[f"{scores[key][label][m]:.3f}" if label == "random" else (scores[key][label][m],)
+             for label in LABELS for m in (0, 1)] for key, _, _ in series]
+    cells = ranked_cells(grid, [True] * len(grid), show=lambda s: f"{s[0]:.3f}")
+    rows = " ".join(f"{text} & " + " & ".join(row) + r" \\" for (_, text, _), row in zip(series, cells))
     header = " & ".join(rf"\multicolumn{{2}}{{c}}{{{label}}}" for label in LABELS)
     rule = "".join(rf"\cmidrule(lr){{{2 + 2 * k}-{3 + 2 * k}}}" for k in range(len(LABELS)))
     table = (r"\begin{tabular}{@{}l" + "rr" * len(LABELS) + r"@{}}\toprule encoder & " + header + r" \\" + rule
              + " & " + " & ".join(["AUROC & AP"] * len(LABELS)) + r" \\ \midrule " + rows + r"\bottomrule\end{tabular}")
     save_figure(ROOT / "outputs" / NAME / "probe_table", table, "I7. Probe scores in numbers",
                 r"AUROC and average precision (AP) on the held-out atoms. The AP of a random score equals the base "
-                r"rate of the label.", "19cm")
+                r"rate of the label. The first three places of each column but the random control are coloured "
+                r"as in the paper's table.", "19cm")
 
 
 if __name__ == "__main__":

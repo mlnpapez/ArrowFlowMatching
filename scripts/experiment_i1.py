@@ -16,6 +16,7 @@ Outputs in ``outputs/experiment_i1``:
   timing errors.
 """
 import numpy as np
+from omegaconf import OmegaConf
 
 from scripts.utils import (
     ANALYSIS_CPU, ROOT, bootstrap, decompose, experiment, load_dump, load_truth, pmap, prefix_states, random_part,
@@ -61,7 +62,8 @@ def compute() -> dict:
     ]
     population = sum(random_part(s) for s in truth["steps"])
     return {"rows": np.array(rows, dtype=int), "unusable": population - len(keep), "steps": population,
-            "fallback": sum(records[i]["trace"][0]["fallback"] for i in keep)}
+            "fallback": sum(records[i]["trace"][0]["fallback"] for i in keep),
+            "budget": int(OmegaConf.load(ROOT / "configs" / "model" / "afm.yaml").max_moves)}
 
 
 def _timing(rows: np.ndarray) -> list[float]:
@@ -115,7 +117,7 @@ def report(results: dict) -> None:
     n_correct, n_wrong = int(correct.sum()), int((~correct).sum())
     caption = (
         rf"Top-1 trajectories of Arrow Flow Matching (nano) on the {len(rows):,} steps of the random part of the "
-        rf"analysis subset ({results['steps']:,} steps) whose step the alphabet can express, against the reference "
+        rf"analysis subset ({results['steps']:,} steps) whose step the training bridge can write, against the reference "
         r"decomposition, the path the model is trained on. For a correct candidate the reference is the path to "
         r"the matrix the trajectory actually reached, which may be another Kekule form of the recorded product. "
         r"(a) Row $r$ gives, for the steps whose reference has $r$ moves, how the predicted move count "
@@ -149,7 +151,7 @@ def report(results: dict) -> None:
         rf"\quad of which stopped early & {cell(bootstrap(wrong[:, 1] < wrong[:, 0]))} \\"
         rf"\quad of which stopped late & {cell(bootstrap(wrong[:, 1] > wrong[:, 0]))} \\ \midrule "
         rf"top-1 trajectories that never stop within the budget & {cell(unstopped)} \\"
-        rf"steps the alphabet cannot express (left out) & {results['unusable']:,} \\"
+        rf"steps the training bridge cannot write (left out) & {results['unusable']:,} \\"
         rf"correct candidates whose reached matrix has a reference path of another length & {int((rows[:, 2] & (rows[:, 0] != rows[:, 4])).sum()):,} \\"
         rf"top-1 candidates emitted by the fallback (the reactant) & {results['fallback']:,} \\"
         r"\bottomrule\end{tabular}"
@@ -160,7 +162,7 @@ def report(results: dict) -> None:
         r"identity steps, the share on which the trajectory stops before any move. An incorrect "
         r"candidate that stopped on time has the reference's number of moves but not its product, "
         r"so its error lies in which moves were taken, not in when the chain ended. A trajectory "
-        r"that never stops within the budget of twelve moves emits the last state at which stopping "
+        rf"that never stops within the budget of {results['budget']} moves emits the last state at which stopping "
         r"was admissible. Intervals are 95\% bootstrap intervals over steps."
     )
     save_figure(ROOT / "outputs" / NAME / "stop_table", body, "I1. The stop move in numbers", caption, "13cm")

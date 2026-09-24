@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import itertools
 import re
 from dataclasses import dataclass, field
 
@@ -790,6 +791,36 @@ def electron_arrows(reactant_be: np.ndarray, product_be: np.ndarray) -> list[Arr
     if not np.allclose(current, product_be):
         return None
     return arrows
+
+
+def searched_arrows(reactant_be: np.ndarray, product_be: np.ndarray, tries: int = 64) -> list[Arrow] | None:
+    """:func:`electron_arrows`, searched over relabellings of the atoms when the greedy walk fails.
+
+    The walks of :func:`_alternating_walks` are chosen greedily in atom order, so
+    a factorisation that exists can be missed.  Every conserving redistribution
+    has one (Flamm, Müller and Stadler, arXiv:2311.13492), and relabelling the
+    atoms changes the greedy choices.  The first relabelling, in a fixed seeded
+    order, whose walks consume every change gives the arrows, mapped back to the
+    original atoms.  A step the greedy walk already factorises keeps its arrows.
+
+    Parameters
+    ----------
+    reactant_be, product_be : np.ndarray
+        Symmetric BE matrices (same atom indexing).
+    tries : int
+        Relabellings tried after the identity.
+
+    Returns
+    -------
+    list of Arrow or None
+        Typed arrows over the original atoms, or ``None`` if no relabelling works.
+    """
+    n = len(reactant_be)
+    rng = np.random.default_rng(0)
+    orders = itertools.chain([np.arange(n)], (rng.permutation(n) for _ in range(tries)))
+    found = ((o, electron_arrows(reactant_be[np.ix_(o, o)], product_be[np.ix_(o, o)])) for o in orders)
+    order, arrows = next(((o, a) for o, a in found if a is not None), (None, None))
+    return None if arrows is None else [tuple(int(order[a]) for a in arrow) for arrow in arrows]
 
 
 def apply_arrow(be: np.ndarray, arrow: Arrow) -> np.ndarray:

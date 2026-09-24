@@ -23,13 +23,16 @@ curator's arrows).
 import numpy as np
 
 from scripts.utils import (
-    ANALYSIS_CPU, BB, CHEMIST_GROUPS, MAPPED_MODELS, ROOT, DISPLAY_NAMES, Scene, arrow_tikz, bootstrap,
-    chemist_form, chemist_sources, delta_units, expand, experiment, f1, interval, load_dump, load_results,
-    load_truth, paired_difference, paired_rows, prefix_states, save_figure, split_rows, step_matrices,
-    symmetry_classes, top1_mapped, trajectory_tikz, up_to_symmetry,
+    ANALYSIS_CPU, BB, CHEMIST_GROUPS, DISPLAY_NAMES, DRAW_WIDTH, FINETUNE_MODELS, FINETUNED, MAPPED_MODELS,
+    PLACES_NOTE, ROOT, Scene, bootstrap, chemist_form, chemist_sources, delta_units, drawing_width, expand,
+    experiment, f1, load_dump, load_results, load_truth, paired_difference, paired_rows, prefix_states,
+    ranked_cells, save_figure, split_rows, step_matrices, symmetry_classes, top1_mapped, trajectory_tikz,
+    up_to_symmetry,
 )
 
 NAME = "experiment_i6"
+#: The models of the net-change table: every atom-mapped model and the fine-tuned flow models.
+NET_MODELS = (*MAPPED_MODELS, *(m + FINETUNED for m in FINETUNE_MODELS))
 
 
 def single_arrows(moves):
@@ -67,9 +70,9 @@ def compute() -> dict:
     arrows, correct = chemist_sources(truth, index)
     classes = [symmetry_classes(steps[i][0]) for i in index]
     net = {}
-    for model in MAPPED_MODELS:
-        records = load_dump(model)
-        net[model] = [net_change_f1(steps[i][0], top1_mapped(records[i]), steps[i][1], c) for i, c in zip(index, classes)]
+    for name in NET_MODELS:
+        records = load_dump(name)
+        net[name] = [net_change_f1(steps[i][0], top1_mapped(records[i]), steps[i][1], c) for i, c in zip(index, classes)]
     afm = load_dump("afm")
     return {"index": index, "drawn": [chemist[steps[i][:2]] for i in index], "arrows": arrows, "correct": correct,
             "classes": classes, "net": net, "steps": [steps[i] for i in index],
@@ -77,22 +80,30 @@ def compute() -> dict:
                           for i in index]}
 
 
-def net_row(model: str, results: dict, members: list[int]) -> str:
-    """One row of the net-change table: the mean over the group, and paired differences from Arrow Flow Matching."""
-    key = "afm_recovered" if model == "afm" else model
-    mine = [results["net"][model][k] for k in members]
+def net_rows(results: dict, members: list[int]) -> list[str]:
+    """Rows of the net-change table: the mean over the group, and paired differences from Arrow Flow Matching.
+
+    The first three places of each column are coloured as in the paper's table.
+    """
     base = [results["net"]["afm"][k] for k in members]
-    both = [n for n, k in enumerate(members) if not results["correct"][key][k] and not results["correct"]["afm_recovered"][k]]
-    cells = [interval(bootstrap(mine)), interval(paired_difference(mine, base)), str(len(both)),
-             interval(paired_difference([mine[n] for n in both], [base[n] for n in both])) if len(both) >= 5 else "--"]
-    return f"{DISPLAY_NAMES[model]} & " + " & ".join(cells) + r" \\"
+    cells = []
+    for name in NET_MODELS:
+        key = f"{name}_recovered" if name.startswith("afm") else name
+        mine = [results["net"][name][k] for k in members]
+        both = [n for n, k in enumerate(members)
+                if not results["correct"][key][k] and not results["correct"]["afm_recovered"][k]]
+        cells.append([bootstrap(mine), paired_difference(mine, base), str(len(both)),
+                      paired_difference([mine[n] for n in both], [base[n] for n in both]) if len(both) >= 5 else "--"])
+    names = [DISPLAY_NAMES[n.removesuffix(FINETUNED)] + (" fine-tuned" if n.endswith(FINETUNED) else "")
+             for n in NET_MODELS]
+    return [f"{name} & " + " & ".join(row) + r" \\" for name, row in zip(names, ranked_cells(cells, [True] * len(cells)))]
 
 
 def report(results: dict) -> None:
     """The agreement tables and the drawn trajectories."""
     drawn, arrows, correct, classes = results["drawn"], results["arrows"], results["correct"], results["classes"]
     tags = [s[2] for s in results["steps"]]
-    split, paired, net_rows = [], [], []
+    split, paired, nets = [], [], []
     for group, group_tags in CHEMIST_GROUPS:
         members = [k for k, t in enumerate(tags) if t in group_tags]
         title = rf"\emph{{{group}}} ({len(members)} steps)"
@@ -100,8 +111,8 @@ def report(results: dict) -> None:
                      + " ".join(split_rows(measures, arrows, correct, drawn, classes, members)))
         paired.append(rf"\midrule\multicolumn{{5}}{{@{{}}l}}{{{title}}} \\ \midrule "
                       + " ".join(paired_rows(arrow_f1, arrows, correct, drawn, classes, members)))
-        net_rows.append(rf"\midrule\multicolumn{{5}}{{@{{}}l}}{{{title}}} \\ \midrule "
-                        + " ".join(net_row(model, results, members) for model in MAPPED_MODELS))
+        nets.append(rf"\midrule\multicolumn{{5}}{{@{{}}l}}{{{title}}} \\ \midrule "
+                    + " ".join(net_rows(results, members)))
     table = (
         r"\begin{tabular}{@{}lrrrrrrrr@{}}\toprule & \multicolumn{4}{c}{correct top-1} & \multicolumn{4}{c}{incorrect top-1} \\"
         r"\cmidrule(lr){2-5}\cmidrule(lr){6-9} source of the arrows & steps & exact arrows & arrow F1 & exact moves "
@@ -125,6 +136,7 @@ def report(results: dict) -> None:
         rf"are missing on {missing} and differ otherwise on {len(drawn) - same - merge - missing}; it draws "
         rf"{migrations_ref} bond migrations where the curators draw {migrations_drawn}. An incorrect product can "
         r"never carry the curator's arrows, so the informative number for incorrect candidates is the arrow F1."
+        + PLACES_NOTE
     )
     save_figure(ROOT / "outputs" / NAME / "chemist_agreement", table,
                 "I6. Do the predicted arrows agree with the chemist's?", caption, "20cm")
@@ -137,20 +149,20 @@ def report(results: dict) -> None:
         r"The arrow F1 of the previous table compared on the same steps. \emph{All steps}: the mean over every "
         r"step of the group, and its difference from Arrow Flow Matching recovered from its product. \emph{Both "
         r"wrong}: the difference on the steps where both models' top-1 candidates are wrong. Differences carry "
-        r"95\% paired-bootstrap intervals."
+        r"95\% paired-bootstrap intervals." + PLACES_NOTE
     )
     save_figure(ROOT / "outputs" / NAME / "chemist_paired", table, "I6. Arrow F1 compared on the same steps",
                 caption, "17cm")
     table = (
         r"\begin{tabular}{@{}lrrrr@{}}\toprule & \multicolumn{2}{c}{all steps} & \multicolumn{2}{c}{both wrong} \\"
         r"\cmidrule(lr){2-3}\cmidrule(lr){4-5} model & net-change F1 & difference & steps & difference \\ "
-        + " ".join(net_rows) + r"\bottomrule\end{tabular}"
+        + " ".join(nets) + r"\bottomrule\end{tabular}"
     )
     caption = (
         r"Agreement of every model's top-1 product with the recorded product on its net change, the multiset of "
         r"signed unit changes of the bond--electron matrix over symmetry classes. No factorisation into arrows "
         r"enters, so no drawing convention can favour a model. Differences are from Arrow Flow Matching, with "
-        r"95\% paired-bootstrap intervals."
+        r"95\% paired-bootstrap intervals." + PLACES_NOTE
     )
     save_figure(ROOT / "outputs" / NAME / "net_change", table, "I6. Net change of the products, free of convention",
                 caption, "15cm")
@@ -166,17 +178,19 @@ def draw_examples(results: dict) -> None:
     wrong = [k for k in candidates if not correct[k] and 1 <= len(moves[k]) <= 3]
     shift_step = next((k for k in right if any(a[0] == BB for a in drawn[k])), right[0])
     chosen = [shift_step, next(k for k in right if k != shift_step)] + wrong[:1]
-    blocks, cursor = [], 0.0
+    blocks, cursor, widest = [], 0.0, 0.0
     for e, k in enumerate(chosen):
         reactant, product, _ = steps[k]
         ids, rbe, _ = step_matrices(reactant, product)
         states = prefix_states(rbe, moves[k])
         scene = Scene(ids, states, {a for arrow in drawn[k] for a in arrow[1:]})
         curator = scene.draw(f"c{e}", rbe) + "\n" + "\n".join(
-            arrow_tikz(f"c{e}", a, "pairarrow,okc") for a in drawn[k].elements())
+            scene.arrow(f"c{e}", a, "pairarrow,okc") for a in drawn[k].elements())
         labels = [r"$B^r$"] + [rf"$x_{{{j}}}$" for j in range(1, len(states) - 1)] + [r"$B^p$"]
-        trajectory, depth = trajectory_tikz(scene, states, moves[k], labels, per_row=4, prefix=f"e{e}s")
-        own = "\n".join(arrow_tikz(f"e{e}s0", a) for a in chemist_form(moves[k]).elements())
+        trajectory, depth, width = trajectory_tikz(scene, states, moves[k], labels, DRAW_WIDTH - scene.width - 2.2,
+                                                   prefix=f"e{e}s")
+        widest = max(widest, scene.width + 2.2 + width)
+        own = "\n".join(scene.arrow(f"e{e}s0", a) for a in chemist_form(moves[k]).elements())
         verdict = "recorded product" if correct[k] else "not the recorded product"
         y = cursor - scene.height - 1.0
         cursor = y - depth - 0.5
@@ -199,7 +213,7 @@ def draw_examples(results: dict) -> None:
     )
     save_figure(ROOT / "outputs" / NAME / "chemist_trajectories",
                 r"\begin{tikzpicture}[font=\small]" + "".join(blocks) + r"\end{tikzpicture}",
-                "I6. Predicted trajectories beside the chemist's arrows", caption, "18cm", fit=True)
+                "I6. Predicted trajectories beside the chemist's arrows", caption, drawing_width(widest))
 
 
 if __name__ == "__main__":

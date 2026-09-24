@@ -5,7 +5,9 @@ Each model is trained at sizes nano < micro < mini < small < base (base is the
 canonical ~20M config), then evaluated on the full test split.  Runs are named
 ``{model}_{size}`` under ``outputs/runs``.  Small sizes of the lighter models
 train on the A100 queue, everything else on the H200 queue; both queues are
-defined in :mod:`scripts.utils`.
+defined in :mod:`scripts.utils`.  A model in ``MULTI_GPU`` (Arrow Flow Matching)
+instead trains data-parallel on the four GPUs of one fast-queue node, for the
+epochs its config sets, and is evaluated in separate jobs once it has trained.
 
 The figures of the sweep are drawn into ``outputs/experiment_sizes``: the
 parameters-against-metrics figure under each regime a run is evaluated in, and
@@ -16,6 +18,7 @@ Run from the repository root::
     python -m scripts.experiment_sizes                  # train and evaluate everything
     python -m scripts.experiment_sizes afm:mini         # one model at one width
     python -m scripts.experiment_sizes afm --eval-only  # rescore existing checkpoints
+    python -m scripts.experiment_sizes afm:nano --eval-only --after 123   # once job 123 has ended
     python -m scripts.experiment_sizes --report-only    # redraw every figure
     python -m scripts.experiment_sizes --param-scan     # parameter count of every rung
 """
@@ -32,9 +35,9 @@ from pylatex import Document, NoEscape, TikZ
 from data import load_steps
 from utils import composite_score
 from scripts.utils import (
-    EVAL, EVAL_ONLY_FLAG, GAPS, GPU, MAX_EPOCHS, MEM, MODEL_COLORS,
-    MODEL_MARKS, MODEL_PATTERNS, MODELS, REPORT_ONLY_FLAG, SIZE_NAMES, SIZES, TRAIN_A100,
-    TRAIN_H200, full_legend, output_dir, submit,
+    AFTER_FLAG, EVAL, EVAL_ONLY_FLAG, GAPS, GPU, MAX_EPOCHS, MEM, MODEL_COLORS, MODEL_MARKS, MODEL_PATTERNS, MODELS,
+    MULTI_GPU, MULTI_LINKS, REPORT_ONLY_FLAG, SIZE_NAMES, SIZES, TRAIN_A100, TRAIN_H200, TRAIN_MULTI, full_legend,
+    output_dir, submit,
 )
 
 #: Flag that prints the parameter count of every rung instead of submitting.
@@ -423,7 +426,7 @@ def scaling_figure(series: Dict[str, dict], regime: str, output_file: Path) -> N
 #: kept separate rather than combined so that neither hides the other: column four
 #: changes only the ordering of the very same beam, column five changes only what
 #: the ordering is scored against.
-PROTOCOLS = [
+COMPARISON_PROTOCOLS = [
     ("beam", "score", "", "Beam"),
     ("sample", "score", "", "Sampling, by score"),
     ("sample", "frequency", "", "Sampling, by frequency"),
@@ -537,7 +540,7 @@ def comparison_metrics(runs_dir: Path, size: str) -> Dict[str, Dict[str, dict]]:
         FlowER's missing beam column is represented.
     """
     out: Dict[str, Dict[str, dict]] = {}
-    for decode, ranking, suffix, _ in PROTOCOLS:
+    for decode, ranking, suffix, _ in COMPARISON_PROTOCOLS:
         found = {}
         for model in MODELS:
             path = (runs_dir / f"{model}_{size}"
@@ -808,7 +811,7 @@ def comparison_figure(metrics: Dict[str, Dict[str, dict]], size: str, output_fil
         pic.append(NoEscape(r"\pgfplotsset{every tick label/.append style={font=\footnotesize}}"))
         pic.append(NoEscape(
             rf"\begin{{groupplot}}[group style={{group name=g, "
-            rf"group size={len(PROTOCOLS)} by {len(ROWS)}, "
+            rf"group size={len(COMPARISON_PROTOCOLS)} by {len(ROWS)}, "
             r"horizontal sep=52pt, vertical sep=62pt}, "
             r"height=6cm, width=6.5cm, label style={font=\footnotesize}, "
             # Two-line, centred titles keep the long protocol label from running
@@ -817,7 +820,7 @@ def comparison_figure(metrics: Dict[str, Dict[str, dict]], size: str, output_fil
         ))
         panel = 0
         for kind, key, ylabel, title in ROWS:
-            for decode, ranking, suffix, label in PROTOCOLS:
+            for decode, ranking, suffix, label in COMPARISON_PROTOCOLS:
                 found = metrics[f"{decode}_{ranking}{suffix}"]
                 full_title = rf"{_panel_label(panel)}) {title}\\{label}"
                 # The legend rides on one panel only; every other panel repeats
@@ -835,7 +838,7 @@ def comparison_figure(metrics: Dict[str, Dict[str, dict]], size: str, output_fil
         # The column key and the title stack upward off the first row, each
         # anchored to the one below it, so neither has to be positioned by a
         # hand-tuned offset that a change in wording would invalidate.
-        middle = (len(PROTOCOLS) + 1) // 2
+        middle = (len(COMPARISON_PROTOCOLS) + 1) // 2
         pic.append(NoEscape(
             rf"\node[anchor=south, yshift=1.0cm, text width={_NOTE_WIDTH}, align=left] "
             rf"(colkey) at (g c{middle}r1.north) {{{_column_key()}}};"
@@ -897,20 +900,48 @@ def report() -> None:
             comparison_figure(metrics, size, out / f"model_comparison_{size}")
 
 
+def submit_multi_gpu(model: str, size: str) -> str:
+    """Submit the data-parallel training chain of one run and return its last job id.
+
+    One process per GPU is launched by ``srun``, without CPU binding, which a job
+    submitted from inside another job step would otherwise inherit and fail to
+    satisfy.  The epochs, batch and rate come
+    from the model's config, and every link resumes from ``last.ckpt``.
+    """
+    devices = MULTI_GPU[model]
+    name = f"{model}_{size}"
+    body = f"srun --cpu-bind=none python train.py model={model} model_name={name} {' '.join(SIZES[model][size])}\n"
+    gres = f"#SBATCH --gres=gpu:{devices}\n#SBATCH --ntasks-per-node={devices}"
+    prev_id = ""
+    for link in range(MULTI_LINKS):
+        prev_id = submit(f"{name}_train", TRAIN_MULTI, str(devices * int(MEM)), body, gres=gres,
+                         after=prev_id, kind="afterany")
+        print(f"Submitted {name} training on {devices} GPUs, link {link + 1}/{MULTI_LINKS}, as job {prev_id}")
+    return prev_id
+
+
 def submit_sweep(args: list[str]) -> None:
-    """Submit the training and evaluation jobs the command line names."""
+    """Submit the training and evaluation jobs the command line names.
+
+    A model in :data:`MULTI_GPU` trains in a chain of its own, once per size, and
+    its evaluations wait for it.  Every other model trains and evaluates in one job.
+    """
     eval_only = EVAL_ONLY_FLAG in args
-    for model, size, decode, ranking in _decode_jobs(
-        _jobs([a for a in args if a != EVAL_ONLY_FLAG]), eval_only
-    ):
+    after = args[args.index(AFTER_FLAG) + 1] if AFTER_FLAG in args else ""
+    names = [a for a in args if a not in (EVAL_ONLY_FLAG, AFTER_FLAG, after)]
+    trained: dict[tuple[str, str], str] = {}
+    for model, size, decode, ranking in _decode_jobs(_jobs(names), eval_only):
         overrides = SIZES[model][size]
         name = f"{model}_{size}"
+        multi = model in MULTI_GPU and not eval_only
+        if multi and (model, size) not in trained:
+            trained[(model, size)] = submit_multi_gpu(model, size)
         # An eval pass is a single test-split sweep, so it needs neither the training
         # chain nor its multi-day reservation on a long queue.
-        queue = EVAL if eval_only else train_queue(model, size)
+        queue = EVAL if eval_only or multi else train_queue(model, size)
         n_links = CHAIN_LINKS if queue == TRAIN_H200 else 1
         ov = " ".join(overrides)
-        train = "" if eval_only else (
+        train = "" if eval_only or multi else (
             f"echo '=== Training {name} ==='\n"
             f"python train.py model={model} model_name={name} +model.max_epochs={MAX_EPOCHS} {ov}\n"
         )
@@ -921,15 +952,15 @@ def submit_sweep(args: list[str]) -> None:
             f"model.ranking={ranking} {ov}\n"
             f"echo '=== Done {name} ({decode}/{ranking}) ==='\n"
         )
-        prev_id = ""
+        prev_id = trained.get((model, size), after)
         for link in range(n_links):
             job_id = submit(
                 f"{name}_{decode}_{ranking}", queue, MEM, body, gres=GPU,
                 after=prev_id, kind="afterany",
             )
-            after = f" after {prev_id}" if prev_id else ""
+            waits = f" after {prev_id}" if prev_id else ""
             print(f"Submitted {name} ({decode}/{ranking}) link {link + 1}/{n_links} "
-                  f"as job {job_id} on {queue[0]}{after}")
+                  f"as job {job_id} on {queue[0]}{waits}")
             prev_id = job_id
 
 

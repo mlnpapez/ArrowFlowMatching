@@ -19,7 +19,7 @@ with its alternative first arrows and their probabilities).
 import numpy as np
 
 from scripts.utils import (
-    ANALYSIS_CPU, ROOT, Scene, arrow_tikz, bootstrap, chemist_form, color, experiment, load_dump,
+    ANALYSIS_CPU, ROOT, Scene, bootstrap, chemist_form, color, drawing_width, experiment, load_dump,
     changed_atoms, load_truth, pmap, prefix_states, random_part, save_figure, step_matrices, trajectory_tikz,
 )
 
@@ -145,12 +145,12 @@ def report(results: dict) -> None:
     alternatives = [(m, p) for m, p in example["top"][0]]
     focus = {a for m, _ in alternatives for a in m[1:]}
     scene = Scene(ids, states, focus)
-    drawing, _ = trajectory_tikz(
+    drawing, _, width = trajectory_tikz(
         scene, states, moves,
-        [r"$B^r$"] + [rf"$x_{{{k}}}$" for k in range(1, len(moves))] + [r"$B^p$"], per_row=3,
+        [r"$B^r$"] + [rf"$x_{{{k}}}$" for k in range(1, len(moves))] + [r"$B^p$"],
     )
     overlay = "\n".join(
-        arrow_tikz("s0", next(iter(chemist_form([m]))), "pairarrow" + ("" if k == 0 else ",opacity=0.35"), f"{p:.2f}")
+        scene.arrow("s0", next(iter(chemist_form([m]))), "pairarrow" + ("" if k == 0 else ",opacity=0.35"), f"{p:.2f}")
         for k, (m, p) in enumerate(alternatives)
     )
     entropy = ", ".join(f"{h:.2f}" for h in example["entropy"])
@@ -165,7 +165,7 @@ def report(results: dict) -> None:
     )
     save_figure(ROOT / "outputs" / NAME / "uncertain_arrow",
                 r"\begin{tikzpicture}[font=\small]" + drawing + overlay + r"\end{tikzpicture}",
-                "I5. The uncertainty sits on one arrow", caption, "17cm", fit=True)
+                "I5. The uncertainty sits on one arrow", caption, drawing_width(width))
 
 
 if __name__ == "__main__":

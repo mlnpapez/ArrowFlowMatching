@@ -199,16 +199,18 @@ The protocols are beam search ranked by score, beam search ranked by marginal pr
 
 ## The interpretability experiments
 
-`scripts/experiment_i1.py` to `scripts/experiment_i9.py` are the experiments I1 to I9 of the interpretability theme. Each reads the `nano` checkpoints in `outputs/runs/` and writes its figures, tables and pickled results to `outputs/experiment_<name>/`. Two shared inputs come first.
+`scripts/experiment_i1.py` to `scripts/experiment_i9.py` are the experiments I1 to I9 of the interpretability theme. Each reads the `nano` checkpoints in `outputs/runs/` and writes its figures, tables and pickled results to `outputs/experiment_<name>/`. Three shared inputs come first.
 
-* `scripts/experiment_dump.py` predicts a fixed test subset with all nine models: 20,000 random test steps and every step FlowER took from PMechDB and RMechDB. For Arrow Flow Matching it keeps every beam trajectory with the entropy and the top moves of the head before each move. Its report checks the subset accuracy against the full-split metrics.
-* `scripts/experiment_chemist_arrows.py` joins the FlowER `PM` steps with the arrow codes of the manually curated PMechDB steps in `data/pmechdb_elem/` (from the HuggingFace copy [`SchwallerGroup/pmechdb_elem`](https://huggingface.co/datasets/SchwallerGroup/pmechdb_elem)). A step is kept only when the curator's arrows turn the FlowER reactant into the FlowER product.
+* `scripts/experiment_dump.py` predicts a fixed test subset with all nine models under the protocol of the paper's table (ten samples ranked by frequency): 20,000 random test steps and every step FlowER took from PMechDB and RMechDB. For Arrow Flow Matching it keeps every sampled trajectory with the entropy and the top moves of the head before each move. Its report checks the subset accuracy against the full-split metrics.
+* `scripts/experiment_chemist_arrows.py` joins the FlowER `PM`, `RS` and `RC` steps with the arrow codes of the manually curated PMechDB steps in `data/pmechdb_elem/` (from the HuggingFace copy [`SchwallerGroup/pmechdb_elem`](https://huggingface.co/datasets/SchwallerGroup/pmechdb_elem)) and of RMechDB in `data/rmechdb_data/`. A step is kept only when the curator's arrows give the FlowER product's net change.
+* `scripts/experiment_finetune.py` fine-tunes the three flow models on the curated `PM` training steps with one recipe, dumps the fine-tuned runs like the others, and tabulates their accuracy before and after. The chemist-arrow experiments (I4, I6, I9) show the fine-tuned runs as rows of their own.
 
 Every experiment script runs in three regimes. Scripts are run as modules, so that `utils` names the repository's metrics module and `scripts.utils` the shared experiment code.
 
 ```bash
 python -m scripts.experiment_dump                    # nine GPU jobs, then the report
 python -m scripts.experiment_chemist_arrows          # one CPU job
+python -m scripts.experiment_finetune                # three fine-tunings, their dumps, then the table
 python -m scripts.experiment_i4 --after <dump job>   # submit, waiting on a job
 python -m scripts.experiment_i4 --run                # compute and report (inside a job)
 python -m scripts.experiment_i4 --report-only        # redraw from the stored results

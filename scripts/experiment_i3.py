@@ -28,8 +28,8 @@ import numpy as np
 
 from models.afm import decompose, in_sector
 from scripts.utils import (
-    ANALYSIS_CPU, DISPLAY_NAMES, MAPPED_MODELS, ROOT, TABLE_MODELS, color, electrons, recovery_moves,
-    experiment, load_dump, random_part, load_truth, mark, pmap, prefix_states, save_figure, step_matrices,
+    ANALYSIS_CPU, DISPLAY_NAMES, MAPPED_MODELS, ROOT, TABLE_MODELS, color, electrons, experiment, load_dump,
+    load_truth, mark, pmap, prefix_states, random_part, ranked_cells, recovery_moves, save_figure, step_matrices,
 )
 
 NAME = "experiment_i3"
@@ -152,22 +152,26 @@ def report(results: dict) -> None:
     )
     save_figure(ROOT / "outputs" / NAME / "arrow_account", body, "I3. Can a candidate be explained by curly arrows?",
                 caption, "18cm")
-    rows = []
-    for model in TABLE_MODELS:
-        for key, name in (("top1", "top-1"), ("all", "all")):
+    cells = {}
+    for key in ("top1", "all"):
+        grid = []
+        for model in TABLE_MODELS:
             levels = results["levels"][model][key]
-            if levels is None:
-                rows.append(rf" & all & {100 * results['raw_valid'][model]:.2f} & -- & -- & -- & -- & -- \\")
-                continue
-            values = shares(levels) if key == "top1" else all_shares(results, model)
-            cells = [f"{v:.2f}" if (k == 0 or model in MAPPED_MODELS) else "--" for k, v in enumerate(values)]
-            rows.append(f"{DISPLAY_NAMES[model] if key == 'top1' else ''} & {name} & " + " & ".join(cells) + r" \\")
+            values = [100 * results["raw_valid"][model]] if levels is None else (
+                shares(levels) if key == "top1" else all_shares(results, model))
+            grid.append([(v,) if k == 0 or model in MAPPED_MODELS else "--" for k, v in enumerate(values)]
+                        + ["--"] * (len(LEVELS) - len(values)))
+        cells[key] = ranked_cells(grid, [True] * len(grid), show=lambda s: f"{s[0]:.2f}")
+    rows = [f"{DISPLAY_NAMES[model] if key == 'top1' else ''} & {name} & " + " & ".join(cells[key][m]) + r" \\"
+            for m, model in enumerate(TABLE_MODELS) for key, name in (("top1", "top-1"), ("all", "all"))]
     table = (r"\begin{tabular}{@{}llrrrrrr@{}}\toprule model & candidates & " + " & ".join(LEVELS)
              + r" \\ \midrule " + " ".join(rows) + r"\bottomrule\end{tabular}")
     save_figure(ROOT / "outputs" / NAME / "arrow_account_table", table, "I3. The arrow account in numbers",
                 r"Share of candidates (\%) reaching each level of the account. For all ten candidates the first "
                 r"level is the share of valid draws, and each further level that share times the fraction of the "
-                r"distinct valid candidates that reach the level.", "17cm")
+                r"distinct valid candidates that reach the level. The first three places of each column are "
+                r"coloured as in the paper's table, among the top-1 rows and among the rows of all candidates "
+                r"apart.", "17cm")
 
 
 if __name__ == "__main__":

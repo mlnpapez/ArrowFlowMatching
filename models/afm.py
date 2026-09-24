@@ -42,6 +42,8 @@ from __future__ import annotations
 import math
 import os
 from collections import Counter
+from functools import lru_cache
+from itertools import combinations
 
 import numpy as np
 import torch
@@ -49,7 +51,7 @@ import torch.nn.functional as F
 from rdkit import Chem, RDLogger
 from torch import nn
 
-from chem import ELEM_LIST, electron_arrows, extract_changes, product_mapped_smiles_from_be
+from chem import ELEM_LIST, extract_changes, product_mapped_smiles_from_be, searched_arrows
 from utils import composition
 from models.base import BaseMechModel, Score
 from models.flower import _SAMPLE_BUDGET, RelAttentionLayer, timestep_embedding
@@ -330,7 +332,7 @@ def pair_moves(reactant_be: np.ndarray, product_be: np.ndarray) -> list[tuple] |
     breaks onto the shared atom, and that atom's new lone pair forms the receiving
     bond.
     """
-    arrows = electron_arrows(reactant_be, product_be)
+    arrows = searched_arrows(reactant_be, product_be)
     if arrows is None:
         return None
     moves: list[tuple] = []
@@ -361,6 +363,61 @@ def radical_moves(changes) -> list[tuple] | None:
     if {u, v} != {i, j} or du != dv or du * bond_delta != -2:
         return None
     return [(HOMOLYSIS if bond_delta < 0 else COLLIGATION, i, j)]
+
+
+def _diagonal(moves) -> Counter:
+    """Change of every diagonal entry that a multiset of moves makes, zeros dropped."""
+    lone = Counter()
+    for kind, i, j in moves:
+        lone[i] += DII[kind]
+        lone[j] += DJJ[kind]
+    return Counter({a: d for a, d in lone.items() if d})
+
+
+def half_arrow_moves(changes) -> list[tuple] | None:
+    """The single-electron moves of a step, read the way a chemist reads half-arrows.
+
+    A bond whose order drops by ``d`` is broken by ``d`` homolyses, and a bond
+    whose order rises by ``d`` is made by ``d`` colligations: two half-arrows
+    leaving one bond, or two reaching one bond.  A hydrogen abstraction is then
+    one homolysis and one colligation.  The reading holds only when these moves
+    change every diagonal entry exactly as the step does.
+    """
+    moves = [(HOMOLYSIS if d < 0 else COLLIGATION, i, j) for i, j, d in changes.bonds for _ in range(abs(d) // 2)]
+    return moves if _diagonal(moves) == Counter(dict(changes.lone)) else None
+
+
+def odd_moves(reactant_be: np.ndarray, product_be: np.ndarray, changes, largest: int = 4) -> list[tuple] | None:
+    """The moves of a step whose diagonal changes by an odd amount.
+
+    Such a step is first read entirely by half-arrows (:func:`half_arrow_moves`),
+    which covers single homolyses and colligations, hydrogen abstractions,
+    radical additions and several metal--ligand bonds changing at once.  A step
+    that also moves an electron pair has no such reading.  Then the smallest set
+    of single-electron moves on its changed bonds (at most ``largest``) that
+    leaves every diagonal change even is split off, and the remainder is
+    factorised into pair moves (:func:`pair_moves`).
+
+    Returns
+    -------
+    list of (kind, i, j) or None
+        The unordered moves, or None when no such split factorises.
+    """
+    whole = half_arrow_moves(changes)
+    candidates = [(HOMOLYSIS if d < 0 else COLLIGATION, i, j) for i, j, d in changes.bonds]
+    lone = Counter(dict(changes.lone))
+    even = (list(s) for size in range(1, largest + 1) for s in combinations(candidates, size)
+            for diag in [_diagonal(s)] if all((lone[a] - diag[a]) % 2 == 0 for a in set(lone) | set(diag)))
+    splits = (s + rest for s in even for rest in [pair_moves(_applied(reactant_be, s), product_be)] if rest is not None)
+    return whole if whole is not None else next(splits, None)
+
+
+def _applied(x: np.ndarray, moves: list[tuple]) -> np.ndarray:
+    """A copy of ``x`` with ``moves`` applied."""
+    out = x.copy()
+    for move in moves:
+        apply_move(out, *move)
+    return out
 
 
 def _order(reactant_be: np.ndarray, moves: list[tuple]) -> list[tuple] | None:
@@ -427,7 +484,7 @@ def decompose(
     if changes.is_empty():
         return []
     moves = (
-        radical_moves(changes)
+        odd_moves(reactant_be, product_be, changes)
         if any(delta % 2 for _, delta in changes.lone)
         else pair_moves(reactant_be, product_be)
     )
@@ -494,8 +551,19 @@ class CollateAFM(CollateFlower):
 # ---------------------------------------------------------------------------
 
 def _increment(values: tuple, device: torch.device, shape: tuple) -> torch.Tensor:
-    """One of the increment tables, as a tensor broadcastable over ``shape``."""
-    return torch.tensor(values, device=device, dtype=torch.long).view(shape)
+    """One of the increment tables, as a tensor broadcastable over ``shape``.
+
+    The table is copied to the device once and then reused: a fresh copy on
+    every call is a host-to-device transfer, and one per move of a long path
+    stalls the training step.
+    """
+    return _device_table(values, device).view(shape)
+
+
+@lru_cache(maxsize=None)
+def _device_table(values: tuple, device: torch.device) -> torch.Tensor:
+    """``values`` as a long tensor on ``device``, made once per table and device."""
+    return torch.tensor(values, device=device, dtype=torch.long)
 
 
 def move_mask(state: torch.Tensor, node_mask: torch.Tensor) -> torch.Tensor:
@@ -584,19 +652,24 @@ def stop_mask(state: torch.Tensor, atom_ids: torch.Tensor, table: torch.Tensor) 
 def scatter_moves(
     state: torch.Tensor, kind: torch.Tensor, i: torch.Tensor, j: torch.Tensor, active: torch.Tensor
 ) -> None:
-    """Apply one move per row of ``state``, in place, where ``active``.
+    """Apply moves to the rows of ``state``, in place, where ``active``.
+
+    Each row takes one move, or a whole sequence of moves at once when the
+    move tensors carry a second axis: the moves of a row commute, since each only
+    adds its increments, so a prefix of a path is applied in one call.
 
     Parameters
     ----------
     state : torch.Tensor
         ``(B, N, N)`` matrices, modified in place.
     kind, i, j : torch.Tensor
-        ``(B,)`` move type and atom indices; ignored where ``active`` is False.
+        ``(B,)`` or ``(B, P)`` move types and atom indices; ignored where
+        ``active`` is False.
     active : torch.Tensor
-        ``(B,)`` boolean.
+        Boolean, of the shape of ``kind``.
     """
     device = state.device
-    rows = torch.arange(state.shape[0], device=device)
+    rows = torch.arange(state.shape[0], device=device).view(-1, *[1] * (kind.dim() - 1)).expand_as(kind)
     gate = active.to(state.dtype)
     # The stop class indexes one past the move types; it is never active, so
     # clamping keeps the increment lookup in range without a branch.
@@ -924,9 +997,8 @@ class ArrowFlowMatching(MappedCandidates, BaseMechModel):
         taken = (torch.rand(b, device=source.device) * (counts + 1)).long().clamp(max=counts)
 
         state = source.clone()
-        for position in range(moves.shape[1]):
-            step = moves[:, position]
-            scatter_moves(state, step[:, 0], step[:, 1], step[:, 2], position < taken)
+        positions = torch.arange(moves.shape[1], device=source.device)
+        scatter_moves(state, moves[..., 0], moves[..., 1], moves[..., 2], positions[None, :] < taken[:, None])
 
         log_probs = self._score(batch["atom_ids"], batch["lengths"], state, source, taken.float())
         rows = torch.arange(b, device=source.device)

@@ -24,13 +24,14 @@ Three models also keep what they compute on the way.
 
 The report caches the ground truth of the subset (:func:`scripts.utils.load_truth`),
 checks the dump against the metrics of the full test split under the same
-protocol, and counts why the training bridge cannot express the steps it cannot.
+protocol, and counts why the training bridge cannot write the steps it cannot.
 
 Run from the repository root::
 
     python -m scripts.experiment_dump                  # one GPU job per model, then the report
     python -m scripts.experiment_dump --after 123      # the same, once job 123 has succeeded
     python -m scripts.experiment_dump --run afm        # one model, inside a job
+    python -m scripts.experiment_dump afm_finetuned    # a fine-tuned run, then the report
     python -m scripts.experiment_dump --report-only    # the checks
 """
 import json
@@ -46,10 +47,10 @@ from models.afm import _emit
 from models.base import Score
 from models.recon import rank_mapped, reconstruct
 from scripts.utils import (
-    AFTER_FLAG, ANALYSIS_CPU, ANALYSIS_GPU, ANALYSIS_MEM, ANALYSIS_SIZE, BUDGET, DISPLAY_NAMES, GPU,
-    MAPPED_MODELS, PAPER_PROTOCOL, REPORT_ONLY_FLAG, ROOT, RUN_FLAG, TABLE_MODELS, TABLE_RULE,
-    afm_trace, analysis_subset, autocast, batches, bootstrap, captioned, chain_uncertainty, compile_pdf,
-    document, electro_candidates, load_dump, load_model, load_results, load_truth, pmap, random_part,
+    AFTER_FLAG, ANALYSIS_CPU, ANALYSIS_GPU, ANALYSIS_MEM, ANALYSIS_SIZE, BUDGET, DISPLAY_NAMES, FINETUNE_MODELS,
+    FINETUNED, GPU, MAPPED_MODELS, PAPER_PROTOCOL, REPORT_ONLY_FLAG, ROOT, RUN_FLAG, TABLE_MODELS, TABLE_RULE,
+    afm_trace, analysis_subset, autocast, batches, bootstrap, captioned, chain_uncertainty, colored, compile_pdf,
+    document, electro_candidates, load_dump, load_model, load_results, load_truth, places, pmap, random_part,
     save_results, submit, top_chain, why_inexpressible,
 )
 
@@ -97,20 +98,22 @@ def best_of(extras: list, candidates: list[tuple[str, Score]], ranked: list[str]
     return [extras[top_chain(candidates, product)] for product in ranked]
 
 
-def dump(model: str) -> list[dict]:
+def dump(name: str) -> list[dict]:
     """Predict the analysis subset with one model under the paper's protocol.
 
     Parameters
     ----------
-    model : str
-        Model key.
+    name : str
+        Model key, with :data:`scripts.utils.FINETUNED` appended for a fine-tuned
+        run, which is dumped exactly like the model it was fine-tuned from.
 
     Returns
     -------
     list of dict
         One record per step of the subset, in subset order.
     """
-    network, collate, cfg = load_model(model, overrides=PAPER_PROTOCOL)
+    network, collate, cfg = load_model(name, overrides=PAPER_PROTOCOL)
+    model = name.removesuffix(FINETUNED)
     steps = analysis_subset()
     chemist = load_results("experiment_chemist_arrows")["test"]
     size = cfg.model.get("eval_batch_size", cfg.eval_batch_size)
@@ -164,7 +167,7 @@ def dump(model: str) -> list[dict]:
                 entropy, share = chain_uncertainty(network, batch, chosen)
                 for k, i in enumerate(group):
                     records[i]["entropy"], records[i]["centre_entropy"] = entropy[k], share[k]
-            print(f"{model}: {sum(bool(r) for r in records)}/{len(steps)}", flush=True)
+            print(f"{name}: {sum(bool(r) for r in records)}/{len(steps)}", flush=True)
     return records
 
 
@@ -200,17 +203,20 @@ def report(summary: dict) -> None:
     rows_of = summary["rows"]
     outside = [DISPLAY_NAMES[m] for m in TABLE_MODELS
                if not rows_of[m]["top1_random"][1] <= rows_of[m]["full_top1"] <= rows_of[m]["top1_random"][2]]
+    keys = ("top1_random", "full_top1", "top10_random", "full_top10", "top1_tagged", "valid", "full_valid")
+    value = lambda r, key: r[key][0] if isinstance(r[key], tuple) else r[key]
+    ranks = {key: places([value(rows_of[m], key) for m in TABLE_MODELS], precision=4) for key in keys}
     rows = []
     for k, model in enumerate(TABLE_MODELS):
         r = rows_of[model]
         m1, lo1, hi1 = r["top1_random"]
-        inside = lo1 <= r["full_top1"] <= hi1
-        mark = r"\textcolor{okc}{\checkmark}" if inside else r"\textcolor{nogo}{$\times$}"
+        mark = r"\textcolor{okc}{\checkmark}" if lo1 <= r["full_top1"] <= hi1 else r"\textcolor{nogo}{$\times$}"
+        cell = {key: colored(f"{value(r, key):.4f}", ranks[key][k]) for key in keys}
         rule = r"\midrule " if k == TABLE_RULE else ""
         rows.append(
-            f"{rule}{DISPLAY_NAMES[model]} & {m1:.4f} {{\\scriptsize [{lo1:.3f}, {hi1:.3f}]}} & "
-            f"{r['full_top1']:.4f} & {mark} & {r['top10_random'][0]:.4f} & {r['full_top10']:.4f} & "
-            f"{r['top1_tagged'][0]:.4f} & {r['valid']:.4f} & {r['full_valid']:.4f} \\\\"
+            f"{rule}{DISPLAY_NAMES[model]} & {cell['top1_random']} {{\\scriptsize [{lo1:.3f}, {hi1:.3f}]}} & "
+            f"{cell['full_top1']} & {mark} & {cell['top10_random']} & {cell['full_top10']} & "
+            f"{cell['top1_tagged']} & {cell['valid']} & {cell['full_valid']} \\\\"
         )
     body = (
         r"\begin{tabular}{@{}lrrcrrrrr@{}}\toprule "
@@ -229,7 +235,8 @@ def report(summary: dict) -> None:
         + (rf"{', '.join(outside)} fall outside it; a sampling decoder draws new candidates on every run, and "
            r"the interval covers the choice of steps only. " if outside else "")
         + r"Both validities are the mean over the ten candidates of a step (the \emph{macro} validity). The "
-        r"tagged column is the top-1 on the curated steps."
+        r"tagged column is the top-1 on the curated steps. The first three places of each column are coloured "
+        r"as in the paper's table."
     )
     doc = document(tikz=False)
     doc.append(NoEscape(captioned(body, "The shared prediction dump against the full test split", caption, "18cm")))
@@ -248,13 +255,14 @@ def report(summary: dict) -> None:
     )
     caption = (
         r"The steps of the analysis subset that the training bridge cannot write as moves, by the first test of "
-        r"\texttt{decompose} they fail. The product must be a state the stop gate accepts; a single-electron "
-        r"step must be one homolysis or one colligation; a pair change must factor into curly arrows; and some "
-        r"order of the moves must keep every prefix admissible. Training drops every such step, and the "
+        r"\texttt{decompose} they fail. The product must be a state the stop gate accepts. The change must "
+        r"factor into moves: a step that changes a lone-pair count by an odd amount into homolyses and "
+        r"colligations, together with pair arrows where it also moves an electron pair, and any other step into "
+        r"pair arrows. Some order of the moves must keep every prefix admissible. Training drops every such step, and the "
         r"experiments that need the reference path leave them out. Each column head gives the size of its part."
     )
     doc = document(tikz=False)
-    doc.append(NoEscape(captioned(table, "Steps the training bridge cannot express", caption, "16cm")))
+    doc.append(NoEscape(captioned(table, "Steps the training bridge cannot write", caption, "16cm")))
     compile_pdf(doc, ROOT / "outputs" / NAME / "inexpressible")
 
 
@@ -269,7 +277,8 @@ def main() -> None:
         report(summary)
     else:
         after = args[args.index(AFTER_FLAG) + 1] if AFTER_FLAG in args else ""
-        models = [m for m in args if m in TABLE_MODELS] or list(TABLE_MODELS)
+        known = (*TABLE_MODELS, *(m + FINETUNED for m in FINETUNE_MODELS))
+        models = [m for m in args if m in known] or list(TABLE_MODELS)
         jobs = [
             submit(f"{NAME}_{m}", ANALYSIS_GPU, ANALYSIS_MEM, f"python -m scripts.{NAME} {RUN_FLAG} {m}\n", gres=GPU,
                    after=after)

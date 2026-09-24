@@ -314,7 +314,9 @@ class BucketBatchSampler(Sampler):
         if self.shuffle:
             batches = list(batches)
             random.Random(self.seed + self._epoch).shuffle(batches)
-        for batch in batches[self.rank :: self.num_replicas]:
+        # Every rank gets the same number of batches, or data-parallel training
+        # would wait forever on the rank that ran out first.
+        for batch in batches[: len(self) * self.num_replicas][self.rank :: self.num_replicas]:
             yield batch
 
     def __len__(self) -> int:
@@ -367,6 +369,17 @@ class MechDataModule(pl.LightningDataModule):
                 os.path.join(root, "train.txt"), limit=limit, subsample=subsample, seed=self.cfg.seed,
             )
             val_steps = load_steps(os.path.join(root, "val.txt"))
+            # Fine-tuning on the training steps of some source tags (``data.tags``,
+            # such as the curated PMechDB steps).  The validation split holds no
+            # tagged steps, so a seeded tenth of the chosen steps is held out to
+            # validate on instead.  The tags enter the cache keys, and a run
+            # without them keeps its old keys.
+            tags = self.cfg.data.get("tags")
+            tag_key = (tuple(tags),) if tags else ()
+            if tags:
+                chosen = [s for s in train_steps if s[2] in tags]
+                random.Random(self.cfg.seed).shuffle(chosen)
+                train_steps, val_steps = chosen[len(chosen) // 10:], chosen[: len(chosen) // 10]
             # Some models train only on the steps their target representation
             # covers (ELECTRO's paper filters to the LEF subset); validation and
             # test are never filtered.
@@ -377,8 +390,8 @@ class MechDataModule(pl.LightningDataModule):
             # rebuild the whole multi-gigabyte featurisation once per seed for a
             # file it already has.
             cache_seed = self.cfg.seed * (subsample is not None)
-            self.train_ds = self._featurized("train", train_steps, (limit, subsample, cache_seed), trainable)
-            self.val_ds = self._featurized("val", val_steps, ())
+            self.train_ds = self._featurized("train", train_steps, (limit, subsample, cache_seed, *tag_key), trainable)
+            self.val_ds = self._featurized("val", val_steps, tag_key)
         if stage == "test":
             # ``eval_split`` (default "test") lets the eval entrypoint score the
             # validation split too, e.g. to track val Top-1 while a run trains.
@@ -395,6 +408,8 @@ class MechDataModule(pl.LightningDataModule):
             batch_size,
             shuffle=True,
             seed=self.cfg.seed,
+            rank=self.trainer.global_rank,
+            num_replicas=self.trainer.world_size,
         )
         return DataLoader(
             self.train_ds,
@@ -410,6 +425,8 @@ class MechDataModule(pl.LightningDataModule):
             batch_size,
             shuffle=False,
             seed=self.cfg.seed,
+            rank=self.trainer.global_rank,
+            num_replicas=self.trainer.world_size,
         )
         return DataLoader(
             self.val_ds,

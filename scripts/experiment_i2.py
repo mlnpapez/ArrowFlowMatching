@@ -24,8 +24,8 @@ and ``error_table`` (the same shares as numbers).
 import numpy as np
 
 from scripts.utils import (
-    ANALYSIS_CPU, DISPLAY_NAMES, MAPPED_MODELS, ROOT, TABLE_MODELS, changed_atoms, experiment,
-    load_dump, load_truth, pmap, random_part, save_figure, step_matrices, top1_mapped,
+    ANALYSIS_CPU, DISPLAY_NAMES, MAPPED_MODELS, ROOT, TABLE_MODELS, changed_atoms, colored, experiment,
+    load_dump, load_truth, places, pmap, random_part, save_figure, step_matrices, top1_mapped,
 )
 
 NAME = "experiment_i2"
@@ -123,14 +123,16 @@ def report(results: dict) -> None:
     save_figure(ROOT / "outputs" / NAME / "error_taxonomy", body, "I2. What kind of mistake does each model make?",
                 caption, "15cm")
     header = " & ".join([r"\rotatebox{75}{" + text + "}" for _, text, _ in KINDS] + [r"\rotatebox{75}{all errors}"])
+    totals = [sum(shares[m].values()) for m in TABLE_MODELS]
     rows = " ".join(
         f"{DISPLAY_NAMES[m]} & " + " & ".join(f"{shares[m][k]:.2f}" for k, _, _ in KINDS)
-        + f" & {sum(shares[m].values()):.2f} \\\\" + (r" \midrule" if m == "reactron" else "")
-        for m in TABLE_MODELS
+        + f" & {colored(f'{total:.2f}', place)} \\\\" + (r" \midrule" if m == "reactron" else "")
+        for m, total, place in zip(TABLE_MODELS, totals, places(totals, higher=False, precision=2))
     )
     table = r"\begin{tabular}{@{}l" + "r" * (len(KINDS) + 1) + r"@{}}\toprule model & " + header + r" \\ \midrule " + rows + r"\bottomrule\end{tabular}"
     save_figure(ROOT / "outputs" / NAME / "error_table", table, "I2. Error kinds in numbers",
-                r"The shares of the figure, in \% of all steps of the analysis subset.", "16cm")
+                r"The shares of the figure, in \% of all steps of the analysis subset. The three lowest error "
+                r"totals are coloured as in the paper's table.", "16cm")
 
 
 if __name__ == "__main__":
