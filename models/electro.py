@@ -428,24 +428,17 @@ class Electro(MappedCandidates, BaseMechModel):
         list of list of (str, Score)
             Per step, the ``(mapped_smiles_or_empty, score)`` candidates.
         """
-        lengths = batch["lengths"]
-        n = batch["atom_index"].size(1)
-        node_mask = self._node_mask(lengths, n)
+        node_mask = self._node_mask(batch["lengths"], batch["atom_index"].size(1))
         reactant_be = batch["reactant_be"]
         reactant_mols = batch["reactant_mols"]
-        b = len(reactant_mols)
         beam = num_samples
-
-        # Reagent context is computed once on the reactant graph M_0.
-        h0 = self._encode_graphs(batch, batch["bond_order"].unsqueeze(1), node_mask)[:, 0]
-        reagent_ctx = self.reagent_agg(h0, batch["reagent_mask"].bool())          # (B, d)
 
         # Per-molecule search on CPU-side bookkeeping; graph scoring on GPU.  The
         # reconstruction of every molecule's candidates is handed to the shared
         # process pool in one call rather than one call per molecule.
         decoded = [
-            self._beam_one(batch, bi, node_mask, reagent_ctx, reactant_be, beam)
-            for bi in range(b)
+            self._decode_paths(paths, rbe, beam)
+            for paths, rbe in zip(self.search_paths(batch, beam, node_mask), reactant_be)
         ]
         return reconstruct(
             reactant_mols,
@@ -454,8 +447,36 @@ class Electro(MappedCandidates, BaseMechModel):
             product_mapped_smiles_from_be,
         )
 
-    def _beam_one(self, batch, bi, node_mask, reagent_ctx, reactant_be, beam):
-        """Search or sample paths for one step ``bi`` -> (matrices, scores)."""
+    @torch.no_grad()
+    def search_paths(self, batch: dict, beam: int, start_mask: torch.Tensor) -> list[list[tuple[list[int], float]]]:
+        """Search or sample the electron paths of every step of the batch.
+
+        Parameters
+        ----------
+        batch : dict
+            Collated on-device batch.
+        beam : int
+            Beams to search or paths to sample.
+        start_mask : torch.Tensor
+            ``(B, N)`` atoms the path may start from; the real-atom mask for the
+            model's own decoding, a single atom to force the first choice.
+
+        Returns
+        -------
+        list of list of (list of int, float)
+            Per step, the paths in ranked order with their raw log-probabilities.
+        """
+        node_mask = self._node_mask(batch["lengths"], batch["atom_index"].size(1))
+        # Reagent context is computed once on the reactant graph M_0.
+        h0 = self._encode_graphs(batch, batch["bond_order"].unsqueeze(1), node_mask)[:, 0]
+        reagent_ctx = self.reagent_agg(h0, batch["reagent_mask"].bool())          # (B, d)
+        return [
+            self._search_one(batch, bi, node_mask, reagent_ctx, batch["reactant_be"], beam, start_mask[bi : bi + 1])
+            for bi in range(len(batch["reactant_mols"]))
+        ]
+
+    def _search_one(self, batch, bi, node_mask, reagent_ctx, reactant_be, beam, start_mask):
+        """Search or sample paths for one step ``bi`` -> ranked ``(path, logprob)``."""
         device = node_mask.device
         rbe = reactant_be[bi]
         n_real = rbe.shape[0]
@@ -494,7 +515,7 @@ class Electro(MappedCandidates, BaseMechModel):
                 # Fixed parity: the action at position ``pos`` is a remove when ``pos``
                 # is odd, an add when even (``pos == 0`` is the initial atom).
                 logp = self._score_step(h[li : li + 1], p, bos[li : li + 1], mask[li : li + 1],
-                                        reagent_ctx[bi : bi + 1], pos)
+                                        reagent_ctx[bi : bi + 1], pos, start_mask)
                 # Beam search needs only its own width in continuations; a sampling
                 # chain draws from the whole distribution, so it keeps every atom.
                 width = n if sampling else min(beam, n)
@@ -510,7 +531,7 @@ class Electro(MappedCandidates, BaseMechModel):
             beams = [(p, s, fin) for p, s, fin in beams if not fin]
             finished_paths = sorted(finished_paths, key=lambda c: c[1], reverse=True)[:beam]
         finished_paths.extend([(p, s) for p, s, _ in beams])
-        return self._decode_paths(finished_paths, rbe, beam)
+        return finished_paths
 
     def _partial_bond_order(self, bo0: torch.Tensor, path: list[int], n: int) -> torch.Tensor:
         """Bond-order adjacency after applying ``path``'s fixed-parity edges to ``M_0``.
@@ -527,11 +548,14 @@ class Electro(MappedCandidates, BaseMechModel):
             bo[c, a] = bo[c, a] + sign
         return bo
 
-    def _score_step(self, h, path, bo, mask, reagent_ctx, pos):
-        """Log-prob over atoms for the fixed-parity action at position ``pos``."""
+    def _score_step(self, h, path, bo, mask, reagent_ctx, pos, start_mask):
+        """Log-prob over atoms for the fixed-parity action at position ``pos``.
+
+        ``start_mask`` restricts the first atom only.
+        """
         node_mask = mask
         if pos == 0:
-            return self._action_logits(self.start_head, h, reagent_ctx, node_mask, None)
+            return self._action_logits(self.start_head, h, reagent_ctx, node_mask, start_mask)
         prev = torch.tensor([path[-1]], device=h.device)
         context = self._prev_embedding(h, prev)
         if pos % 2 == 1:  # remove; the first remove (pos == 1) may pick the self-atom

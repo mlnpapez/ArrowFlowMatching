@@ -30,13 +30,10 @@ chem.py                    Bond-electron matrices, RDKit reconstruction and vali
 utils.py                   Metrics, the composite score, pathway roll-out, seeding.
 models/                    One file per model. afm.py holds Arrow Flow Matching.
 configs/                   Hydra configs. model/common.yaml holds the shared optimiser settings.
-scripts/slurm.py           Every cluster-specific setting (environment name, partitions, walltimes).
-scripts/submit_table.py    The repeated-runs study behind the headline table.
-scripts/plot_table.py      Renders that study as outputs/table.pdf.
-scripts/submit_sizes.py    The five-width sweep of every model.
-scripts/replot.sh          Redraws every figure of the sweep (plot_model_comparison.py, plot_params_vs_metrics.py).
-scripts/prep_caches.py     Builds the featurisation caches once, before any GPU job starts.
-scripts/param_scan.py      Parameter counts used to pin the width ladder.
+scripts/utils.py           Cluster settings, the width ladder, model styles, LaTeX helpers, and everything the experiments share.
+scripts/experiment_table.py  The repeated-runs study behind the headline table, and the table.
+scripts/experiment_sizes.py  The five-width sweep of every model, and its figures.
+scripts/experiment_*.py    One analysis experiment each (dump, chemist arrows, I1 to I9), see below.
 environment.yml            The pinned software environment, named basic.
 ```
 
@@ -81,7 +78,7 @@ data/flower_new_dataset/test.txt        218,997 steps
 
 Each line is an atom-mapped `reactants>>products` step followed by `|` and a pathway tag.
 
-**5. Tell the scripts about your cluster.** Every job this repository submits is generated in `scripts/slurm.py`, and the settings at its top are the only cluster-specific values in the code. Open it and replace the partition names and walltimes with the ones your cluster offers.
+**5. Tell the scripts about your cluster.** Every job this repository submits is generated in `scripts/utils.py`, and the settings at its top are the only cluster-specific values in the code. Open it and replace the partition names and walltimes with the ones your cluster offers.
 
 ```python
 ENV = "basic"
@@ -104,7 +101,7 @@ conda activate basic
 export PYTHONPATH=.
 ```
 
-That is all a job needs. Each job inherits this shell's `PATH`, activates `basic` by itself, and moves to the repository root, so it does not matter which directory you submit from. Job logs go to `outputs/logs/`, or to `outputs/table/logs/` for the headline table, and these folders are created on submission.
+That is all a job needs. Each job inherits this shell's `PATH`, activates `basic` by itself, and moves to the repository root, so it does not matter which directory you submit from. Job logs go to `outputs/logs/`, or to `outputs/experiment_table/logs/` for the headline table, and these folders are created on submission.
 
 Do not run training, evaluation or plotting on a login node. Either submit them as below or open an interactive compute node first.
 
@@ -130,12 +127,12 @@ The first run on a split also writes its RDKit featurisation to `data/flower_new
 
 ## The headline table over repeated runs
 
-The comparison table in the paper uses one run per model at the smallest width, `nano`. `scripts/submit_table.py` repeats that comparison with **5 training seeds × 5 evaluation seeds = 25 measurements per model**. It uses the same nine models, the same `nano` widths from `scripts/submit_sizes.py`, the same 100 epochs and the same protocol (sampling, ranked by frequency). Each table entry is the mean over the 25 measurements, with the sample standard deviation printed next to it.
+The comparison table in the paper uses one run per model at the smallest width, `nano`. `scripts/experiment_table.py` repeats that comparison with **5 training seeds × 5 evaluation seeds = 25 measurements per model**. It uses the same nine models, the same `nano` widths from `scripts/utils.py`, the same 100 epochs and the same protocol (sampling, ranked by frequency). Each table entry is the mean over the 25 measurements, with the sample standard deviation printed next to it.
 
 One command submits everything, from a shell prepared as in [Running](#running). No checkpoint needs to exist beforehand.
 
 ```bash
-python scripts/submit_table.py
+python -m scripts.experiment_table
 ```
 
 The dependency chain is
@@ -146,36 +143,36 @@ table_prep (CPU)                        builds or reuses the featurisation cache
      └─ <model>_nano_s{0..4}_eval (GPU) 45 jobs, afterok on their own training job,
                                          each running evaluation seeds 0..4 in turn
          └─ table_plot (CPU)            afterany on all 45 evaluation jobs,
-                                         writes outputs/table.pdf
+                                         writes outputs/experiment_table/table.pdf
 ```
 
-That is 92 jobs in total. For scale, one earlier Arrow Flow Matching run at `nano` took about 16 minutes per training epoch on an A100, and 26 hours for the whole job. One evaluation pass took about 1 h 45 min on an A100, so the five passes for one checkpoint take about 9 hours. Each model trains on the same queue as in the size sweep (`train_queue` in `scripts/submit_sizes.py`).
+That is 92 jobs in total. For scale, one earlier Arrow Flow Matching run at `nano` took about 16 minutes per training epoch on an A100, and 26 hours for the whole job. One evaluation pass took about 1 h 45 min on an A100, so the five passes for one checkpoint take about 9 hours. Each model trains on the same queue as in the size sweep (`train_queue` in `scripts/experiment_sizes.py`).
 
 Useful variations:
 
 ```bash
-python scripts/submit_table.py afm flower_discrete   # only some models
-python scripts/submit_table.py afm:3                 # one training seed, then its five evaluations
-python scripts/submit_table.py :3                    # training seed 3 of every model, then their five evaluations
-python scripts/submit_table.py afm:3 --eval-only     # the five evaluations of an existing checkpoint
-python scripts/plot_table.py                         # redraw from whatever has finished (on a compute node)
+python -m scripts.experiment_table afm flower_discrete   # only some models
+python -m scripts.experiment_table afm:3                 # one training seed, then its five evaluations
+python -m scripts.experiment_table :3                    # training seed 3 of every model, then their five evaluations
+python -m scripts.experiment_table afm:3 --eval-only     # the five evaluations of an existing checkpoint
+python -m scripts.experiment_table --report-only       # redraw from whatever has finished (on a compute node)
 squeue -u $USER -o "%.12i %.40j %.10T %.20E"         # jobs and their dependencies
 ```
 
-The plotting job runs even when some jobs have failed. The *reps* column then shows how many measurements each row rests on, which should be 25 everywhere for a complete study. Check the logs in `outputs/table/logs/` and resubmit only what failed.
+The plotting job runs even when some jobs have failed. The *reps* column then shows how many measurements each row rests on, which should be 25 everywhere for a complete study. Check the logs in `outputs/experiment_table/logs/` and resubmit only what failed.
 
-* If a **training** job died (walltime, preemption, out of memory), submit `model:seed`. It resumes from its `last.ckpt` and then runs the five evaluations. To start that seed from scratch instead, delete `outputs/table/runs/<model>_nano_s<seed>/` first.
+* If a **training** job died (walltime, preemption, out of memory), submit `model:seed`. It resumes from its `last.ckpt` and then runs the five evaluations. To start that seed from scratch instead, delete `outputs/experiment_table/runs/<model>_nano_s<seed>/` first.
 * If only an **evaluation** job died, submit `model:seed --eval-only`. The checkpoint is not touched.
 
-Each resubmission ends with its own plotting job. If other jobs are still running at that point, run `python scripts/plot_table.py` once they are done.
+Each resubmission ends with its own plotting job. If other jobs are still running at that point, run `python -m scripts.experiment_table --report-only` once they are done.
 
 Where the study writes:
 
 ```
-outputs/table/runs/<model>_nano_s<t>/checkpoints/    one checkpoint per training seed
-outputs/table/runs/<model>_nano_s<t>_e<e>/           metrics of one evaluation seed
-outputs/table/logs/                                  every job's log
-outputs/table.pdf, outputs/table.tex                 the table
+outputs/experiment_table/runs/<model>_nano_s<t>/checkpoints/    one checkpoint per training seed
+outputs/experiment_table/runs/<model>_nano_s<t>_e<e>/           metrics of one evaluation seed
+outputs/experiment_table/logs/                                  every job's log
+outputs/experiment_table/table.{pdf,tex}                        the table
 ```
 
 Nothing under `outputs/runs/` (the size sweep) is read or overwritten.
@@ -185,19 +182,49 @@ Nothing under `outputs/runs/` (the size sweep) is read or overwritten.
 Every model is also trained at five widths (`nano < micro < mini < small < base`, about 1.2 M to 21 M parameters) and scored under four protocols.
 
 ```bash
-python scripts/submit_sizes.py                 # train and evaluate everything
-python scripts/submit_sizes.py afm:mini        # one model at one width
-python scripts/submit_sizes.py afm --eval-only # rescore existing checkpoints under all protocols
-python scripts/slurm.py scripts/replot.sh     # redraw every figure in outputs/
+python -m scripts.experiment_sizes                  # train and evaluate everything
+python -m scripts.experiment_sizes afm:mini         # one model at one width
+python -m scripts.experiment_sizes afm --eval-only  # rescore existing checkpoints under all protocols
+python -m scripts.experiment_sizes --report-only    # redraw every figure (on a compute node)
+python -m scripts.experiment_sizes --param-scan     # parameter count of every rung
 ```
 
 The protocols are beam search ranked by score, beam search ranked by marginal probability, sampling ranked by score, and sampling ranked by frequency. The beam results are also scored against the branch-aware ground truth. Continuous FlowER cannot do beam search or rank by score, and Discrete FlowER cannot do beam search, so those panels are empty for them.
 
 | figure | contents |
 |---|---|
-| `outputs/model_comparison_<size>.pdf` | Top-k curves and validity and conservation bars for every model at one width, one column per protocol |
-| `outputs/params_vs_metrics_<regime>.pdf` | Every metric against the measured parameter count, one regime per file |
-| `outputs/table.pdf` | The headline table over repeated runs |
+| `outputs/experiment_sizes/model_comparison_<size>.pdf` | Top-k curves and validity and conservation bars for every model at one width, one column per protocol |
+| `outputs/experiment_sizes/params_vs_metrics_<regime>.pdf` | Every metric against the measured parameter count, one regime per file |
+| `outputs/experiment_table/table.pdf` | The headline table over repeated runs |
+
+## The interpretability experiments
+
+`scripts/experiment_i1.py` to `scripts/experiment_i9.py` are the experiments I1 to I9 of the interpretability theme. Each reads the `nano` checkpoints in `outputs/runs/` and writes its figures, tables and pickled results to `outputs/experiment_<name>/`. Two shared inputs come first.
+
+* `scripts/experiment_dump.py` predicts a fixed test subset with all nine models: 20,000 random test steps and every step FlowER took from PMechDB and RMechDB. For Arrow Flow Matching it keeps every beam trajectory with the entropy and the top moves of the head before each move. Its report checks the subset accuracy against the full-split metrics.
+* `scripts/experiment_chemist_arrows.py` joins the FlowER `PM` steps with the arrow codes of the manually curated PMechDB steps in `data/pmechdb_elem/` (from the HuggingFace copy [`SchwallerGroup/pmechdb_elem`](https://huggingface.co/datasets/SchwallerGroup/pmechdb_elem)). A step is kept only when the curator's arrows turn the FlowER reactant into the FlowER product.
+
+Every experiment script runs in three regimes. Scripts are run as modules, so that `utils` names the repository's metrics module and `scripts.utils` the shared experiment code.
+
+```bash
+python -m scripts.experiment_dump                    # nine GPU jobs, then the report
+python -m scripts.experiment_chemist_arrows          # one CPU job
+python -m scripts.experiment_i4 --after <dump job>   # submit, waiting on a job
+python -m scripts.experiment_i4 --run                # compute and report (inside a job)
+python -m scripts.experiment_i4 --report-only        # redraw from the stored results
+```
+
+| experiment | question | GPU |
+|---|---|---|
+| I1 | Does Arrow Flow Matching stop when the reference path stops? | no |
+| I2 | What kind of mistake does each model make? | no |
+| I3 | Can each model's candidates be explained by curly arrows? | no |
+| I4 | Do the arrows start at donors and end at acceptors, and on the curator's atoms? | no |
+| I5 | Where along a trajectory is the model unsure? | no |
+| I6 | Do the predicted arrows agree with the curator's arrows? | no |
+| I7 | Do linear probes on the encoders recover electron flow? | yes |
+| I8 | What does the model do when its first arrow is edited? | yes |
+| I9 | The blinded material of a reading study with chemists | no |
 
 ## Metrics
 

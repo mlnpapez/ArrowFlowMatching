@@ -402,6 +402,23 @@ class DiscreteFlowER(MappedCandidates, BaseMechModel):
             every candidate of a step sums the same ones, so the length a
             length-penalised ranking would read is constant here.
         """
+        matrices, scores, _ = self.sample_chains(batch, num_samples)
+        return reconstruct(batch["reactant_mols"], matrices, scores, product_mapped_smiles_from_be)
+
+    @torch.no_grad()
+    def sample_chains(self, batch: dict, num_samples: int) -> tuple[list, list, list]:
+        """Run the independent chains of :meth:`mapped_candidates` and keep their paths.
+
+        Returns
+        -------
+        matrices : list of list of np.ndarray
+            Per step, the endpoint matrix of every chain.
+        scores : list of list of Score
+            The matching endpoint log-probabilities.
+        paths : list of list of torch.Tensor
+            Per step and chain, the ``(flow_steps + 1, N, N)`` int8 states on the
+            device: the state each Euler update was scored at, then the endpoint.
+        """
         source, node_mask, pair_mask, off_mask = self._integer_matrices(batch)
         lengths = batch["lengths"]
         b, n, _ = source.shape
@@ -413,6 +430,7 @@ class DiscreteFlowER(MappedCandidates, BaseMechModel):
         group = max(1, min(num_samples, _SAMPLE_BUDGET // (b * n * n)))
         matrices: list[list] = [[] for _ in range(b)]
         scores: list[list[Score]] = [[] for _ in range(b)]
+        paths: list[list[torch.Tensor]] = [[] for _ in range(b)]
         done = 0
         while done < num_samples:
             cur = min(group, num_samples - done)
@@ -423,6 +441,7 @@ class DiscreteFlowER(MappedCandidates, BaseMechModel):
             node_r = node_mask.repeat_interleave(cur, dim=0)
             atom_emb = self.encoder.embed_atoms(atom_ids)
             x = src_r
+            states = [x.to(torch.int8)]
             for i in range(self.flow_steps - 1):
                 t = torch.full((b * cur,), i * h, device=x.device)
                 bond_logits, lone_logits = self.encoder(
@@ -433,11 +452,14 @@ class DiscreteFlowER(MappedCandidates, BaseMechModel):
                     torch.rand(b * cur, n, n, device=x.device) < h / (1.0 - i * h)
                 )
                 x = torch.where(flip, endpoint, x)
+                states.append(x.to(torch.int8))
             t = torch.full((b * cur,), 1.0 - h, device=x.device)
             bond_logits, lone_logits = self.encoder(
                 atom_ids, lengths_r, x, src_r, t, atom_emb=atom_emb
             )
             x = self._endpoint(bond_logits, lone_logits)
+            states.append(x.to(torch.int8))
+            stacked = torch.stack(states, 1)
             score = 0.5 * (
                 bond_logits.log_softmax(1).amax(1) * off_r
             ).sum((1, 2)) + (lone_logits.log_softmax(1).amax(1) * node_r).sum(1)
@@ -449,6 +471,6 @@ class DiscreteFlowER(MappedCandidates, BaseMechModel):
                 for r in range(cur):
                     matrices[s].append(xg[s * cur + r, :size, :size])
                     scores[s].append(Score(float(sg[s * cur + r]), size * (size + 1) // 2))
+                    paths[s].append(stacked[s * cur + r])
             done += cur
-
-        return reconstruct(batch["reactant_mols"], matrices, scores, product_mapped_smiles_from_be)
+        return matrices, scores, paths

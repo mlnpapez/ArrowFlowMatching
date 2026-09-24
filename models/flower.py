@@ -370,6 +370,22 @@ class FlowER(MappedCandidates, BaseMechModel):
         list of list of (str, Score)
             Per step, ``num_samples`` ``(mapped_smiles_or_empty, score)`` candidates.
         """
+        matrices, _ = self.sample_chains(batch, num_samples)
+        scores = [[Score(0.0, 1)] * num_samples for _ in matrices]
+        return reconstruct(batch["reactant_mols"], matrices, scores, product_mapped_smiles_from_be)
+
+    @torch.no_grad()
+    def sample_chains(self, batch: dict, num_samples: int) -> tuple[list, list]:
+        """Integrate the ODE of :meth:`mapped_candidates` and keep every path.
+
+        Returns
+        -------
+        matrices : list of list of np.ndarray
+            Per step, the continuous endpoint matrix of every sample.
+        paths : list of list of torch.Tensor
+            Per step and sample, the ``(ode_steps + 1, N, N)`` states on the
+            device, from the noised reactant to the endpoint.
+        """
         lengths = batch["lengths"]
         b, n, _ = batch["src"].shape
         ns = num_samples
@@ -384,6 +400,7 @@ class FlowER(MappedCandidates, BaseMechModel):
         # at a time, bounding the encoder's (B*group, heads, N, N) footprint.
         group = max(1, min(ns, _SAMPLE_BUDGET // (b * n * n)))
         matrices: list[list[np.ndarray]] = [[] for _ in range(b)]
+        paths: list[list[torch.Tensor]] = [[] for _ in range(b)]
         done = 0
         while done < ns:
             cur = min(group, ns - done)
@@ -394,17 +411,18 @@ class FlowER(MappedCandidates, BaseMechModel):
             atom_emb = self.encoder.embed_atoms(atom_ids)
             x = batch["src"].repeat_interleave(cur, dim=0).masked_fill(mask == 0, 0.0)
             x = x + self._noise(mask) * self.sigma
+            states = [x.half()]
             for i in range(self.ode_steps):
                 t = torch.full((b * cur,), i * dt, device=x.device)
                 x = x + self.encoder(atom_ids, lengths_r, x, t, atom_emb=atom_emb) * dt
+                states.append(x.half())
+            stacked = torch.stack(states, 1)
             xg = x.cpu().numpy()
             for s in range(b):
                 size = sizes[s]
                 for r in range(cur):
                     matrices[s].append(xg[s * cur + r, :size, :size])
+                    paths[s].append(stacked[s * cur + r])
             done += cur
-
-        reactant_mols = batch["reactant_mols"]
-        scores = [[Score(0.0, 1)] * ns for _ in range(b)]
-        return reconstruct(reactant_mols, matrices, scores, product_mapped_smiles_from_be)
+        return matrices, paths
 

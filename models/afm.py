@@ -145,17 +145,52 @@ def _partitions(total: int, largest: int = MAX_BOND) -> list[tuple[int, ...]]:
     ]
 
 
-def _probe(symbol: str, diag: int, orders: tuple[int, ...]) -> bool:
-    """Does one splitting of a local state survive the evaluation intact?
+def probe_smiles(symbol: str, diag: int, orders: tuple[int, ...]) -> tuple[str, int]:
+    """Rebuild the probe molecule of one splitting of a local state.
 
     The probe is the smallest molecule realising the state: the atom carrying
     ``diag`` lone-pair electrons, bonded to one fluorine per entry of ``orders``
     at that bond order, each fluorine given the lone-pair count that fills its
     octet exactly so that it is never itself the reason a probe fails.  The probe
     is passed through the very function the evaluation uses to rebuild a predicted
-    product, and then through the very function the evaluation uses to score it,
-    and both scored properties are required back unchanged: the molecule must
-    parse, and it must still carry the electrons the matrix put into it.
+    product.
+
+    Parameters
+    ----------
+    symbol : str
+        Element symbol.
+    diag : int
+        Lone-pair electron count on the probe atom.
+    orders : tuple of int
+        One bond order per ligand.
+
+    Returns
+    -------
+    tuple of (str, int)
+        The rebuilt SMILES and the electron count the probe matrix specifies.
+    """
+    parser = Chem.SmilesParserParams()
+    parser.removeHs = False
+    parser.sanitize = False
+    template = Chem.MolFromSmiles(
+        f"[{symbol}:1]" + "".join(f"([F:{k + 2}])" for k in range(len(orders))), parser
+    )
+    template.UpdatePropertyCache(strict=False)
+    matrix = np.zeros((1 + len(orders), 1 + len(orders)))
+    matrix[0, 0] = diag
+    for k, order in enumerate(orders):
+        matrix[0, k + 1] = matrix[k + 1, 0] = order
+        matrix[k + 1, k + 1] = _OCTET - 2 * order
+    return product_mapped_smiles_from_be(template, matrix), int(matrix.sum())
+
+
+def _probe(symbol: str, diag: int, orders: tuple[int, ...]) -> bool:
+    """Does one splitting of a local state survive the evaluation intact?
+
+    The probe of :func:`probe_smiles` is passed through the very function the
+    evaluation uses to score a predicted product, and both scored properties are
+    required back unchanged: the molecule must parse, and it must still carry the
+    electrons the matrix put into it.
 
     Requiring the second is what a parse test alone misses.  RDKit constrains the
     valence of main-group elements only, so a parse test admits states such as a
@@ -179,22 +214,11 @@ def _probe(symbol: str, diag: int, orders: tuple[int, ...]) -> bool:
     bool
         Whether the reconstruction and the metric both return the state intact.
     """
-    parser = Chem.SmilesParserParams()
-    parser.removeHs = False
-    parser.sanitize = False
-    template = Chem.MolFromSmiles(
-        f"[{symbol}:1]" + "".join(f"([F:{k + 2}])" for k in range(len(orders))), parser
-    )
-    template.UpdatePropertyCache(strict=False)
-    matrix = np.zeros((1 + len(orders), 1 + len(orders)))
-    matrix[0, 0] = diag
-    for k, order in enumerate(orders):
-        matrix[0, k + 1] = matrix[k + 1, 0] = order
-        matrix[k + 1, k + 1] = _OCTET - 2 * order
-    scored = composition(product_mapped_smiles_from_be(template, matrix))
+    smiles, electrons = probe_smiles(symbol, diag, orders)
+    scored = composition(smiles)
     atoms = Counter({symbol: 1})
     atoms["F"] += len(orders)
-    return scored is not None and scored[1] == atoms and scored[2] == int(matrix.sum())
+    return scored is not None and scored[1] == atoms and scored[2] == electrons
 
 
 def _build_table() -> np.ndarray:
@@ -296,7 +320,7 @@ def admissible(x: np.ndarray, diag: np.ndarray, beta: np.ndarray, kind: int, i: 
     )
 
 
-def _pair_moves(reactant_be: np.ndarray, product_be: np.ndarray) -> list[tuple] | None:
+def pair_moves(reactant_be: np.ndarray, product_be: np.ndarray) -> list[tuple] | None:
     """The step's electron-pair curly arrows, rewritten as moves of this alphabet.
 
     :func:`chem.electron_arrows` factors a conserving redistribution into arrows
@@ -322,12 +346,13 @@ def _pair_moves(reactant_be: np.ndarray, product_be: np.ndarray) -> list[tuple] 
     return moves
 
 
-def _radical_moves(changes) -> list[tuple] | None:
+def radical_moves(changes) -> list[tuple] | None:
     """The single-electron move of a step whose diagonal changes by an odd amount.
 
-    A step of odd parity is a bond breaking homolytically or two radicals
-    combining -- on this dataset every one of them is a metal--phosphorus bond
-    doing exactly that -- so it is one move, once the alphabet contains them.
+    A step of odd parity is written only when it is a single bond breaking
+    homolytically or two radicals combining, which is one move.  On this dataset
+    that covers most such steps, mainly palladium--phosphorus bonds; the rest
+    return None and give no training target.
     """
     if len(changes.bonds) != 1 or len(changes.lone) != 2:
         return None
@@ -402,9 +427,9 @@ def decompose(
     if changes.is_empty():
         return []
     moves = (
-        _radical_moves(changes)
+        radical_moves(changes)
         if any(delta % 2 for _, delta in changes.lone)
-        else _pair_moves(reactant_be, product_be)
+        else pair_moves(reactant_be, product_be)
     )
     return None if moves is None else _order(reactant_be, moves)
 
