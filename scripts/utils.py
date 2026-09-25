@@ -193,6 +193,39 @@ def submit(
     return sbatch(script)
 
 
+def submit_multi_gpu(job: str, command: str, devices: int, after: str = "", logs: str = LOGS) -> str:
+    """Submit a data-parallel training chain and return the id of its last link.
+
+    One process per GPU is launched by ``srun``, without CPU binding, which a job
+    submitted from inside another job step would otherwise inherit and fail to
+    satisfy.  Every link resumes from ``last.ckpt``.
+
+    Parameters
+    ----------
+    job : str
+        Queue entry name of every link.
+    command : str
+        The ``train.py`` command line.
+    devices : int
+        GPUs of the node.
+    after : str
+        Job id the first link waits on, or empty for none.
+    logs : str
+        Log directory relative to the repository root.
+
+    Returns
+    -------
+    str
+        The job id of the last link.
+    """
+    gres = f"#SBATCH --gres=gpu:{devices}\n#SBATCH --ntasks-per-node={devices}"
+    for link in range(MULTI_LINKS):
+        after = submit(job, TRAIN_MULTI, str(devices * int(MEM)), f"srun --cpu-bind=none {command}\n", gres=gres,
+                       after=after, kind="afterany", logs=logs)
+        print(f"Submitted {job} on {devices} GPUs, link {link + 1}/{MULTI_LINKS}, as job {after}")
+    return after
+
+
 # ---------------------------------------------------------------------------
 # The width ladder
 # ---------------------------------------------------------------------------
@@ -378,25 +411,20 @@ DISPLAY_NAMES = {
     "afm": "Arrow Flow Matching",
 }
 
-#: Row names of the sources of arrows in the interpretability tables.  Arrow Flow
-#: Matching appears twice: read from its own trajectory, and recovered from its
-#: top-1 product exactly as every other model is, so that one row compares it with
-#: the baselines on equal terms.  The three flow models fine-tuned on the curated
-#: PMechDB steps (``experiment_finetune``) appear as rows of their own.
-ARROW_SOURCES = {
-    "reference": "recovered from the recorded product (ceiling)",
-    "afm": "Arrow Flow Matching, own trajectory",
-    "afm_recovered": "Arrow Flow Matching, recovered from its product",
-    "electro_native": "ELECTRO, own electron path",
-    "flower_discrete_native": "Discrete FlowER, own chain",
-    "flower_native": "Continuous FlowER, own path, rounded",
-    "afm_finetuned": "Arrow Flow Matching fine-tuned, own trajectory",
-    "afm_finetuned_recovered": "Arrow Flow Matching fine-tuned, recovered from its product",
-    "flower_discrete_finetuned": "Discrete FlowER fine-tuned",
-    "flower_finetuned": "Continuous FlowER fine-tuned",
+#: The models whose own process can be read as curly arrows, and how each is read:
+#: Arrow Flow Matching's move sequence, ELECTRO's electron path, and the chain of
+#: states of each FlowER model.  The three flow models fine-tuned on the curated
+#: PMechDB steps (``experiment_finetune``) are read the same way.  Every row of an
+#: interpretability table is one of these.
+NATIVE_SOURCES = {
+    "afm": "Arrow Flow Matching",
+    "electro": "ELECTRO",
+    "flower_discrete": "Discrete FlowER",
+    "flower": "Continuous FlowER",
+    "afm_finetuned": "Arrow Flow Matching, fine-tuned",
+    "flower_discrete_finetuned": "Discrete FlowER, fine-tuned",
+    "flower_finetuned": "Continuous FlowER, fine-tuned",
 }
-#: Row name of every source of arrows and of every model.
-ROW_NAMES = {**DISPLAY_NAMES, **ARROW_SOURCES}
 
 #: The models of the paper's headline table, in its row order: the six baselines
 #: first, then the three flow models, which is the grouping the table rules off.
@@ -510,7 +538,7 @@ PAPER_TIKZ = r"""
 #: the paper's ``okc`` / ``elec`` / ``nogo``.
 PLACE_COLORS = ("okc", "elec", "nogo")
 #: The caption sentence of a table whose columns colour their first three places.
-PLACES_NOTE = r" The first three places of each column are coloured as in the paper's table; the ceiling does not compete."
+PLACES_NOTE = r" The first three places of each column are coloured as in the paper's table."
 
 
 def document(tikz: bool = True) -> Document:
@@ -526,14 +554,15 @@ def document(tikz: bool = True) -> Document:
     Document
         The document, empty.
     """
-    doc = Document(documentclass="standalone", document_options="preview",
+    doc = Document(documentclass="standalone", document_options=["preview", "border=4mm"],
                    geometry_options={"margin": "0.5cm"})
-    for package in ("amsmath", "amssymb", "booktabs", "graphicx", "xcolor", "multirow"):
+    for package in ("amsmath", "amssymb", "booktabs", "calc", "graphicx", "xcolor", "multirow"):
         doc.packages.append(NoEscape(rf"\usepackage{{{package}}}"))
     for name, rgb in PAPER_COLORS.items():
         doc.packages.append(NoEscape(rf"\definecolor{{{name}}}{{HTML}}{{{rgb}}}"))
     for i, (r, g, b) in enumerate(MODEL_COLORS):
         doc.packages.append(NoEscape(rf"\definecolor{{modelcolor{i}}}{{RGB}}{{{r},{g},{b}}}"))
+    doc.packages.append(NoEscape(r"\newlength{\blockwidth}"))
     if tikz:
         doc.packages.append(NoEscape(r"\usepackage{pgfplots}"))
         doc.packages.append(NoEscape(r"\pgfplotsset{compat=1.18}"))
@@ -560,19 +589,21 @@ def compile_pdf(doc: Document, path: Path) -> None:
     print(f"Saved {path}.pdf")
 
 
-def captioned(body: str, title: str, caption: str, width: str) -> str:
-    """Set a figure or table body above its caption, both at one width.
+def captioned(body: str, caption: str, width: str) -> str:
+    """Set a figure or table body above its caption, the block as wide as the body needs.
+
+    The body is set once in a box and measured, and the block takes the larger of
+    its width and ``width``, so that nothing runs past the edge of the page.  The
+    caption carries the whole description; there is no separate title.
 
     Parameters
     ----------
     body : str
         A ``tikzpicture`` or a ``tabular``.
-    title : str
-        One line naming what is shown, set in bold above the body.
     caption : str
         What the reader should see in the body, set below it.
     width : str
-        LaTeX length of the block.
+        LaTeX length, the narrowest the block may be.
 
     Returns
     -------
@@ -580,15 +611,14 @@ def captioned(body: str, title: str, caption: str, width: str) -> str:
         LaTeX of the block.
     """
     return (
-        rf"\begin{{minipage}}{{{width}}}\centering"
-        rf"{{\large\bfseries {title}}}\par\medskip"
-        rf"{body}\par\medskip"
-        rf"\begin{{minipage}}{{{width}}}\footnotesize {caption}\end{{minipage}}"
+        rf"\sbox0{{{body}}}\setlength{{\blockwidth}}{{\maxof{{\wd0}}{{{width}}}}}"
+        r"\begin{minipage}{\blockwidth}\centering\usebox0\par\medskip"
+        rf"\begin{{minipage}}{{\blockwidth}}\footnotesize {caption}\end{{minipage}}"
         r"\end{minipage}"
     )
 
 
-def save_figure(path: Path, body: str, title: str, caption: str, width: str = "17cm") -> None:
+def save_figure(path: Path, body: str, caption: str, width: str = "12cm") -> None:
     """Compile one captioned figure or table to ``path.pdf``.
 
     The body is set at its natural size, never scaled, so that every molecule
@@ -598,17 +628,19 @@ def save_figure(path: Path, body: str, title: str, caption: str, width: str = "1
     ----------
     path : Path
         Output path without extension.
-    body, title, caption, width
+    body, caption, width
         As for :func:`captioned`.
     """
     doc = document()
-    doc.append(NoEscape(captioned(body, title, caption, width)))
+    doc.append(NoEscape(captioned(body, caption, width)))
     compile_pdf(doc, path)
 
 
-def drawing_width(width: float) -> str:
-    """The width of the captioned block around a drawing ``width`` cm wide."""
-    return f"{max(width + 2.0, 12.0):.1f}cm"
+def save_body(path: Path, body: str) -> None:
+    """Compile a figure body alone to ``path.pdf``, for the paper to set with its own caption."""
+    doc = document()
+    doc.append(NoEscape(body))
+    compile_pdf(doc, path)
 
 
 #: Axis options that print each segment of a horizontal stacked bar inside its right end.
@@ -660,11 +692,6 @@ def ranked_cells(cells: list[list], ranked: list[bool], higher: bool = True,
         for r, place in zip(rows, places([cells[r][j][0] for r in rows], higher)):
             out[r][j] = colored(out[r][j], place)
     return out
-
-
-def latex_escape(text: str) -> str:
-    """Escape the characters of a model or file name that LaTeX reads as commands."""
-    return text.replace("_", r"\_").replace("%", r"\%").replace("#", r"\#")
 
 
 # ---------------------------------------------------------------------------
@@ -881,8 +908,8 @@ def load_model(model: str, size: str = ANALYSIS_SIZE, trained: bool = True, over
     Parameters
     ----------
     model : str
-        Model key of :data:`SIZES`, or such a key with :data:`FINETUNED` appended
-        for its fine-tuned run.
+        Model key of :data:`SIZES`, or such a key with a run suffix appended, such
+        as :data:`FINETUNED` for its fine-tuned run.
     size : str
         Width on the ladder.
     trained : bool
@@ -897,7 +924,7 @@ def load_model(model: str, size: str = ANALYSIS_SIZE, trained: bool = True, over
         ``(network, collate, cfg)``: the network in eval mode, the evaluation
         collate of its config, and the composed config.
     """
-    base = model.removesuffix(FINETUNED)
+    base = max((m for m in SIZES if model.startswith(m)), key=len)
     run = f"{base}_{size}{model[len(base):]}"
     with initialize(config_path="../configs", version_base=None):
         cfg = compose(
@@ -944,6 +971,28 @@ def batches(steps: list, collate, size: int):
     )
     for group, batch in zip(groups, loader):
         yield group, {k: v.to(DEVICE) if torch.is_tensor(v) else v for k, v in batch.items()}
+
+
+def result_record(result) -> dict:
+    """The prediction record of one step from a model's ranked map-free result.
+
+    Parameters
+    ----------
+    result : models.base.StepResult
+        What :meth:`predict` returns for the step.
+
+    Returns
+    -------
+    dict
+        ``ranked`` (canonical products, best first), ``mapped`` (None, as the
+        products carry no atom map), ``scores`` and ``valid`` (the fraction of
+        candidates that parse as molecules).
+    """
+    return {
+        "ranked": [s for s, _ in result.ranked], "mapped": None,
+        "scores": [float(v) for _, v in result.ranked],
+        "valid": float(np.mean([bool(a) for a in result.attempts])),
+    }
 
 
 def load_dump(model: str) -> list[dict]:
@@ -993,55 +1042,34 @@ def top1_mapped(record: dict) -> str:
     return record["mapped"][0] if record["mapped"] else ""
 
 
-def recovery_moves(reactant_be: np.ndarray, product_be: np.ndarray) -> list[tuple] | None:
-    """The move multiset of the recovery operator, which reads a product as curly arrows.
+def change_moves(before: np.ndarray, after: np.ndarray) -> list[tuple] | None:
+    """The moves of a change between two states, read as curly arrows.
 
-    The net change is factorised exactly as the training bridge factorises it
-    (:func:`models.afm.odd_moves` for steps of odd parity, which reads them by
+    The change is factorised exactly as the training bridge factorises a step
+    (:func:`models.afm.odd_moves` for a change of odd parity, which reads it by
     half-arrows as the RMechDB curators draw them, and
-    :func:`models.afm.pair_moves` otherwise).  Two conditions of the bridge are
-    dropped so that the reading is neutral to the model it is applied to: the
-    product need not pass Arrow Flow Matching's table, and the moves are not
-    ordered, since the arrows of one elementary step are concerted and compared as
-    a multiset.  Only conservation of electrons is asked.
+    :func:`models.afm.pair_moves` otherwise).  The state after the change need
+    not pass Arrow Flow Matching's table, and the moves are not ordered, since
+    the arrows of one change are concerted.  Only conservation of electrons is
+    asked.
 
     Returns
     -------
     list of (kind, i, j) or None
-        The moves, empty for an identity step, or None when the change conserves
+        The moves, empty when nothing changes, or None when the change conserves
         no electron count or admits no factorisation.
     """
-    if electrons(reactant_be) != electrons(product_be):
+    if electrons(before) != electrons(after):
         return None
-    changes = extract_changes(reactant_be, product_be)
+    changes = extract_changes(before, after)
     if changes.is_empty():
         return []
     odd = any(d % 2 for _, d in changes.lone)
-    return odd_moves(reactant_be, product_be, changes) if odd else pair_moves(reactant_be, product_be)
-
-
-def recovered_arrows(task: tuple[str, str]) -> Counter | None:
-    """Chemist arrows of a mapped candidate, recovered from its product.
-
-    Parameters
-    ----------
-    task : tuple of str
-        The mapped reactant and the mapped candidate, empty when there is none.
-
-    Returns
-    -------
-    Counter or None
-        ``C(M(Delta))``, or None when the candidate carries other atoms or no
-        factorisation exists.
-    """
-    reactant, candidate = task
-    matrices = step_matrices(reactant, candidate) if candidate else None
-    moves = None if matrices is None else recovery_moves(matrices[1], matrices[2])
-    return None if moves is None else chemist_form(moves)
+    return odd_moves(before, after, changes) if odd else pair_moves(before, after)
 
 
 def _native_task(task: tuple) -> Counter | None:
-    """Native arrows of one step for one model, for the process pool; see :func:`chemist_sources`."""
+    """Native arrows of one step for one model, for the process pool; see :func:`native_arrows`."""
     kind, reactant, payload, candidate = task
     _, rbe, _ = step_matrices(reactant, reactant)
     if kind == "electro":
@@ -1051,123 +1079,58 @@ def _native_task(task: tuple) -> Counter | None:
     return internal_arrows(np.rint(states), rbe)
 
 
-def chemist_sources(truth: dict, index: list[int]) -> tuple[dict, dict]:
-    """Every source of arrows on the given steps, and whether its model's top-1 is right.
+def native_arrows(name: str, records: list[dict], steps: list, index: list[int]) -> list[Counter | None]:
+    """The arrows a model's own process gives for its top-1 candidate on the given steps.
 
-    The sources are the recovery of the recorded product (the ceiling), every
-    atom-mapped model recovered from its top-1 product, and the arrows four models
-    compute themselves: Arrow Flow Matching's own trajectory, ELECTRO's electron
-    path, and the chains of the two FlowER models read by :func:`internal_arrows`.
-    The fine-tuned flow models enter like the models they come from, recovered
-    from their products and, for Arrow Flow Matching, also read from its own
-    trajectory.
+    Arrow Flow Matching is read from its trajectory, ELECTRO from its electron
+    path (:func:`path_arrows`), and each FlowER model from the chain of states
+    behind its top-1 candidate (:func:`internal_arrows`).  A step has no arrows
+    (None) when the process gives none: no candidate, a trajectory the model's
+    fallback replaced, a path or a chain update that does not conserve electrons,
+    or a chain the dump did not keep.
 
     Parameters
     ----------
-    truth : dict
-        :func:`load_truth`.
+    name : str
+        A key of :data:`NATIVE_SOURCES`.
+    records : list of dict
+        The model's dump.
+    steps : list
+        The analysis subset.
     index : list of int
-        Steps of the analysis subset.
+        Steps to read.
+    """
+    model = name.removesuffix(FINETUNED)
+    if model == "afm":
+        return [chemist_form(records[i]["trace"][0]["moves"]) if records[i]["ranked"]
+                and not records[i]["trace"][0]["fallback"] else None for i in index]
+    payload = [records[i]["paths"][0] if model == "electro" else records[i]["states"] for i in index]
+    usable = [bool(records[i]["ranked"]) and p is not None for i, p in zip(index, payload)]
+    tasks = [(model, steps[i][0], p, top1_mapped(records[i])) for i, p, u in zip(index, payload, usable) if u]
+    native = iter(pmap(_native_task, tasks, chunksize=4))
+    return [next(native) if u else None for u in usable]
+
+
+def native_sources(truth: dict, index: list[int]) -> tuple[dict, dict]:
+    """Every native source of arrows on the given steps, and whether its model's top-1 is right.
 
     Returns
     -------
     arrows, correct : dict
-        Per source, one arrow multiset (or None) and one boolean per step.
+        Per key of :data:`NATIVE_SOURCES`, one arrow multiset (or None) and one
+        boolean per step.
     """
-    steps = truth["steps"]
-    arrows = {"reference": pmap(recovered_arrows, [steps[i][:2] for i in index])}
-    correct = {"reference": [True] * len(index)}
-    for name in (*MAPPED_MODELS, *(m + FINETUNED for m in FINETUNE_MODELS)):
+    arrows, correct = {}, {}
+    for name in NATIVE_SOURCES:
         records = load_dump(name)
-        model = name.removesuffix(FINETUNED)
-        key = f"{name}_recovered" if model == "afm" else name
-        correct[key] = [bool(records[i]["ranked"]) and records[i]["ranked"][0] == truth["product"][i] for i in index]
-        arrows[key] = pmap(recovered_arrows, [(steps[i][0], top1_mapped(records[i])) for i in index])
-        if model == "afm":
-            arrows[name] = [chemist_form(records[i]["trace"][0]["moves"]) if records[i]["ranked"]
-                            and not records[i]["trace"][0]["fallback"] else None for i in index]
-            correct[name] = correct[key]
-        if name in ("electro", "flower", "flower_discrete"):
-            payload = [records[i]["paths"][0] if model == "electro" else records[i]["states"] for i in index]
-            usable = [records[i]["ranked"] and p is not None for i, p in zip(index, payload)]
-            tasks = [(model, steps[i][0], p, top1_mapped(records[i])) for i, p, u in zip(index, payload, usable) if u]
-            native = iter(pmap(_native_task, tasks, chunksize=4))
-            arrows[f"{model}_native"] = [next(native) if u else None for u in usable]
-            correct[f"{model}_native"] = correct[model]
+        arrows[name] = native_arrows(name, records, truth["steps"], index)
+        correct[name] = [bool(records[i]["ranked"]) and records[i]["ranked"][0] == truth["product"][i] for i in index]
     return arrows, correct
-
-
-#: Row order of the sources of arrows in the agreement tables.  Every model with a
-#: mechanism of its own appears twice, read from that mechanism and recovered
-#: from its product, so that native and like-for-like rows sit together.
-SOURCE_ORDER = ("reference", "afm", "afm_recovered", "electro_native", "electro", "flower_discrete_native",
-                "flower_discrete", "flower_native", "flower", "mecht5", "mechllama", "reactron", "afm_finetuned",
-                "afm_finetuned_recovered", "flower_discrete_finetuned", "flower_finetuned")
-#: The like-for-like row every other source is paired against.
-PAIRED_AGAINST = "afm_recovered"
 
 
 def interval(stat: tuple[float, float, float], digits: int = 3) -> str:
     """A mean with its 95% interval, as a table cell."""
     return rf"{stat[0]:.{digits}f} {{\scriptsize [{stat[1]:.2f}, {stat[2]:.2f}]}}"
-
-
-def split_rows(measure: Callable, arrows: dict, correct: dict, drawn: list, classes: list, members: list[int]) -> list[str]:
-    """Table rows of every source on some steps, correct and incorrect top-1 candidates apart.
-
-    Parameters
-    ----------
-    measure : callable
-        ``(arrows or None, curator arrows, classes) -> tuple of float``, zero for
-        a missing arrow set.
-    arrows, correct : dict
-        From :func:`chemist_sources`.
-    drawn : list of Counter
-        The curator's arrows, aligned with the steps.
-    classes : list of np.ndarray
-        Symmetry classes of every step.
-    members : list of int
-        Positions of the steps the rows describe.
-
-    Returns
-    -------
-    list of str
-        One LaTeX row per source: the step count and every component of the
-        measure, for correct and then for incorrect candidates, the first three
-        places of each column coloured (the ceiling does not compete).
-    """
-    cells = []
-    width = len(measure(drawn[members[0]], drawn[members[0]], classes[members[0]]))
-    for source in SOURCE_ORDER:
-        row = []
-        for want in (True, False):
-            idx = [k for k in members if correct[source][k] == want]
-            scores = np.array([measure(arrows[source][k], drawn[k], classes[k]) for k in idx]).reshape(-1, width)
-            row += [str(len(idx))] + [bootstrap(scores[:, j].tolist()) if len(idx) >= 5 else "--" for j in range(width)]
-        cells.append(row)
-    shown = ranked_cells(cells, [source != "reference" for source in SOURCE_ORDER])
-    return [f"{ROW_NAMES[source]} & " + " & ".join(row) + r" \\" for source, row in zip(SOURCE_ORDER, shown)]
-
-
-def paired_rows(measure: Callable, arrows: dict, correct: dict, drawn: list, classes: list, members: list[int]) -> list[str]:
-    """Rows comparing every source with :data:`PAIRED_AGAINST` on the same steps.
-
-    Two paired comparisons are made on the first component of ``measure``.  Over
-    all steps, where a correct product counts as it scores and a missing arrow
-    set as zero, and over the steps on which both models are wrong, where the two
-    are compared on errors of the same steps.  Each difference is the source
-    minus :data:`PAIRED_AGAINST`, with a 95% paired-bootstrap interval.  The first
-    three places of each column are coloured (the ceiling does not compete).
-    """
-    cells = []
-    base = [measure(arrows[PAIRED_AGAINST][k], drawn[k], classes[k])[0] for k in members]
-    for source in SOURCE_ORDER:
-        mine = [measure(arrows[source][k], drawn[k], classes[k])[0] for k in members]
-        both = [n for n, k in enumerate(members) if not correct[source][k] and not correct[PAIRED_AGAINST][k]]
-        cells.append([bootstrap(mine), paired_difference(mine, base), str(len(both)),
-                      paired_difference([mine[n] for n in both], [base[n] for n in both]) if len(both) >= 5 else "--"])
-    shown = ranked_cells(cells, [source != "reference" for source in SOURCE_ORDER])
-    return [f"{ROW_NAMES[source]} & " + " & ".join(row) + r" \\" for source, row in zip(SOURCE_ORDER, shown)]
 
 
 def delta_units(reactant_be: np.ndarray, product_be: np.ndarray, classes: np.ndarray) -> Counter:
@@ -1489,7 +1452,7 @@ def internal_arrows(states: np.ndarray, reactant_be: np.ndarray) -> Counter | No
     """The arrows of an entrywise chain, read off the differences of its successive states.
 
     Each Euler update of Discrete FlowER or Continuous FlowER (rounded to integers)
-    is read by :func:`recovery_moves`, and the moves of all updates are pooled
+    is read by :func:`change_moves`, and the moves of all updates are pooled
     before being written as chemist arrows.  The chain has an arrow account only
     when every update conserves electrons and factorises.
 
@@ -1506,7 +1469,7 @@ def internal_arrows(states: np.ndarray, reactant_be: np.ndarray) -> Counter | No
         The pooled arrows, or None when some update has no arrow reading.
     """
     frames = [reactant_be] + [s.astype(float) for s in states[1:]]
-    moves = [recovery_moves(a, b) for a, b in zip(frames[:-1], frames[1:])]
+    moves = [change_moves(a, b) for a, b in zip(frames[:-1], frames[1:])]
     return None if any(m is None for m in moves) else chemist_form([y for m in moves for y in m])
 
 
@@ -1619,26 +1582,11 @@ def apply_arrows(reactant_be: np.ndarray, arrows: Counter) -> np.ndarray:
     return out
 
 
-def tails(arrows: Counter) -> set[int]:
-    """Atoms an arrow set starts at: the lone pair's atom or the bond's two atoms."""
-    return {a for arrow in arrows for a in (arrow[1:2] if arrow[0] == LB else arrow[1:3])}
-
-
-def heads(arrows: Counter) -> set[int]:
-    """Atoms an arrow set ends at, the atom the pair newly reaches."""
-    return {a for arrow in arrows for a in (arrow[1:3] if arrow[0] in (HO, CO) else arrow[-1:])}
-
-
 def f1(predicted: Counter, reference: Counter) -> float:
     """Harmonic mean of multiset precision and recall; one when both are empty."""
     overlap = sum((predicted & reference).values())
     total = sum(predicted.values()) + sum(reference.values())
     return 1.0 if total == 0 else 2.0 * overlap / total
-
-
-def jaccard(a: set, b: set) -> float:
-    """Jaccard index of two sets; one when both are empty."""
-    return 1.0 if not a | b else len(a & b) / len(a | b)
 
 
 def symmetry_classes(reactant: str) -> np.ndarray:
@@ -1843,8 +1791,8 @@ ATOM_RADIUS = (0.32, 0.26)
 ARROW_BENDS = (35, -35, 50, -50, 20, -20, 65, -65, 80, -80)
 #: Room in cm an arrow keeps outside every atom circle when it can.
 ARROW_CLEARANCE = 0.12
-#: Widest drawing in cm, beyond which panels wrap onto a new row.
-DRAW_WIDTH = 30.0
+#: How far in cm a row of drawn states reaches below its origin, the captions included.
+ROW_DEPTH = 1.1
 
 
 def formal_charge(symbol: str, matrix: np.ndarray, i: int) -> int:
@@ -2077,11 +2025,10 @@ def move_label(symbols: list[str], move: tuple) -> str:
 
 
 def trajectory_tikz(scene: Scene, states: list[np.ndarray], moves: list[tuple], captions: list[str],
-                    width: float = DRAW_WIDTH, gap: float = 2.4, prefix: str = "s") -> tuple[str, float, float]:
-    """TikZ of a move sequence, one state per panel, the moves as labelled arrows.
+                    gap: float = 2.4, prefix: str = "s") -> tuple[str, float]:
+    """TikZ of a move sequence in one row, one state per panel, the moves as labelled arrows.
 
-    Every panel is drawn at the one scale of :data:`DRAW_SCALE`, and the panels
-    wrap onto a new row where the next one would pass ``width``.
+    Every panel is drawn at the one scale of :data:`DRAW_SCALE`.
 
     Parameters
     ----------
@@ -2093,8 +2040,6 @@ def trajectory_tikz(scene: Scene, states: list[np.ndarray], moves: list[tuple], 
         The move between each consecutive pair of states.
     captions : list of str
         Text under each state.
-    width : float
-        Widest row in cm.
     gap : float
         Horizontal room between panels, where the move arrows go.
     prefix : str
@@ -2103,22 +2048,42 @@ def trajectory_tikz(scene: Scene, states: list[np.ndarray], moves: list[tuple], 
     Returns
     -------
     tuple
-        The TikZ commands, how far they reach below the origin, captions
-        included (above the origin they reach ``scene.height``), and how wide
-        they are.
+        The TikZ commands, which reach ``scene.height`` above the origin and
+        :data:`ROW_DEPTH` below it, and how wide they are.
     """
-    step_x, step_y = scene.width + gap, scene.height + 1.9
-    per_row = max(1, int((width - scene.width) // step_x) + 1)
+    step, middle = scene.width + gap, scene.height / 2
     lines = []
     for k, state in enumerate(states):
-        row, col = divmod(k, per_row)
-        x, y = col * step_x, -row * step_y
-        lines.append(scene.draw(f"{prefix}{k}", state, states[k - 1] if k else None, (x, y)))
-        lines.append(rf"\node[font=\scriptsize,anchor=north] at ({x + scene.width / 2:.3f},{y - 0.7:.3f}) {{{captions[k]}}};")
-        if k:
-            start = x - gap + 0.35 if col else x - 1.2
-            lines.append(rf"\draw[mv] ({start:.3f},{y + scene.height / 2:.3f}) -- ({x - 0.35:.3f},{y + scene.height / 2:.3f});")
-            lines.append(rf"\node[font=\tiny,anchor=south,align=center] at ({(start + x - 0.35) / 2:.3f},{y + scene.height / 2 + 0.1:.3f}) "
-                         rf"{{{move_label(scene.symbols, moves[k - 1])}}};")
-    rows = (len(states) - 1) // per_row + 1
-    return "\n".join(lines), (rows - 1) * step_y + 0.8, min(len(states), per_row) * step_x - gap
+        x = k * step
+        lines.append(scene.draw(f"{prefix}{k}", state, states[k - 1] if k else None, (x, 0.0)))
+        lines.append(rf"\node[font=\scriptsize,anchor=north] at ({x + scene.width / 2:.3f},-0.7) {{{captions[k]}}};")
+        lines += [rf"\draw[mv] ({x - gap + 0.35:.3f},{middle:.3f}) -- ({x - 0.35:.3f},{middle:.3f});",
+                  rf"\node[font=\tiny,anchor=south,align=center] at ({x - gap / 2:.3f},{middle + 0.1:.3f}) "
+                  rf"{{{move_label(scene.symbols, moves[k - 1])}}};"] if k else []
+    return "\n".join(lines), len(states) * step - gap
+
+
+def stacked_rows(rows: list[tuple[str, str, float]], spacing: float = 0.6) -> str:
+    """A ``tikzpicture`` of drawn rows, one above the next, each labelled at its left.
+
+    Parameters
+    ----------
+    rows : list of (str, str, float)
+        The label of each row, its TikZ commands, which reach :data:`ROW_DEPTH`
+        below the origin, and how high they reach above it.
+    spacing : float
+        Vertical room between consecutive rows.
+    """
+    blocks, cursor = [], 0.0
+    for label, tikz, height in rows:
+        y = cursor - height
+        blocks.append(rf"\begin{{scope}}[shift={{(0,{y:.3f})}}]"
+                      rf"\node[pcap,anchor=east] at (-0.5,{height / 2:.3f}) {{{label}}};" + tikz + r"\end{scope}")
+        cursor = y - ROW_DEPTH - spacing
+    return r"\begin{tikzpicture}[font=\small]" + "".join(blocks) + r"\end{tikzpicture}"
+
+
+def save_drawing(path: Path, picture: str, caption: str) -> None:
+    """Compile a captioned drawing to ``path.pdf`` and write its TikZ to ``path.tikz`` for the paper."""
+    path.with_suffix(".tikz").write_text(picture + "\n")
+    save_figure(path, picture, caption)

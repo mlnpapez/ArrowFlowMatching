@@ -1,219 +1,137 @@
-"""I6. Agreement with chemist-drawn arrows.
+"""I6. Error taxonomy: what kind of mistake does each model make?
 
-On the chemist-arrow test set every source of arrows
-(:func:`scripts.utils.chemist_sources`) is compared with the arrows the PMechDB or
-RMechDB curator drew for the step, after mapping every atom to its symmetry
-class.  Three measures are read per step: whether the two arrow multisets are
-equal, their arrow-level F1, and whether they are equal once both are expanded
-into moves of the alphabet (which ignores whether a bond shift is drawn as one
-arrow or as two).  A source without arrows scores zero.
+Every incorrect top-1 candidate of the analysis subset is sorted into one kind.
+The *reaction centre* of a step is the set of atoms whose row of the
+bond--electron matrix changes between reactant and product.  A candidate that
+keeps the atom map has its own centre, and the kinds compare the two centres.
 
-A correct product nearly fixes the arrows, so on correct candidates the agreement
-mostly measures the recovery and its convention.  The recovery of the recorded
-product is therefore the ceiling, its disagreements with the curator are counted,
-incorrect candidates are reported apart, and a paired table compares every
-source with Arrow Flow Matching recovered from its product on the same steps.
-A last table compares the models on the net change of their products, a measure
-that involves no drawing convention at all.
+* another recorded product -- the split records the candidate for this reactant
+  elsewhere, so the model answered a branch point with another of its branches;
+* right centre, wrong pairing -- the same atoms change, but their bonds or lone
+  pairs are redistributed differently;
+* part of the centre -- the candidate changes a proper subset of the atoms, and
+  the reactant returned unchanged is counted apart;
+* centre plus more atoms, overlapping centre, wrong centre -- the candidate
+  changes a superset, a partly shared set, or a disjoint set of atoms;
+* change on an identity step -- the step is an identity step and the candidate
+  is not;
+* no valid candidate, and not assignable for the two models whose SMILES carry
+  no atom map.
 
-Outputs in ``outputs/experiment_i6``: ``chemist_agreement``, ``chemist_paired``,
-``net_change`` and ``chemist_trajectories`` (three test steps drawn beside the
-curator's arrows).
+Outputs in ``outputs/experiment_i6``: ``error_taxonomy`` (stacked bars per model)
+and ``error_table`` (the same shares as numbers).
 """
 import numpy as np
 
 from scripts.utils import (
-    ANALYSIS_CPU, BB, CHEMIST_GROUPS, DISPLAY_NAMES, DRAW_WIDTH, FINETUNE_MODELS, FINETUNED, MAPPED_MODELS,
-    PLACES_NOTE, ROOT, Scene, bootstrap, chemist_form, chemist_sources, delta_units, drawing_width, expand,
-    experiment, f1, load_dump, load_results, load_truth, paired_difference, paired_rows, prefix_states,
-    ranked_cells, save_figure, split_rows, step_matrices, symmetry_classes, top1_mapped, trajectory_tikz,
-    up_to_symmetry,
+    ANALYSIS_CPU, DISPLAY_NAMES, MAPPED_MODELS, ROOT, TABLE_MODELS, changed_atoms, colored, experiment,
+    load_dump, load_truth, places, pmap, random_part, save_figure, step_matrices, top1_mapped,
 )
 
 NAME = "experiment_i6"
-#: The models of the net-change table: every atom-mapped model and the fine-tuned flow models.
-NET_MODELS = (*MAPPED_MODELS, *(m + FINETUNED for m in FINETUNE_MODELS))
+#: The kinds of error, their legend text and their colour.
+KINDS = (
+    ("branch", "another recorded product", "okc"),
+    ("pairing", "right centre, wrong pairing", "elec"),
+    ("partial", "part of the centre", "elec!45"),
+    ("unchanged", "reactant returned", "muted!55"),
+    ("extended", "centre plus more atoms", "eqc!80"),
+    ("overlap", "overlapping centre", "eqc!40"),
+    ("wrong", "wrong centre", "nogo"),
+    ("spurious", "change on an identity step", "pairc!70"),
+    ("invalid", "no valid candidate", "ink!85"),
+    ("unmapped", "not assignable (no atom map)", "muted!25"),
+)
 
 
-def single_arrows(moves):
-    """A move multiset written as one-move arrows, so that it maps to symmetry classes."""
-    return sum((chemist_form([m]) for m in moves.elements()), chemist_form([]))
-
-
-def measures(predicted, drawn, classes) -> tuple[float, float, float]:
-    """Exact arrows, arrow F1 and exact moves up to symmetry; all zero without a prediction."""
-    if predicted is None:
-        return 0.0, 0.0, 0.0
-    ours, theirs = up_to_symmetry(predicted, classes), up_to_symmetry(drawn, classes)
-    moves = up_to_symmetry(single_arrows(expand(predicted)), classes) == up_to_symmetry(single_arrows(expand(drawn)), classes)
-    return float(ours == theirs), f1(ours, theirs), float(moves)
-
-
-def arrow_f1(predicted, drawn, classes) -> tuple[float]:
-    """The arrow F1 of :func:`measures` alone, for the paired table."""
-    return measures(predicted, drawn, classes)[1:2]
-
-
-def net_change_f1(reactant: str, candidate: str, product: str, classes: np.ndarray) -> float:
-    """F1 of the signed unit changes of a candidate against those of the recorded product."""
+def centres(task: tuple[str, str, str]) -> tuple[frozenset, frozenset] | None:
+    """Reaction centres of the recorded product and of the candidate, or None if the atoms differ."""
+    reactant, product, candidate = task
     _, rbe, pbe = step_matrices(reactant, product)
-    matrices = step_matrices(reactant, candidate) if candidate else None
-    return 0.0 if matrices is None else f1(delta_units(rbe, matrices[2], classes), delta_units(rbe, pbe, classes))
+    predicted = step_matrices(reactant, candidate)
+    return None if predicted is None else (changed_atoms(rbe, pbe), changed_atoms(rbe, predicted[2]))
+
+
+def kind(centre: tuple[frozenset, frozenset] | None) -> str:
+    """The kind of a mapped error whose candidate is not another recorded product."""
+    if centre is None:
+        return "wrong"
+    true, pred = centre
+    order = (
+        (not true, "spurious"), (not pred, "unchanged"), (pred == true, "pairing"),
+        (pred < true, "partial"), (pred > true, "extended"), (bool(pred & true), "overlap"),
+    )
+    return next((name for test, name in order if test), "wrong")
 
 
 def compute() -> dict:
-    """Arrows of every source and net-change agreement of every model on the chemist-arrow test steps."""
+    """The kind of every top-1 error of every model."""
     truth = load_truth()
-    chemist = load_results("experiment_chemist_arrows")["arrows"]
-    steps = truth["steps"]
-    index = [i for i, (r, p, _) in enumerate(steps) if (r, p) in chemist]
-    arrows, correct = chemist_sources(truth, index)
-    classes = [symmetry_classes(steps[i][0]) for i in index]
-    net = {}
-    for name in NET_MODELS:
-        records = load_dump(name)
-        net[name] = [net_change_f1(steps[i][0], top1_mapped(records[i]), steps[i][1], c) for i, c in zip(index, classes)]
-    afm = load_dump("afm")
-    return {"index": index, "drawn": [chemist[steps[i][:2]] for i in index], "arrows": arrows, "correct": correct,
-            "classes": classes, "net": net, "steps": [steps[i] for i in index],
-            "afm_moves": [[] if not afm[i]["ranked"] or afm[i]["trace"][0]["fallback"] else afm[i]["trace"][0]["moves"]
-                          for i in index]}
-
-
-def net_rows(results: dict, members: list[int]) -> list[str]:
-    """Rows of the net-change table: the mean over the group, and paired differences from Arrow Flow Matching.
-
-    The first three places of each column are coloured as in the paper's table.
-    """
-    base = [results["net"]["afm"][k] for k in members]
-    cells = []
-    for name in NET_MODELS:
-        key = f"{name}_recovered" if name.startswith("afm") else name
-        mine = [results["net"][name][k] for k in members]
-        both = [n for n, k in enumerate(members)
-                if not results["correct"][key][k] and not results["correct"]["afm_recovered"][k]]
-        cells.append([bootstrap(mine), paired_difference(mine, base), str(len(both)),
-                      paired_difference([mine[n] for n in both], [base[n] for n in both]) if len(both) >= 5 else "--"])
-    names = [DISPLAY_NAMES[n.removesuffix(FINETUNED)] + (" fine-tuned" if n.endswith(FINETUNED) else "")
-             for n in NET_MODELS]
-    return [f"{name} & " + " & ".join(row) + r" \\" for name, row in zip(names, ranked_cells(cells, [True] * len(cells)))]
+    out = {}
+    for model in TABLE_MODELS:
+        records = load_dump(model)
+        kinds = ["correct"] * len(records)
+        errors = [i for i, (r, gt, s) in enumerate(zip(records, truth["product"], truth["steps"]))
+                  if random_part(s) and not (r["ranked"] and r["ranked"][0] == gt)]
+        for i in errors:
+            r = records[i]
+            kinds[i] = ("invalid" if not r["ranked"] else "branch" if r["ranked"][0] in truth["branches"][i]
+                        else "unmapped" if model not in MAPPED_MODELS else "")
+        todo = [i for i in errors if not kinds[i]]
+        steps = truth["steps"]
+        for i, c in zip(todo, pmap(centres, [(steps[i][0], steps[i][1], top1_mapped(records[i])) for i in todo])):
+            kinds[i] = kind(c)
+        out[model] = [k for k, s in zip(kinds, truth["steps"]) if random_part(s)]
+    return {"kinds": out, "n": sum(random_part(s) for s in truth["steps"])}
 
 
 def report(results: dict) -> None:
-    """The agreement tables and the drawn trajectories."""
-    drawn, arrows, correct, classes = results["drawn"], results["arrows"], results["correct"], results["classes"]
-    tags = [s[2] for s in results["steps"]]
-    split, paired, nets = [], [], []
-    for group, group_tags in CHEMIST_GROUPS:
-        members = [k for k, t in enumerate(tags) if t in group_tags]
-        title = rf"\emph{{{group}}} ({len(members)} steps)"
-        split.append(rf"\midrule\multicolumn{{9}}{{@{{}}l}}{{{title}}} \\ \midrule "
-                     + " ".join(split_rows(measures, arrows, correct, drawn, classes, members)))
-        paired.append(rf"\midrule\multicolumn{{5}}{{@{{}}l}}{{{title}}} \\ \midrule "
-                      + " ".join(paired_rows(arrow_f1, arrows, correct, drawn, classes, members)))
-        nets.append(rf"\midrule\multicolumn{{5}}{{@{{}}l}}{{{title}}} \\ \midrule "
-                    + " ".join(net_rows(results, members)))
-    table = (
-        r"\begin{tabular}{@{}lrrrrrrrr@{}}\toprule & \multicolumn{4}{c}{correct top-1} & \multicolumn{4}{c}{incorrect top-1} \\"
-        r"\cmidrule(lr){2-5}\cmidrule(lr){6-9} source of the arrows & steps & exact arrows & arrow F1 & exact moves "
-        r"& steps & exact arrows & arrow F1 & exact moves \\ " + " ".join(split) + r"\bottomrule\end{tabular}"
+    """Stacked bars of the error kinds per model, and the table of the same numbers."""
+    shares = {m: {k: 100 * np.mean(np.array(v) == k) for k, _, _ in KINDS} for m, v in results["kinds"].items()}
+    models = list(reversed(TABLE_MODELS))
+    coords = ",".join(DISPLAY_NAMES[m] for m in models)
+    bars = "".join(
+        rf"\addplot[fill={c}, draw=ink!60, line width=0.2pt] coordinates {{"
+        + " ".join(f"({shares[m][k]:.3f},{DISPLAY_NAMES[m]})" for m in models) + rf"}};\addlegendentry{{{text}}}"
+        for k, text, c in KINDS
     )
-    ref = [measures(a, d, c) for a, d, c in zip(arrows["reference"], drawn, classes)]
-    same = sum(r[0] == 1 for r in ref)
-    merge = sum(r[0] == 0 and r[2] == 1 for r in ref)
-    missing = sum(a is None for a in arrows["reference"])
-    migrations_ref = sum(sum(v for a, v in r.items() if a[0] == BB) for r in arrows["reference"] if r is not None)
-    migrations_drawn = sum(sum(v for a, v in d.items() if a[0] == BB) for d in drawn)
-    caption = (
-        rf"Agreement with the arrows the PMechDB and RMechDB curators drew, on the {len(drawn)} steps of the "
-        r"chemist-arrow test set. \emph{Exact arrows}: the arrow multisets are equal. \emph{Arrow F1}: the "
-        r"harmonic mean of their multiset precision and recall. \emph{Exact moves}: they are equal once "
-        r"expanded into the four moves, so a bond shift drawn as one arrow and as two counts as the same. A "
-        r"radical step is compared in homolyses and colligations, the pairs of half-arrows a curator draws. "
-        r"Atoms a symmetry of the reactant exchanges count as one, and a source without arrows scores zero. "
-        r"Entries are means with 95\% bootstrap intervals. The recovery of the recorded product is the ceiling: "
-        rf"its arrows equal the curator's on {same} steps, differ only in how bond shifts are merged on {merge}, "
-        rf"are missing on {missing} and differ otherwise on {len(drawn) - same - merge - missing}; it draws "
-        rf"{migrations_ref} bond migrations where the curators draw {migrations_drawn}. An incorrect product can "
-        r"never carry the curator's arrows, so the informative number for incorrect candidates is the arrow F1."
-        + PLACES_NOTE
+    totals = "".join(
+        rf"\node[anchor=west, font=\tiny] at (axis cs:{sum(shares[m].values()):.3f},{DISPLAY_NAMES[m]}) "
+        rf"{{{sum(shares[m].values()):.1f}\%}};"
+        for m in models
     )
-    save_figure(ROOT / "outputs" / NAME / "chemist_agreement", table,
-                "I6. Do the predicted arrows agree with the chemist's?", caption, "20cm")
-    table = (
-        r"\begin{tabular}{@{}lrrrr@{}}\toprule & \multicolumn{2}{c}{all steps} & \multicolumn{2}{c}{both wrong} \\"
-        r"\cmidrule(lr){2-3}\cmidrule(lr){4-5} source of the arrows & arrow F1 & difference & steps & difference \\ "
-        + " ".join(paired) + r"\bottomrule\end{tabular}"
+    body = (
+        r"\begin{tikzpicture}\begin{axis}[xbar stacked, bar width=9pt, width=13.5cm, height=9cm, "
+        rf"xmin=0, xmax=45, symbolic y coords={{{coords}}}, ytick=data, "
+        r"xlabel={share of all test steps whose top-1 candidate is wrong (\%)}, "
+        r"xmajorgrids=true, grid style={dashed,opacity=0.3}, label style={font=\small}, "
+        r"tick label style={font=\scriptsize}, legend style={font=\scriptsize, draw=none, fill=none, "
+        r"at={(0.5,-0.14)}, anchor=north, cells={anchor=west}}, legend columns=3, "
+        r"reverse legend=false, clip=false]"
+        + bars + totals + r"\end{axis}\end{tikzpicture}"
     )
     caption = (
-        r"The arrow F1 of the previous table compared on the same steps. \emph{All steps}: the mean over every "
-        r"step of the group, and its difference from Arrow Flow Matching recovered from its product. \emph{Both "
-        r"wrong}: the difference on the steps where both models' top-1 candidates are wrong. Differences carry "
-        r"95\% paired-bootstrap intervals." + PLACES_NOTE
+        rf"Every incorrect top-1 candidate on the {results['n']:,} steps of the random part of the analysis subset, sorted by "
+        r"how its reaction centre, the set of atoms whose bonds or lone pairs change, relates to the "
+        r"centre of the recorded product. The length of a bar is the top-1 error rate, printed at its "
+        r"end. Green errors are no errors of chemistry: the candidate is another product the data "
+        r"record for the same reactant. Grey: the model returns the reactant unchanged. Purple errors put the "
+        r"change on the right atoms. Orange and "
+        r"brown errors change atoms that do not react. Black candidates are not molecules. The two "
+        r"string models emit SMILES without an atom map, so their other errors cannot be assigned."
     )
-    save_figure(ROOT / "outputs" / NAME / "chemist_paired", table, "I6. Arrow F1 compared on the same steps",
-                caption, "17cm")
-    table = (
-        r"\begin{tabular}{@{}lrrrr@{}}\toprule & \multicolumn{2}{c}{all steps} & \multicolumn{2}{c}{both wrong} \\"
-        r"\cmidrule(lr){2-3}\cmidrule(lr){4-5} model & net-change F1 & difference & steps & difference \\ "
-        + " ".join(nets) + r"\bottomrule\end{tabular}"
+    save_figure(ROOT / "outputs" / NAME / "error_taxonomy", body, caption, "15cm")
+    header = " & ".join([r"\rotatebox{75}{" + text + "}" for _, text, _ in KINDS] + [r"\rotatebox{75}{all errors}"])
+    totals = [sum(shares[m].values()) for m in TABLE_MODELS]
+    rows = " ".join(
+        f"{DISPLAY_NAMES[m]} & " + " & ".join(f"{shares[m][k]:.2f}" for k, _, _ in KINDS)
+        + f" & {colored(f'{total:.2f}', place)} \\\\" + (r" \midrule" if m == "reactron" else "")
+        for m, total, place in zip(TABLE_MODELS, totals, places(totals, higher=False, precision=2))
     )
-    caption = (
-        r"Agreement of every model's top-1 product with the recorded product on its net change, the multiset of "
-        r"signed unit changes of the bond--electron matrix over symmetry classes. No factorisation into arrows "
-        r"enters, so no drawing convention can favour a model. Differences are from Arrow Flow Matching, with "
-        r"95\% paired-bootstrap intervals." + PLACES_NOTE
-    )
-    save_figure(ROOT / "outputs" / NAME / "net_change", table, "I6. Net change of the products, free of convention",
-                caption, "15cm")
-    draw_examples(results)
-
-
-def draw_examples(results: dict) -> None:
-    """Three test steps: the curator's arrows, Arrow Flow Matching's arrows and its trajectory."""
-    drawn, correct, steps, moves = results["drawn"], results["correct"]["afm"], results["steps"], results["afm_moves"]
-    sizes = [len(step_matrices(r, r)[0]) for r, _, _ in steps]
-    candidates = sorted(range(len(steps)), key=lambda k: sizes[k])
-    right = [k for k in candidates if correct[k] and 2 <= len(moves[k]) <= 3]
-    wrong = [k for k in candidates if not correct[k] and 1 <= len(moves[k]) <= 3]
-    shift_step = next((k for k in right if any(a[0] == BB for a in drawn[k])), right[0])
-    chosen = [shift_step, next(k for k in right if k != shift_step)] + wrong[:1]
-    blocks, cursor, widest = [], 0.0, 0.0
-    for e, k in enumerate(chosen):
-        reactant, product, _ = steps[k]
-        ids, rbe, _ = step_matrices(reactant, product)
-        states = prefix_states(rbe, moves[k])
-        scene = Scene(ids, states, {a for arrow in drawn[k] for a in arrow[1:]})
-        curator = scene.draw(f"c{e}", rbe) + "\n" + "\n".join(
-            scene.arrow(f"c{e}", a, "pairarrow,okc") for a in drawn[k].elements())
-        labels = [r"$B^r$"] + [rf"$x_{{{j}}}$" for j in range(1, len(states) - 1)] + [r"$B^p$"]
-        trajectory, depth, width = trajectory_tikz(scene, states, moves[k], labels, DRAW_WIDTH - scene.width - 2.2,
-                                                   prefix=f"e{e}s")
-        widest = max(widest, scene.width + 2.2 + width)
-        own = "\n".join(scene.arrow(f"e{e}s0", a) for a in chemist_form(moves[k]).elements())
-        verdict = "recorded product" if correct[k] else "not the recorded product"
-        y = cursor - scene.height - 1.0
-        cursor = y - depth - 0.5
-        blocks.append(
-            rf"\begin{{scope}}[shift={{(0,{y:.3f})}}]"
-            rf"\node[pcap, anchor=south west] at (-0.3,{scene.height + 0.55:.3f}) {{({'abc'[e]}) {verdict}}};"
-            + curator
-            + rf"\node[font=\scriptsize, anchor=north] at ({scene.width / 2:.3f},-0.7) {{curator}};"
-            + rf"\begin{{scope}}[shift={{({scene.width + 2.2:.3f},0)}}]" + trajectory + own + r"\end{scope}"
-            + rf"\draw[muted!40] ({scene.width + 1.1:.3f},-0.6) -- ({scene.width + 1.1:.3f},{scene.height + 0.4:.3f});"
-            + r"\end{scope}"
-        )
-    caption = (
-        r"Three steps of the chemist-arrow test set. Left of the rule: the reactant with the arrows the database "
-        r"curator drew (green). Right of it: the top-1 trajectory of Arrow Flow Matching, its arrows in chemist "
-        r"form drawn on the reactant (orange), then one panel per move. In (a) the curator draws a bond shift "
-        r"as one arrow, which the alphabet writes as a bond-to-lone move followed by a lone-to-bond move from "
-        r"the shared atom. (c) is an incorrect candidate, whose arrows can be read against the curator's to "
-        r"see where it departs from them. Changed atoms and bonds are orange, a breaking bond is dotted."
-    )
-    save_figure(ROOT / "outputs" / NAME / "chemist_trajectories",
-                r"\begin{tikzpicture}[font=\small]" + "".join(blocks) + r"\end{tikzpicture}",
-                "I6. Predicted trajectories beside the chemist's arrows", caption, drawing_width(widest))
+    table = r"\begin{tabular}{@{}l" + "r" * (len(KINDS) + 1) + r"@{}}\toprule model & " + header + r" \\ \midrule " + rows + r"\bottomrule\end{tabular}"
+    save_figure(ROOT / "outputs" / NAME / "error_table", table,
+                r"The shares of the figure, in \% of all steps of the analysis subset. The three lowest error "
+                r"totals are coloured as in the paper's table.", "16cm")
 
 
 if __name__ == "__main__":

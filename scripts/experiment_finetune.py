@@ -1,6 +1,6 @@
 """Fine-tuning the three flow models on the curated PMechDB training steps.
 
-The chemist-arrow experiments (I4, I6, I9) compare predicted arrows with the
+The chemist-arrow experiment (I1) compares the models' own arrows with the
 arrows PMechDB and RMechDB curators drew.  The curated PMechDB steps are 0.6% of
 the training split, so a model sees them rarely.  Fine-tuning shows how much of
 the gap to the curators is this rarity: each flow model (Continuous FlowER,
@@ -82,7 +82,7 @@ def report() -> None:
         r"recipe, and a held-out tenth of the \texttt{PM} training steps chose the checkpoint. The first three "
         r"places of each column are coloured as in the paper's table."
     )
-    save_figure(output_dir(NAME) / "finetune_accuracy", body, "Fine-tuning on curated steps", caption, "16cm")
+    save_figure(output_dir(NAME) / "finetune_accuracy", body, caption, "16cm")
 
 
 def main() -> None:

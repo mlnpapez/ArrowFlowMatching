@@ -220,6 +220,9 @@ class FeaturizedDataset(Dataset):
         Optional record predicate; records it rejects are dropped from the
         dataset (e.g. ELECTRO trains only on the LEF-representable subset, as
         the paper filters its data).  The boolean mask is cached beside the blob.
+    keep : ndarray of bool or None
+        Optional per-step mask of a held-out split; the steps it rejects are
+        dropped as well, while the cache still covers every step.
     """
 
     def __init__(
@@ -229,15 +232,16 @@ class FeaturizedDataset(Dataset):
         cache_path: str,
         num_workers: int,
         trainable: Callable[[dict], bool] | None = None,
+        keep: np.ndarray | None = None,
     ):
         self.steps = steps
         self.blob, self.offsets = _build_cache(steps, featurize, cache_path, num_workers)
         lengths = _cached_lengths(steps, cache_path)
-        self._index = np.arange(len(steps))
+        keep = np.ones(len(steps), dtype=bool) if keep is None else keep
         if trainable is not None:
-            keep = self._keep_mask(trainable, cache_path)
-            self._index = np.nonzero(keep)[0]
-            print(f"train_filter: kept {len(self._index)}/{len(steps)} steps ({len(self._index) / len(steps):.4f})")
+            keep = keep & self._keep_mask(trainable, cache_path)
+        self._index = np.nonzero(keep)[0]
+        print(f"kept {len(self._index)}/{len(steps)} steps ({len(self._index) / len(steps):.4f})")
         self.lengths = lengths[self._index]
 
     def _keep_mask(self, trainable: Callable[[dict], bool], cache_path: str) -> np.ndarray:
@@ -353,12 +357,12 @@ class MechDataModule(pl.LightningDataModule):
         self.collate_eval = hydra.utils.instantiate(cfg.model.collate_fn, eval_mode=True)
 
     def _featurized(
-        self, split: str, steps: list[tuple[str, str, str]], key: tuple, trainable=None
+        self, split: str, steps: list[tuple[str, str, str]], key: tuple, trainable=None, keep=None
     ) -> FeaturizedDataset:
         """Wrap raw steps in a disk-cached, featurized dataset for the warm collate."""
         tag = type(self.collate_train).__name__ + ("_h" if self.collate_train.explicit_h else "")
         path = _cache_path(self.cfg.data.root, split, tag, (tag, *key))
-        return FeaturizedDataset(steps, self.collate_train.featurize, path, self.cfg.num_workers, trainable)
+        return FeaturizedDataset(steps, self.collate_train.featurize, path, self.cfg.num_workers, trainable, keep)
 
     def setup(self, stage: str) -> None:
         root = self.cfg.data.root
@@ -390,8 +394,15 @@ class MechDataModule(pl.LightningDataModule):
             # rebuild the whole multi-gigabyte featurisation once per seed for a
             # file it already has.
             cache_seed = self.cfg.seed * (subsample is not None)
-            self.train_ds = self._featurized("train", train_steps, (limit, subsample, cache_seed, *tag_key), trainable)
-            self.val_ds = self._featurized("val", val_steps, tag_key)
+            # A held-out split (``data.split``, such as the move-signature split of
+            # ``scripts.experiment_g8``) is a pair of per-step masks over the full
+            # train and validation files, so it reuses their caches.
+            split = self.cfg.data.get("split")
+            masks = np.load(split) if split else {"train": None, "val": None}
+            self.train_ds = self._featurized(
+                "train", train_steps, (limit, subsample, cache_seed, *tag_key), trainable, masks["train"]
+            )
+            self.val_ds = self._featurized("val", val_steps, tag_key, keep=masks["val"])
         if stage == "test":
             # ``eval_split`` (default "test") lets the eval entrypoint score the
             # validation split too, e.g. to track val Top-1 while a run trains.

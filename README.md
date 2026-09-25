@@ -33,7 +33,7 @@ configs/                   Hydra configs. model/common.yaml holds the shared opt
 scripts/utils.py           Cluster settings, the width ladder, model styles, LaTeX helpers, and everything the experiments share.
 scripts/experiment_table.py  The repeated-runs study behind the headline table, and the table.
 scripts/experiment_sizes.py  The five-width sweep of every model, and its figures.
-scripts/experiment_*.py    One analysis experiment each (dump, chemist arrows, I1 to I9), see below.
+scripts/experiment_*.py    One analysis experiment each (dump, chemist arrows, fine-tuning, I1 to I7, G8), see below.
 environment.yml            The pinned software environment, named basic.
 ```
 
@@ -199,11 +199,11 @@ The protocols are beam search ranked by score, beam search ranked by marginal pr
 
 ## The interpretability experiments
 
-`scripts/experiment_i1.py` to `scripts/experiment_i9.py` are the experiments I1 to I9 of the interpretability theme. Each reads the `nano` checkpoints in `outputs/runs/` and writes its figures, tables and pickled results to `outputs/experiment_<name>/`. Three shared inputs come first.
+`scripts/experiment_i1.py` to `scripts/experiment_i7.py` are the experiments I1 to I7 of the interpretability theme. Each reads the `nano` checkpoints in `outputs/runs/` and writes its figures, tables and pickled results to `outputs/experiment_<name>/`. Three shared inputs come first.
 
 * `scripts/experiment_dump.py` predicts a fixed test subset with all nine models under the protocol of the paper's table (ten samples ranked by frequency): 20,000 random test steps and every step FlowER took from PMechDB and RMechDB. For Arrow Flow Matching it keeps every sampled trajectory with the entropy and the top moves of the head before each move. Its report checks the subset accuracy against the full-split metrics.
 * `scripts/experiment_chemist_arrows.py` joins the FlowER `PM`, `RS` and `RC` steps with the arrow codes of the manually curated PMechDB steps in `data/pmechdb_elem/` (from the HuggingFace copy [`SchwallerGroup/pmechdb_elem`](https://huggingface.co/datasets/SchwallerGroup/pmechdb_elem)) and of RMechDB in `data/rmechdb_data/`. A step is kept only when the curator's arrows give the FlowER product's net change.
-* `scripts/experiment_finetune.py` fine-tunes the three flow models on the curated `PM` training steps with one recipe, dumps the fine-tuned runs like the others, and tabulates their accuracy before and after. The chemist-arrow experiments (I4, I6, I9) show the fine-tuned runs as rows of their own.
+* `scripts/experiment_finetune.py` fine-tunes the three flow models on the curated `PM` training steps with one recipe, dumps the fine-tuned runs like the others, and tabulates their accuracy before and after. The chemist-arrow experiment I1 shows the fine-tuned runs as rows of their own.
 
 Every experiment script runs in three regimes. Scripts are run as modules, so that `utils` names the repository's metrics module and `scripts.utils` the shared experiment code.
 
@@ -216,17 +216,35 @@ python -m scripts.experiment_i4 --run                # compute and report (insid
 python -m scripts.experiment_i4 --report-only        # redraw from the stored results
 ```
 
-| experiment | question | GPU |
-|---|---|---|
-| I1 | Does Arrow Flow Matching stop when the reference path stops? | no |
-| I2 | What kind of mistake does each model make? | no |
-| I3 | Can each model's candidates be explained by curly arrows? | no |
-| I4 | Do the arrows start at donors and end at acceptors, and on the curator's atoms? | no |
-| I5 | Where along a trajectory is the model unsure? | no |
-| I6 | Do the predicted arrows agree with the curator's arrows? | no |
-| I7 | Do linear probes on the encoders recover electron flow? | yes |
-| I8 | What does the model do when its first arrow is edited? | yes |
-| I9 | The blinded material of a reading study with chemists | no |
+| experiment | question | where it goes | GPU |
+|---|---|---|---|
+| I1 | Do the models' own mechanisms give the arrows a chemist draws? | main text (table), appendix (figure) | no |
+| I2 | What does the model do when its first arrow is edited? | appendix | yes |
+| I3 | Where along a trajectory is the model unsure? | appendix | no |
+| I4 | Do the models' own arrows start at donors and end at acceptors? | not in the paper | no |
+| I5 | Does Arrow Flow Matching stop when the reference path stops? | not in the paper | no |
+| I6 | What kind of mistake does each model make? | not in the paper | no |
+| I7 | The blinded material of a reading study with chemists | not in the paper | no |
+
+I1 to I5 and I7 use only models whose own process can be read as curly arrows: Arrow Flow Matching (its moves), ELECTRO (its electron path) and Discrete and Continuous FlowER (their chain of states).
+
+## The move-signature split (G8)
+
+`scripts/experiment_g8.py` tests whether a model predicts steps whose combination of arrows never occurs in training. The move signature of a step is the multiset of its moves, each written as its type and the elements of its two atoms. A tenth of the signatures is held out in each decade of training frequency, and every training and validation step with a held-out signature is removed. A signature is held out only if each of its moves still occurs in a kept training signature, so the held-out steps are new combinations of known arrows.
+
+```bash
+python -m scripts.experiment_g8                  # split, five trainings, ten predictions, report
+python -m scripts.experiment_g8 --report-only    # redraw from what has finished (on a compute node)
+```
+
+The split is a pair of masks, `outputs/experiment_g8/split.npz`, that `train.py` reads through `+data.split=`, so the trainings reuse the featurisation caches of the full split. Arrow Flow Matching and Discrete FlowER train with the data-parallel recipe of `configs/model/afm.yaml` and differ only in the head. Continuous FlowER, MechT5 and the Molecular Transformer train with their own settings for the same number of epochs. The runs go to `outputs/runs/<model>_nano_g8/`. Each retrained model and its full-data nano checkpoint predict a seen and a held-out part of the test split.
+
+| output | contents |
+|---|---|
+| `outputs/experiment_g8/split_figure.pdf` | Signatures per frequency decade, moves per step, distance of the held-out signatures to training, reactant similarity to training |
+| `outputs/experiment_g8/split_table.pdf` | Counts of the split |
+| `outputs/experiment_g8/generalisation.pdf` | Top-1 on the seen and held-out parts, and held-out top-1 against the distance to training |
+| `outputs/experiment_g8/generalisation_table.pdf` | Top-1 and retention of the full-data and the retrained models |
 
 ## Metrics
 

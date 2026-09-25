@@ -1,171 +1,176 @@
-"""I1. Stop diagnostics: does Arrow Flow Matching stop at the right time?
+"""I1. Do the models' own mechanisms give the arrows a chemist draws?
 
-The stop class is the one place where the validity table enters the dynamics, so
-its behaviour has to be understood before any arrow is read.  For every step of
-the analysis subset the number of moves of the top-1 trajectory is compared with
-the number of moves of the reference decomposition, the path the model was
-trained on.  A trajectory that stops *early* has fewer moves than the reference,
-one that stops *late* has more.  Identity steps, whose product is the reactant,
-have no moves, and a correct model stops at once on them and only on them.
+Only models whose own process can be read as curly arrows take part
+(:data:`scripts.utils.NATIVE_SOURCES`): Arrow Flow Matching (its move sequence),
+ELECTRO (its electron path), and Discrete and Continuous FlowER (the chain of
+states behind their top-1 candidate, read as arrows where every update
+conserves electrons), and the fine-tuned flow models.  On the chemist-arrow test
+set every model's own arrows for its top-1 candidate are compared with the arrows
+the PMechDB or RMechDB curator drew, after mapping every atom to its symmetry
+class.
 
-Outputs in ``outputs/experiment_i1``:
+Per group of steps (polar, radical) the main table gives three shares: the steps
+on which the model's process gives arrows at all (its *arrow account*), the
+steps on which those arrows equal the curator's, and the same among the steps
+whose top-1 product is correct.  A second table gives the arrow F1 with paired
+differences from Arrow Flow Matching on the same steps, over all steps and over
+the steps both models get wrong.  A figure draws two steps of Arrow Flow
+Matching beside the curator's arrows, a polar step with a bond shift and a
+radical step drawn with half-arrows, one row each; its TikZ source is written
+separately for the paper, which sets it with its own caption.
 
-* ``stop_counts`` -- the joint distribution of the two move counts, row-normalised,
-  and the timing of the stop on correct and on incorrect top-1 candidates;
-* ``stop_table`` -- the stop on identity steps and the share of errors that are
-  timing errors.
+Outputs in ``outputs/experiment_i1``: ``arrow_account``, ``arrow_f1``,
+``chemist_trajectories`` and ``chemist_trajectories.tikz``.
 """
 import numpy as np
-from omegaconf import OmegaConf
 
 from scripts.utils import (
-    ANALYSIS_CPU, ROOT, bootstrap, decompose, experiment, load_dump, load_truth, pmap, prefix_states, random_part,
-    save_figure, STACKED_LABELS, stacked, step_matrices,
+    ANALYSIS_CPU, BB, CHEMIST_GROUPS, CO, HO, NATIVE_SOURCES, PLACES_NOTE, ROOT, Scene, bootstrap,
+    experiment, f1, load_dump, load_results, load_truth, native_sources, paired_difference, prefix_states,
+    ranked_cells, save_drawing, save_figure, stacked_rows, step_matrices, symmetry_classes, trajectory_tikz,
+    up_to_symmetry,
 )
 
 NAME = "experiment_i1"
-#: Move counts at or above this are pooled into one bin.
-CAP = 8
+#: The row every paired difference is taken against.
+PAIRED_AGAINST = "afm"
 
 
-def own_moves(record: dict) -> list[tuple]:
-    """The moves behind the top-1 candidate; none when the model's fallback emitted the reactant."""
-    trace = record["trace"][0]
-    return [] if trace["fallback"] else trace["moves"]
+def exact(predicted, drawn, classes) -> float:
+    """Whether a model's arrows equal the curator's up to symmetry; zero without arrows."""
+    return float(predicted is not None and up_to_symmetry(predicted, classes) == up_to_symmetry(drawn, classes))
 
 
-def reached_reference(task: tuple[str, list[tuple]]) -> int:
-    """Move count of the reference path to the matrix the trajectory actually reached.
-
-    A correct candidate is judged by canonical SMILES, so the trajectory may end
-    in another Kekule form or on a symmetric atom of the recorded product.  The
-    reference path to that very matrix is the fair yardstick of its length.  The
-    count is -1 when the bridge cannot write that matrix.
-    """
-    reactant, moves = task
-    ids, rbe, _ = step_matrices(reactant, reactant)
-    path = decompose(ids.astype(np.int64), rbe, prefix_states(rbe, moves)[-1])
-    return -1 if path is None else len(path)
+def arrow_f1(predicted, drawn, classes) -> float:
+    """Multiset F1 of a model's arrows against the curator's up to symmetry; zero without arrows."""
+    return 0.0 if predicted is None else f1(up_to_symmetry(predicted, classes), up_to_symmetry(drawn, classes))
 
 
 def compute() -> dict:
-    """Move counts of the reference and of the top-1 trajectory, per step."""
+    """Every native source's arrows on the chemist-arrow test steps, and the curator's."""
     truth = load_truth()
-    records = load_dump("afm")
-    keep = [i for i, s in enumerate(truth["steps"]) if random_part(s) and truth["reference"][i] is not None]
-    correct = [records[i]["ranked"][0] == truth["product"][i] for i in keep]
-    reached = pmap(reached_reference, [(truth["steps"][i][0], own_moves(records[i])) for i in keep])
-    rows = [
-        (reached_count if ok and reached_count >= 0 else len(truth["reference"][i]), len(own_moves(records[i])), ok,
-         records[i]["trace"][0]["stopped"], len(truth["reference"][i]))
-        for i, ok, reached_count in zip(keep, correct, reached)
-    ]
-    population = sum(random_part(s) for s in truth["steps"])
-    return {"rows": np.array(rows, dtype=int), "unusable": population - len(keep), "steps": population,
-            "fallback": sum(records[i]["trace"][0]["fallback"] for i in keep),
-            "budget": int(OmegaConf.load(ROOT / "configs" / "model" / "afm.yaml").max_moves)}
-
-
-def _timing(rows: np.ndarray) -> list[float]:
-    """Fractions of early, on-time and late stops among ``rows``."""
-    return [float(np.mean(rows[:, 1] < rows[:, 0])), float(np.mean(rows[:, 1] == rows[:, 0])),
-            float(np.mean(rows[:, 1] > rows[:, 0]))]
+    chemist = load_results("experiment_chemist_arrows")["arrows"]
+    steps = truth["steps"]
+    index = [i for i, (r, p, _) in enumerate(steps) if (r, p) in chemist]
+    arrows, correct = native_sources(truth, index)
+    afm = load_dump("afm")
+    return {"steps": [steps[i] for i in index], "drawn": [chemist[steps[i][:2]] for i in index], "arrows": arrows,
+            "correct": correct, "classes": [symmetry_classes(steps[i][0]) for i in index],
+            "afm_moves": [[] if not afm[i]["ranked"] or afm[i]["trace"][0]["fallback"] else afm[i]["trace"][0]["moves"]
+                          for i in index]}
 
 
 def report(results: dict) -> None:
-    """Draw the heatmap of the move counts and the table of the stop."""
-    rows = results["rows"]
-    ref, pred, correct = np.minimum(rows[:, 0], CAP), np.minimum(rows[:, 1], CAP), rows[:, 2].astype(bool)
-    joint = np.zeros((CAP + 1, CAP + 1))
-    np.add.at(joint, (ref, pred), 1)
-    share = joint / joint.sum(1, keepdims=True).clip(min=1)
-    cells = " ".join(rf"{p} {r} {100 * share[r, p]:.2f} \\" for r in range(CAP + 1) for p in range(CAP + 1))
-    labels = ",".join(str(k) for k in range(CAP)) + f",{CAP}+"
-    heat = (
-        r"\begin{axis}[name=heat, width=8.2cm, height=8.2cm, enlargelimits=false, "
-        r"colormap={afmred}{rgb255=(255,255,255) rgb255=(242,196,196) rgb255=(178,24,43)}, "
-        r"colorbar, colorbar style={ylabel={share of the row (\%)}, width=2.5mm, font=\scriptsize}, "
-        rf"point meta min=0, point meta max=100, xtick={{0,...,{CAP}}}, ytick={{0,...,{CAP}}}, "
-        rf"xticklabels={{{labels}}}, yticklabels={{{labels}}}, y dir=reverse, "
-        r"xlabel={moves of the top-1 trajectory}, ylabel={moves of the reference decomposition}, "
-        r"title={(a) Move count, predicted against reference}, title style={font=\small}, "
-        r"label style={font=\small}, tick label style={font=\scriptsize}, "
-        r"]"
-        rf"\addplot[matrix plot*, mesh/cols={CAP + 1}, point meta=explicit] table[meta index=2, row sep=\\, header=false] {{{cells}}};"
-        + "".join(rf"\node[font=\tiny, text={'white' if share[r, p] > 0.6 else 'ink'}] at (axis cs:{p},{r}) {{{100 * share[r, p]:.0f}}};"
-                  for r in range(CAP + 1) for p in range(CAP + 1) if share[r, p] >= 0.005)
-        + r"\end{axis}"
-    )
-    groups = [("correct", rows[correct]), ("incorrect", rows[~correct])]
-    colors = ("elec", "okc", "nogo")
-    names = ("early", "on time", "late")
-    bars = "".join(
-        rf"\addplot[fill={c}!75, draw={c}] coordinates {{"
-        + " ".join(stacked(_timing(g)[k] * 100, label) for label, g in groups) + "};"
-        rf"\addlegendentry{{{n}}}"
-        for k, (c, n) in enumerate(zip(colors, names))
-    )
-    timing = (
-        r"\begin{axis}[at={(heat.east)}, anchor=west, xshift=3.6cm, width=7.2cm, height=4.6cm, "
-        r"xbar stacked, bar width=14pt, xmin=0, xmax=100, symbolic y coords={incorrect,correct}, "
-        r"ytick=data, xlabel={share of top-1 candidates (\%)}, "
-        r"title={(b) Timing of the stop}, title style={font=\small}, label style={font=\small}, "
-        r"tick label style={font=\scriptsize}, legend style={font=\scriptsize, draw=none, fill=none, "
-        r"at={(0.5,-0.42)}, anchor=north}, legend columns=3, " + STACKED_LABELS + "]"
-        + bars + r"\end{axis}"
-    )
-    n_correct, n_wrong = int(correct.sum()), int((~correct).sum())
-    caption = (
-        rf"Top-1 trajectories of Arrow Flow Matching (nano) on the {len(rows):,} steps of the random part of the "
-        rf"analysis subset ({results['steps']:,} steps) whose step the training bridge can write, against the reference "
-        r"decomposition, the path the model is trained on. For a correct candidate the reference is the path to "
-        r"the matrix the trajectory actually reached, which may be another Kekule form of the recorded product. "
-        r"(a) Row $r$ gives, for the steps whose reference has $r$ moves, how the predicted move count "
-        r"is distributed. A diagonal matrix means that the stop comes when the reference stops. "
-        rf"(b) The same comparison on the {n_correct:,} correct and the {n_wrong:,} incorrect top-1 "
-        r"candidates. A correct candidate can take more moves than the reference only through moves "
-        r"that cancel. The shares of the incorrect candidates say how many errors come from stopping "
-        r"at the wrong time."
-    )
-    save_figure(ROOT / "outputs" / NAME / "stop_counts", r"\begin{tikzpicture}" + heat + timing + r"\end{tikzpicture}",
-                "I1. When does Arrow Flow Matching stop?", caption, "17.5cm")
-
-    identity = rows[:, 0] == 0
-    stops = rows[:, 1] == 0
-    precision = bootstrap(identity[stops])
-    recall = bootstrap(stops[identity])
-    wrong = rows[~correct]
-    ontime = bootstrap(wrong[:, 1] == wrong[:, 0])
-    unstopped = bootstrap(1 - rows[:, 3])
-
-    def cell(stat: tuple) -> str:
-        return rf"{stat[0]:.4f} {{\scriptsize [{stat[1]:.4f}, {stat[2]:.4f}]}}"
-
-    body = (
-        r"\begin{tabular}{@{}lr@{}}\toprule quantity & value [95\% interval] \\ \midrule "
-        rf"identity steps (reference has no move) & {int(identity.sum()):,} of {len(rows):,} \\"
-        rf"precision of stopping at once & {cell(precision)} \\"
-        rf"recall of stopping at once & {cell(recall)} \\ \midrule "
-        rf"incorrect top-1 candidates & {n_wrong:,} \\"
-        rf"\quad of which stopped on time & {cell(ontime)} \\"
-        rf"\quad of which stopped early & {cell(bootstrap(wrong[:, 1] < wrong[:, 0]))} \\"
-        rf"\quad of which stopped late & {cell(bootstrap(wrong[:, 1] > wrong[:, 0]))} \\ \midrule "
-        rf"top-1 trajectories that never stop within the budget & {cell(unstopped)} \\"
-        rf"steps the training bridge cannot write (left out) & {results['unusable']:,} \\"
-        rf"correct candidates whose reached matrix has a reference path of another length & {int((rows[:, 2] & (rows[:, 0] != rows[:, 4])).sum()):,} \\"
-        rf"top-1 candidates emitted by the fallback (the reactant) & {results['fallback']:,} \\"
-        r"\bottomrule\end{tabular}"
+    """The arrow-account table, the paired arrow-F1 table and the drawn trajectories."""
+    drawn, arrows, correct, classes = results["drawn"], results["arrows"], results["correct"], results["classes"]
+    groups = [(group, [k for k, s in enumerate(results["steps"]) if s[2] in tags]) for group, tags in CHEMIST_GROUPS]
+    cells = []
+    for source in NATIVE_SOURCES:
+        row = []
+        for _, members in groups:
+            right = [k for k in members if correct[source][k]]
+            row += [(100 * np.mean([arrows[source][k] is not None for k in members]),),
+                    (100 * np.mean([exact(arrows[source][k], drawn[k], classes[k]) for k in members]),),
+                    (100 * np.mean([exact(arrows[source][k], drawn[k], classes[k]) for k in right]),) if right else "--"]
+        cells.append(row)
+    shown = ranked_cells(cells, [True] * len(cells), show=lambda s: f"{s[0]:.1f}")
+    rows = " ".join(f"{name} & " + " & ".join(row) + r" \\" + (r" \midrule" if source == "flower" else "")
+                    for (source, name), row in zip(NATIVE_SOURCES.items(), shown))
+    header = " & ".join(rf"\multicolumn{{3}}{{c}}{{{group.split(',')[0]} ({len(m)})}}" for group, m in groups)
+    columns = (r"\shortstack{arrow\\account} & \shortstack{chemist's\\arrows} & "
+               r"\shortstack{chemist's arrows,\\correct product}")
+    table = (
+        r"\begin{tabular}{@{}lrrrrrr@{}}\toprule & " + header + r" \\ \cmidrule(lr){2-4}\cmidrule(lr){5-7}"
+        rf"model & {columns} & {columns} \\ \midrule " + rows + r"\bottomrule\end{tabular}"
     )
     caption = (
-        r"The stop of the top-1 trajectory of Arrow Flow Matching. \emph{Precision}: of the trajectories "
-        r"that stop before any move, the share whose step is an identity step. \emph{Recall}: of the "
-        r"identity steps, the share on which the trajectory stops before any move. An incorrect "
-        r"candidate that stopped on time has the reference's number of moves but not its product, "
-        r"so its error lies in which moves were taken, not in when the chain ended. A trajectory "
-        rf"that never stops within the budget of {results['budget']} moves emits the last state at which stopping "
-        r"was admissible. Intervals are 95\% bootstrap intervals over steps."
+        rf"Each model's own mechanism read as curly arrows, on {len(drawn)} test steps whose arrows chemists drew "
+        r"in PMechDB (polar) and RMechDB (radical): the moves of Arrow Flow Matching, the electron path of "
+        r"ELECTRO and the chain of states of the FlowER models. \emph{Arrow account}: the share of steps on "
+        r"which the mechanism gives arrows at all, that is, every one of its steps conserves electrons. "
+        r"\emph{Chemist's arrows}: the share on which these arrows equal the chemist's, over all steps and over "
+        r"the steps whose predicted product is correct. Values in \%." + PLACES_NOTE
     )
-    save_figure(ROOT / "outputs" / NAME / "stop_table", body, "I1. The stop move in numbers", caption, "13cm")
+    save_figure(ROOT / "outputs" / NAME / "arrow_account", table, caption, "16cm")
+
+    paired = []
+    for group, members in groups:
+        base = [arrow_f1(arrows[PAIRED_AGAINST][k], drawn[k], classes[k]) for k in members]
+        grid = []
+        for source in NATIVE_SOURCES:
+            mine = [arrow_f1(arrows[source][k], drawn[k], classes[k]) for k in members]
+            both = [n for n, k in enumerate(members) if not correct[source][k] and not correct[PAIRED_AGAINST][k]]
+            grid.append([bootstrap(mine), paired_difference(mine, base), str(len(both)),
+                         paired_difference([mine[n] for n in both], [base[n] for n in both]) if len(both) >= 5 else "--"])
+        paired.append(rf"\midrule\multicolumn{{5}}{{@{{}}l}}{{\emph{{{group}}} ({len(members)} steps)}} \\ \midrule "
+                      + " ".join(f"{name} & " + " & ".join(row) + r" \\"
+                                 for name, row in zip(NATIVE_SOURCES.values(), ranked_cells(grid, [True] * len(grid)))))
+    table = (
+        r"\begin{tabular}{@{}lrrrr@{}}\toprule & \multicolumn{2}{c}{all steps} & \multicolumn{2}{c}{both wrong} \\"
+        r"\cmidrule(lr){2-3}\cmidrule(lr){4-5} model & arrow F1 & difference & steps & difference \\ "
+        + " ".join(paired) + r"\bottomrule\end{tabular}"
+    )
+    caption = (
+        r"Arrow F1 of each model's own arrows against the chemist's, the harmonic mean of the multiset precision "
+        r"and recall, with zero where the mechanism gives no arrows. \emph{Difference}: from Arrow Flow Matching "
+        r"on the same steps, over all steps and over the steps where both predicted products are wrong, with 95\% "
+        r"paired-bootstrap intervals." + PLACES_NOTE
+    )
+    save_figure(ROOT / "outputs" / NAME / "arrow_f1", table, caption, "14cm")
+    draw_examples(results)
+
+
+def examples(results: dict) -> list[int]:
+    """The two drawn steps, each the smallest drawing among the correct steps of its kind.
+
+    The polar step is an organometallic addition to a carbonyl group that the
+    curator draws with a bond shift; the radical step is a hydrogen abstraction,
+    one homolysis and one colligation.
+    """
+    drawn, correct, steps, moves = results["drawn"], results["correct"]["afm"], results["steps"], results["afm_moves"]
+
+    def atoms(k: int) -> int:
+        ids, rbe, _ = step_matrices(*steps[k][:2])
+        return len(Scene(ids, prefix_states(rbe, moves[k]), {a for arrow in drawn[k] for a in arrow[1:]}).atoms)
+
+    polar = [k for k, s in enumerate(steps) if s[2] == "PM" and correct[k] and "Mg" in s[0]
+             and any(a[0] == BB for a in drawn[k])]
+    radical = [k for k, s in enumerate(steps) if s[2] in ("RS", "RC") and correct[k]
+               and sorted(a[0] for a in drawn[k].elements()) == sorted([HO, CO])]
+    return [min(polar, key=atoms), min(radical, key=atoms)]
+
+
+def draw_examples(results: dict) -> None:
+    """Two steps, one row each: the curator's arrows on the reactant, then Arrow Flow Matching's trajectory.
+
+    The panels of both rows share one pitch, so that the columns line up.
+    """
+    drawn, steps, moves = results["drawn"], results["steps"], results["afm_moves"]
+    picked = examples(results)
+    matrices = [step_matrices(*steps[k][:2]) for k in picked]
+    paths = [prefix_states(rbe, moves[k]) for k, (_, rbe, _) in zip(picked, matrices)]
+    scenes = [Scene(ids, states, {a for arrow in drawn[k] for a in arrow[1:]})
+              for k, (ids, _, _), states in zip(picked, matrices, paths)]
+    pitch = max(scene.width for scene in scenes) + 2.4
+    rows = []
+    for e, (k, scene, states) in enumerate(zip(picked, scenes, paths)):
+        labels = [r"$B^r$"] + [rf"$x_{{{j}}}$" for j in range(1, len(states) - 1)] + [r"$B^p$"]
+        trajectory, _ = trajectory_tikz(scene, states, moves[k], labels, pitch - scene.width, prefix=f"e{e}s")
+        chemist = "\n".join(scene.arrow(f"e{e}s0", a, "pairarrow,okc") for a in drawn[k].elements())
+        rows.append((f"({'ab'[e]})", trajectory + chemist, scene.height))
+    caption = (
+        r"Two test steps whose arrows chemists drew, one per row. The first panel is the reactant with the "
+        r"chemist's arrows (green), and the following panels are the top-1 trajectory of Arrow Flow Matching, "
+        r"one panel per move. On both steps the arrows of the model equal the chemist's. (a) A polar step, the "
+        r"addition of a carbon--magnesium bond to a carbonyl group, with two arrows of the chemist. The first, "
+        r"from the carbon--magnesium bond to the carbonyl carbon, is a bond shift, which the model makes as a "
+        r"bond-to-lone move and a lone-to-bond move from the shared carbon. The second, from the carbonyl bond "
+        r"onto the oxygen, is the third move. (b) A radical step, a hydrogen abstraction. The chemist's "
+        r"four half-arrows are the homolysis of the O--H bond and the colligation of the hydrogen with the "
+        r"other oxygen radical, the model's two moves. Changed atoms and bonds are orange, a breaking bond is "
+        r"dotted, and grey stubs are bonds to atoms not drawn."
+    )
+    save_drawing(ROOT / "outputs" / NAME / "chemist_trajectories", stacked_rows(rows), caption)
 
 
 if __name__ == "__main__":

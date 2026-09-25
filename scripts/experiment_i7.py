@@ -1,226 +1,161 @@
-"""I7. Probing the encoder: does training on arrows shape a picture of electron flow?
+"""I7. Reading study with chemists: the material, ready to be rated.
 
-The three flow models share one transformer stack and differ in what it is
-trained to output: moves (Arrow Flow Matching), per-entry categories (Discrete
-FlowER) or a continuous velocity (Continuous FlowER).  Linear probes read their
-final atom embeddings.
+The direct test of interpretability is to ask chemists.  Steps of the
+chemist-arrow test set are drawn once for every source of arrows that gives
+arrows on the step, each time in the same chemist arrow form and the same style:
 
-The encoders see matched inputs.  For every probed step the reference path
-``x_0 = B^r, x_1, ..., x_m = B^p`` of the training bridge is formed, and at each
-state ``x_k`` before a move (``k < m``) every encoder receives that state:
-Arrow Flow Matching with move count ``k``, Discrete FlowER at bridge time
-``k / m``, and Continuous FlowER at time ``k / m`` with the input noise it was
-trained with.  The labels describe what is still to happen from ``x_k``:
+* the arrows of the top-1 trajectory of Arrow Flow Matching;
+* the arrows of the top-1 trajectory of Arrow Flow Matching fine-tuned on the
+  curated PMechDB training steps (``experiment_finetune``);
+* the arrows of ELECTRO's own electron path for its top-1 candidate, where the
+  path gives arrows (ELECTRO has no single-electron moves);
+* the arrows the PMechDB or RMechDB curator drew.
 
-* *remaining* -- the atom's row differs between ``x_k`` and ``B^p``;
-* *next move* -- the atom is one of the two atoms of the next reference move
-  ``y_k``, which is Arrow Flow Matching's own training target at ``x_k``;
-* *gives* and *receives* -- the atom owns fewer or more valence electrons in
-  ``B^p`` than in ``x_k`` (lone electrons plus one per bonding pair);
-* *random* -- a label drawn at the base rate of *remaining*, the floor.
+A study rates the source only where the sources differ, so the steps are drawn
+among those on which at least two arrow sets differ up to symmetry.  A model's
+arrows differ from the curator's almost only where its product is wrong, so
+every panel shows the product its own arrows give beside the reactant.  The
+rater then judges whether the drawn step is a plausible elementary step, not
+whether a set of arrows fits a product it does not give.  All panels share one
+drawing scale, and the panels of a step show the same atoms.  Each rater
+receives a booklet with the panels in an order of its own, numbered, so that a
+rater does not know the source of a panel and the order cannot bias the ratings.
+Each rater marks every panel on a five-point scale (1: implausible, 5: what I
+would draw).  The rating itself needs three to five chemists and cannot be run
+here; once the sheets come back, the mean rating per source with a 95% interval
+and the agreement between raters are the result.
 
-A probe on the one-hot element and a probe on an untrained copy of Arrow Flow
-Matching are the controls.  Arrow Flow Matching's own head is read out as well:
-the probability of the admissible moves that touch an atom scores that atom.
-The probes are logistic regressions on standardised embeddings, trained on the
-states of 80% of the steps and scored on the other 20%.
-
-Outputs in ``outputs/experiment_i7``: ``probe_precision`` and ``probe_table``.
+Outputs in ``outputs/experiment_i7``: ``reading_study_booklet_rater<r>.pdf``,
+``rating_key.json``, ``rating_sheet.csv`` and ``reading_study_design``.
 """
+import csv
+import json
 import random
 
-import numpy as np
-import torch
-from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import average_precision_score, roc_auc_score
-from sklearn.preprocessing import StandardScaler
+from pylatex import Document, NoEscape
 
-from chem import ELEM_LIST
 from scripts.utils import (
-    ANALYSIS_GPU, DISPLAY_NAMES, GPU, NUM_MOVES, ROOT, autocast, batches, color, experiment, load_model,
-    load_truth, prefix_states, random_part, ranked_cells, save_figure, step_matrices,
+    ANALYSIS_CPU, PAPER_COLORS, PAPER_TIKZ, Scene, apply_arrows, compile_pdf, experiment, load_results,
+    output_dir, save_figure, step_matrices, symmetry_classes, up_to_symmetry,
 )
 
 NAME = "experiment_i7"
-#: Steps probed; each gives one state per reference move, about 112 atoms each.
-STEPS = 1000
-LABELS = ("remaining", "next move", "gives", "receives", "random")
-#: The encoders probed, as ``(key, model, trained, legend text)``.
-ENCODERS = (
-    ("afm", "afm", True, DISPLAY_NAMES["afm"]),
-    ("flower_discrete", "flower_discrete", True, DISPLAY_NAMES["flower_discrete"]),
-    ("flower", "flower", True, DISPLAY_NAMES["flower"]),
-    ("untrained", "afm", False, "Arrow Flow Matching, untrained"),
-)
-
-
-def owned(matrix: np.ndarray) -> np.ndarray:
-    """Valence electrons each atom owns: its lone electrons plus one per bonding pair."""
-    return matrix.sum(1)
-
-
-def step_states(task: tuple[str, str, list[tuple]]) -> list[tuple[int, np.ndarray, np.ndarray]]:
-    """The states before each reference move of a step, with the labels of every atom there.
-
-    Returns
-    -------
-    list of (int, np.ndarray, np.ndarray)
-        Per state ``x_k``: ``k``, the state, and a ``(N, 5)`` label array in the
-        order *remaining*, *next move*, *gives*, *receives*, element index.
-    """
-    reactant, product, moves = task
-    ids, rbe, pbe = step_matrices(reactant, product)
-    out = []
-    for k, state in enumerate(prefix_states(rbe, moves)[:-1]):
-        delta = owned(pbe) - owned(state)
-        nxt = np.isin(np.arange(len(ids)), moves[k][1:])
-        labels = np.stack([np.abs(pbe - state).sum(1) > 0, nxt, delta < 0, delta > 0, ids], 1).astype(int)
-        out.append((k, state, labels))
-    return out
-
-
-@torch.no_grad()
-def embeddings(model: str, trained: bool, steps: list, states: list) -> tuple[np.ndarray, np.ndarray]:
-    """Final atom representations of one encoder at every probed state, and Arrow Flow Matching's head readout.
-
-    Parameters
-    ----------
-    model : str
-        Model key.
-    trained : bool
-        Whether to load the trained weights.
-    steps : list
-        The probed steps.
-    states : list
-        Per step, the output of :func:`step_states`.
-
-    Returns
-    -------
-    tuple of np.ndarray
-        ``(features, head)``: one row per atom and state, and the head readout
-        per atom (zeros for the other encoders).
-    """
-    network, collate, _ = load_model(model, trained=trained)
-    encoder = network.encoder._orig_mod
-    captured = []
-    encoder.norm.register_forward_hook(lambda module, args, out: captured.append(out.float()))
-    rows: list[list[np.ndarray]] = [[] for _ in steps]
-    heads: list[list[np.ndarray]] = [[] for _ in steps]
-    for group, batch in batches(steps, collate, 8):
-        lengths = batch["lengths"]
-        n = batch["src"].shape[1]
-        node = torch.arange(n, device=lengths.device)[None, :] < lengths[:, None]
-        pair = node[:, None] & node[:, :, None]
-        source = batch["src"].masked_fill(~pair, 0.0)
-        depth = max(len(states[i]) for i in group)
-        for k in range(depth):
-            live = [j for j, i in enumerate(group) if k < len(states[i])]
-            state = source.clone()
-            for j in live:
-                size = int(lengths[j])
-                state[j, :size, :size] = torch.as_tensor(states[group[j]][k][1], device=state.device)
-            span = torch.tensor([len(states[i]) for i in group], device=state.device, dtype=torch.float)
-            captured.clear()
-            readout = torch.zeros(len(group), n, device=state.device)
-            with autocast():
-                if model == "flower":
-                    noisy = state + network._noise(pair.float()) * network.sigma
-                    encoder(batch["atom_ids"], lengths, noisy, k / span)
-                elif model == "flower_discrete":
-                    encoder(batch["atom_ids"], lengths, state.long(), source.long(), k / span)
-                else:
-                    encoder(batch["atom_ids"], lengths, state.long(), source.long(), torch.full_like(span, k))
-                    probs = network._score(batch["atom_ids"], lengths, state.long(), source.long(),
-                                           torch.full_like(span, k)).exp()
-                    per_pair = probs[:, :-1].view(len(group), NUM_MOVES, n, n).sum(1)
-                    readout = per_pair.sum(2) + per_pair.sum(1)
-            for j in live:
-                size = int(lengths[j])
-                rows[group[j]].append(captured[0][j, :size].cpu().numpy())
-                heads[group[j]].append(readout[j, :size].float().cpu().numpy())
-    return (np.concatenate([np.concatenate(r) for r in rows]), np.concatenate([np.concatenate(h) for h in heads]))
-
-
-def probe(features: np.ndarray, target: np.ndarray, train: np.ndarray) -> tuple[float, float]:
-    """AUROC and average precision of a logistic probe on the held-out atoms."""
-    scaler = StandardScaler().fit(features[train])
-    classifier = LogisticRegression(max_iter=3000, C=0.5).fit(scaler.transform(features[train]), target[train])
-    score = classifier.decision_function(scaler.transform(features[~train]))
-    return float(roc_auc_score(target[~train], score)), float(average_precision_score(target[~train], score))
+#: Steps in the study, if that many steps have disagreeing arrow sets.
+STEPS = 50
+#: Booklets, one per rater, each with its own order of the panels.
+RATERS = 5
+#: The sources of arrows, as ``(key of experiment_i1's arrows or "curator", name)``.
+SOURCES = (("afm", "Arrow Flow Matching"), ("afm_finetuned", "Arrow Flow Matching fine-tuned"),
+           ("electro", "ELECTRO"), ("curator", "database curator"))
+#: The sources that are models, whose correctness the design table counts.
+MODELS = tuple(source for source in SOURCES if source[0] != "curator")
 
 
 def compute() -> dict:
-    """Embeddings of every encoder at matched states, the labels, and the probes."""
-    truth = load_truth()
-    pool = [i for i, (s, ref) in enumerate(zip(truth["steps"], truth["reference"])) if random_part(s) and ref]
-    chosen = random.Random(0).sample(pool, STEPS)
-    steps = [truth["steps"][i] for i in chosen]
-    states = [step_states((s[0], s[1], truth["reference"][i])) for s, i in zip(steps, chosen)]
-    y = np.concatenate([lab for st in states for _, _, lab in st])
-    owner = np.concatenate([np.full(len(lab), k) for k, st in enumerate(states) for _, _, lab in st])
-    train = np.isin(owner, random.Random(1).sample(range(STEPS), int(0.8 * STEPS)))
-    rng = np.random.default_rng(0)
-    targets = {"remaining": y[:, 0], "next move": y[:, 1], "gives": y[:, 2], "receives": y[:, 3],
-               "random": (rng.random(len(y)) < y[:, 0].mean()).astype(int)}
-    features, head = {}, None
-    for key, model, trained, _ in ENCODERS:
-        features[key], readout = embeddings(model, trained, steps, states)
-        head = readout if key == "afm" else head
-    features["element"] = np.eye(len(ELEM_LIST))[y[:, 4]]
-    scores = {key: {label: probe(f, targets[label], train) for label in LABELS} for key, f in features.items()}
-    scores["head"] = {label: (float(roc_auc_score(targets[label][~train], head[~train])),
-                              float(average_precision_score(targets[label][~train], head[~train]))) for label in LABELS}
-    return {"scores": scores, "rates": {label: float(t.mean()) for label, t in targets.items()}, "atoms": len(y),
-            "states": sum(len(st) for st in states), "steps": STEPS}
+    """Choose the steps with disagreeing arrow sets and one order of the panels per rater."""
+    i1 = load_results("experiment_i1")
+    arrows = {source: i1["drawn"] if source == "curator" else i1["arrows"][source] for source, _ in SOURCES}
+    classes = [symmetry_classes(s[0]) for s in i1["steps"]]
+    present = [[source for source, _ in SOURCES if arrows[source][k] is not None] for k in range(len(i1["drawn"]))]
+    disagree = [k for k, sources in enumerate(present)
+                if len({frozenset(up_to_symmetry(arrows[s][k], classes[k]).items()) for s in sources}) > 1]
+    chosen = sorted(random.Random(0).sample(disagree, min(STEPS, len(disagree))))
+    panels = [(k, source) for k in chosen for source in present[k]]
+    orders = [random.Random(rater + 1).sample(panels, len(panels)) for rater in range(RATERS)]
+    return {"orders": orders, "steps": i1["steps"], "arrows": arrows, "correct": i1["correct"], "chosen": chosen,
+            "disagree": len(disagree), "classes": classes, "panels": len(panels)}
+
+
+def panel(results: dict, number: int, k: int, source: str) -> str:
+    """One numbered panel: the reactant with one source's arrows, the product they give, and a rating scale."""
+    reactant, product, _ = results["steps"][k]
+    ids, rbe, recorded = step_matrices(reactant, product)
+    arrows = results["arrows"][source][k]
+    pbe = apply_arrows(rbe, arrows)
+    focus = {a for s, _ in SOURCES if results["arrows"][s][k] is not None
+             for arrow in results["arrows"][s][k] for a in arrow[1:]}
+    scene = Scene(ids, [rbe, recorded], focus, max_atoms=16)
+    shift = scene.width + 2.2
+    drawing = (
+        scene.draw(f"p{number}", rbe) + "\n".join(scene.arrow(f"p{number}", a) for a in arrows.elements())
+        + rf"\draw[mv] ({scene.width + 0.5:.3f},{scene.height / 2:.3f}) -- ({shift - 0.5:.3f},{scene.height / 2:.3f});"
+        + scene.draw(f"q{number}", pbe, rbe, (shift, 0.0))
+    )
+    scale = r"\quad".join(rf"$\square$\,{v}" for v in range(1, 6))
+    return (
+        r"\begin{minipage}[t]{\textwidth}\centering"
+        rf"{{\bfseries Panel {number}}}\par\smallskip"
+        rf"\begin{{tikzpicture}}[font=\small]{drawing}\end{{tikzpicture}}\par\smallskip"
+        rf"{{\footnotesize {scale}}}\end{{minipage}}"
+    )
+
+
+def booklet(results: dict, order: list, path) -> None:
+    """One rater's booklet, the panels in that rater's order."""
+    doc = Document(documentclass="article", geometry_options=["margin=1.6cm", "landscape", "a4paper"])
+    for package in ("amsmath", "amssymb", "xcolor", "graphicx", "tikz"):
+        doc.packages.append(NoEscape(rf"\usepackage{{{package}}}"))
+    doc.packages.append(NoEscape(r"\usetikzlibrary{arrows.meta,calc,backgrounds}"))
+    for name, rgb in PAPER_COLORS.items():
+        doc.packages.append(NoEscape(rf"\definecolor{{{name}}}{{HTML}}{{{rgb}}}"))
+    doc.packages.append(NoEscape(PAPER_TIKZ))
+    doc.append(NoEscape(
+        r"\section*{Reading study: arrow-pushing mechanisms}"
+        r"Each panel shows the reactant of one elementary step with a set of curly arrows, and to its right the "
+        r"product these arrows give. Full arrows move an electron pair, from a lone pair (dots) or a bond to an atom "
+        r"or a bond. Half-arrows with one barb move a single electron, in pairs that break a bond (homolysis) or "
+        r"make one from two radicals. Atoms carry their map number and charge; grey stubs are bonds to atoms not "
+        r"drawn. Please rate how plausible the arrows are as the mechanism of this one elementary step: 1 "
+        r"implausible, 2 doubtful, 3 acceptable, 4 good, 5 what you would draw yourself. The same reactant may "
+        r"appear more than once, with other arrows and then possibly another product. A panel without arrows proposes that "
+        r"nothing happens, and its product is the reactant. Please rate each panel on its own.\par\bigskip"
+    ))
+    for number, (k, source) in enumerate(order, start=1):
+        doc.append(NoEscape(panel(results, number, k, source) + r"\par\bigskip"))
+    compile_pdf(doc, path)
 
 
 def report(results: dict) -> None:
-    """Grouped bars of the probe average precision and the table with AUROC and AP."""
-    scores = results["scores"]
-    series = [(key, text, color(model) + ("" if trained else "!40")) for key, model, trained, text in ENCODERS]
-    series += [("element", "element of the atom only", "muted!50"), ("head", "Arrow Flow Matching's own head", "okc")]
-    names = ",".join(f"{{{label}}}" for label in LABELS)
-    plots = "".join(
-        rf"\addplot[fill={c}, draw=ink!50] coordinates {{"
-        + " ".join(f"({k},{scores[key][label][1]:.4f})" for k, label in enumerate(LABELS)) + rf"}};\addlegendentry{{{text}}}"
-        for key, text, c in series
+    """The booklets, the key, the empty rating sheet and a summary of the design."""
+    out = output_dir(NAME)
+    for rater, order in enumerate(results["orders"], start=1):
+        booklet(results, order, out / f"reading_study_booklet_rater{rater}")
+    key = [{"rater": rater, "panel": n, "step": results["steps"][k][0] + ">>" + results["steps"][k][1], "source": source}
+           for rater, order in enumerate(results["orders"], start=1) for n, (k, source) in enumerate(order, start=1)]
+    (out / "rating_key.json").write_text(json.dumps(key, indent=1))
+    with open(out / "rating_sheet.csv", "w", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(["rater", "panel", "rating (1-5)"])
+        writer.writerows([[entry["rater"], entry["panel"], ""] for entry in key])
+    chosen, arrows, correct, classes = results["chosen"], results["arrows"], results["correct"], results["classes"]
+    same = {source: sum(arrows[source][k] is not None and up_to_symmetry(arrows[source][k], classes[k])
+                        == up_to_symmetry(arrows["curator"][k], classes[k]) for k in chosen) for source, _ in MODELS}
+    drawn = {source: sum(arrows[source][k] is not None for k in chosen) for source, _ in MODELS}
+    rows = (
+        rf"test steps on which at least two arrow sets differ & {results['disagree']} \\"
+        rf"steps in the study & {len(chosen)} \\ panels per booklet & {results['panels']} \\"
+        rf"booklets, one per rater, each in its own order & {len(results['orders'])} \\ \midrule "
+        + " ".join(rf"steps with arrows of {name} & {drawn[source]} \\" for source, name in MODELS)
+        + r" \midrule "
+        + " ".join(rf"steps where the top-1 product of {name} is the recorded one & "
+                   rf"{sum(correct[source][k] for k in chosen)} \\" for source, name in MODELS)
+        + r" \midrule "
+        + " ".join(rf"steps where the arrows of {name} are the curator's & {same[source]} \\" for source, name in MODELS)
     )
-    body = (
-        r"\begin{tikzpicture}\begin{axis}[ybar, bar width=6pt, width=15cm, height=6.5cm, ymin=0, ymax=1.0, "
-        rf"xtick={{0,...,{len(LABELS) - 1}}}, xticklabels={{{names}}}, enlarge x limits=0.14, "
-        r"ylabel={average precision on held-out atoms}, ymajorgrids=true, grid style={dashed,opacity=0.3}, "
-        r"label style={font=\small}, tick label style={font=\small}, legend style={font=\scriptsize, draw=none, "
-        r"fill=none, at={(0.5,-0.18)}, anchor=north}, legend columns=3]" + plots + r"\end{axis}\end{tikzpicture}"
-    )
-    rates = results["rates"]
+    body = r"\begin{tabular}{@{}lr@{}}\toprule " + rows + r"\bottomrule\end{tabular}"
     caption = (
-        rf"Linear probes on the final atom embeddings of each encoder at the states before each reference move of "
-        rf"{results['steps']:,} test steps ({results['states']:,} states, {results['atoms']:,} atom rows). Every "
-        r"encoder receives the same partially executed mechanism $x_k$: Arrow Flow Matching with move count $k$, "
-        r"Discrete FlowER at time $k/m$, Continuous FlowER at time $k/m$ with its input noise. Labels: the atom "
-        rf"still changes before $B^p$ ({100 * rates['remaining']:.1f}\% of rows), belongs to the next reference "
-        rf"move ({100 * rates['next move']:.1f}\%), ends owning fewer ({100 * rates['gives']:.1f}\%) or more "
-        rf"({100 * rates['receives']:.1f}\%) valence electrons; the random label has the rate of the first. Bars "
-        r"show the average precision, whose floor is the label's base rate. The green bar is no probe but Arrow "
-        r"Flow Matching's own head, which scores an atom by the probability of the moves that touch it. Probes "
-        r"are trained on the states of 80\% of the steps and scored on the rest."
+        r"The material of the reading study. Each drawn test step appears once for every source that gives "
+        r"arrows on it: Arrow Flow Matching before and after fine-tuning on the curated PMechDB steps, ELECTRO "
+        r"where its electron path gives arrows, and the curator. The study draws steps on which at least two "
+        r"arrow sets differ up to symmetry, so that a rating can tell the sources apart. Every panel shows the "
+        r"product its own arrows give beside the reactant, since a model's arrows differ from the curator's "
+        r"almost only where its product is wrong. All panels share one drawing scale. Each rater receives a "
+        r"booklet in an order of its own. The key (\texttt{rating\_key.json}) stays with the experimenter. The "
+        r"mean rating per source with a 95\% interval and the inter-rater agreement (Krippendorff's $\alpha$) "
+        r"are the result, and they need people, not compute."
     )
-    save_figure(ROOT / "outputs" / NAME / "probe_precision", body,
-                "I7. What do the encoders know about electron flow?", caption, "16.5cm")
-    # The random label is a control at its base rate, so its column does not compete.
-    grid = [[f"{scores[key][label][m]:.3f}" if label == "random" else (scores[key][label][m],)
-             for label in LABELS for m in (0, 1)] for key, _, _ in series]
-    cells = ranked_cells(grid, [True] * len(grid), show=lambda s: f"{s[0]:.3f}")
-    rows = " ".join(f"{text} & " + " & ".join(row) + r" \\" for (_, text, _), row in zip(series, cells))
-    header = " & ".join(rf"\multicolumn{{2}}{{c}}{{{label}}}" for label in LABELS)
-    rule = "".join(rf"\cmidrule(lr){{{2 + 2 * k}-{3 + 2 * k}}}" for k in range(len(LABELS)))
-    table = (r"\begin{tabular}{@{}l" + "rr" * len(LABELS) + r"@{}}\toprule encoder & " + header + r" \\" + rule
-             + " & " + " & ".join(["AUROC & AP"] * len(LABELS)) + r" \\ \midrule " + rows + r"\bottomrule\end{tabular}")
-    save_figure(ROOT / "outputs" / NAME / "probe_table", table, "I7. Probe scores in numbers",
-                r"AUROC and average precision (AP) on the held-out atoms. The AP of a random score equals the base "
-                r"rate of the label. The first three places of each column but the random control are coloured "
-                r"as in the paper's table.", "19cm")
+    save_figure(out / "reading_study_design", body, caption, "16cm")
 
 
 if __name__ == "__main__":
-    experiment(NAME, compute, report, ANALYSIS_GPU, GPU)
+    experiment(NAME, compute, report, ANALYSIS_CPU)

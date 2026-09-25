@@ -36,8 +36,8 @@ from data import load_steps
 from utils import composite_score
 from scripts.utils import (
     AFTER_FLAG, EVAL, EVAL_ONLY_FLAG, GAPS, GPU, MAX_EPOCHS, MEM, MODEL_COLORS, MODEL_MARKS, MODEL_PATTERNS, MODELS,
-    MULTI_GPU, MULTI_LINKS, REPORT_ONLY_FLAG, SIZE_NAMES, SIZES, TRAIN_A100, TRAIN_H200, TRAIN_MULTI, full_legend,
-    output_dir, submit,
+    MULTI_GPU, REPORT_ONLY_FLAG, SIZE_NAMES, SIZES, TRAIN_A100, TRAIN_H200, full_legend, output_dir, submit,
+    submit_multi_gpu,
 )
 
 #: Flag that prints the parameter count of every rung instead of submitting.
@@ -327,7 +327,7 @@ def scaling_figure(series: Dict[str, dict], regime: str, output_file: Path) -> N
         Destination path (without extension) for the ``.tex``/``.pdf`` output.
     """
     suffix, protocol = regime_parts(regime)
-    doc = Document(documentclass="standalone", document_options="preview",
+    doc = Document(documentclass="standalone", document_options=["preview", "border=4mm"],
                    geometry_options={"margin": "0.5cm"})
     doc.packages.append(NoEscape(r"\usepackage{pgfplots}"))
     doc.packages.append(NoEscape(r"\pgfplotsset{compat=1.18}"))
@@ -553,7 +553,7 @@ def comparison_metrics(runs_dir: Path, size: str) -> Dict[str, Dict[str, dict]]:
 
 def _comparison_document() -> Document:
     """Create a standalone LaTeX document configured for pgfplots groupplot."""
-    doc = Document(documentclass="standalone", document_options="preview",
+    doc = Document(documentclass="standalone", document_options=["preview", "border=4mm"],
                    geometry_options={"margin": "0.5cm"})
     doc.packages.append(NoEscape(r"\usepackage{pgfplots}"))
     doc.packages.append(NoEscape(r"\pgfplotsset{compat=1.18}"))
@@ -900,26 +900,6 @@ def report() -> None:
             comparison_figure(metrics, size, out / f"model_comparison_{size}")
 
 
-def submit_multi_gpu(model: str, size: str) -> str:
-    """Submit the data-parallel training chain of one run and return its last job id.
-
-    One process per GPU is launched by ``srun``, without CPU binding, which a job
-    submitted from inside another job step would otherwise inherit and fail to
-    satisfy.  The epochs, batch and rate come
-    from the model's config, and every link resumes from ``last.ckpt``.
-    """
-    devices = MULTI_GPU[model]
-    name = f"{model}_{size}"
-    body = f"srun --cpu-bind=none python train.py model={model} model_name={name} {' '.join(SIZES[model][size])}\n"
-    gres = f"#SBATCH --gres=gpu:{devices}\n#SBATCH --ntasks-per-node={devices}"
-    prev_id = ""
-    for link in range(MULTI_LINKS):
-        prev_id = submit(f"{name}_train", TRAIN_MULTI, str(devices * int(MEM)), body, gres=gres,
-                         after=prev_id, kind="afterany")
-        print(f"Submitted {name} training on {devices} GPUs, link {link + 1}/{MULTI_LINKS}, as job {prev_id}")
-    return prev_id
-
-
 def submit_sweep(args: list[str]) -> None:
     """Submit the training and evaluation jobs the command line names.
 
@@ -935,7 +915,10 @@ def submit_sweep(args: list[str]) -> None:
         name = f"{model}_{size}"
         multi = model in MULTI_GPU and not eval_only
         if multi and (model, size) not in trained:
-            trained[(model, size)] = submit_multi_gpu(model, size)
+            trained[(model, size)] = submit_multi_gpu(
+                f"{name}_train", f"python train.py model={model} model_name={name} {' '.join(overrides)}",
+                MULTI_GPU[model],
+            )
         # An eval pass is a single test-split sweep, so it needs neither the training
         # chain nor its multi-day reservation on a long queue.
         queue = EVAL if eval_only or multi else train_queue(model, size)

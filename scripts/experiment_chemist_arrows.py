@@ -17,7 +17,7 @@ HuggingFace copy ``SchwallerGroup/pmechdb_elem``), RMechDB in
    electrons, read as homolyses and colligations.  A step is kept only when its
    arrows, applied to the FlowER reactant, give the FlowER product exactly.
 
-The kept steps are the chemist-arrow set that I4, I6 and I9 read.
+The kept steps are the chemist-arrow set that I1 and I4 read.
 
 Run from the repository root::
 
@@ -131,7 +131,7 @@ def report(results: dict) -> None:
         rf"({len(results['test']):,}) are the chemist-arrow test set."
     )
     save_figure(ROOT / "outputs" / NAME / "chemist_arrow_set", body,
-                "The chemist-arrow set: FlowER steps with curated arrows", caption, "20cm")
+                caption, "20cm")
     dropped = results["dropped"]
     reasons = sorted({reason for _, _, reason in dropped})
     columns = [(tag, split) for tag in ("PM", "RS", "RC") for split in SPLITS]
@@ -153,7 +153,7 @@ def report(results: dict) -> None:
         r"map. Dropped steps are left out of every experiment that "
         r"reads the curators' arrows."
     )
-    save_figure(ROOT / "outputs" / NAME / "dropped_steps", table, "Matched steps that were not kept", caption, "16cm")
+    save_figure(ROOT / "outputs" / NAME / "dropped_steps", table, caption, "16cm")
 
 
 if __name__ == "__main__":

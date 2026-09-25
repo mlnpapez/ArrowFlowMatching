@@ -277,7 +277,7 @@ def report(results: dict) -> None:
         r"Model-free counts over the whole test split and roll-out counts of Arrow Flow Matching (nano) over the "
         r"random part of the analysis subset, ten candidates per step."
     )
-    save_figure(ROOT / "outputs" / NAME / "measure_table", body, "Measurements on the dataset", caption, "17.5cm")
+    save_figure(ROOT / "outputs" / NAME / "measure_table", body, caption, "17.5cm")
     for q, v in rows:
         print(f"{q}: {v}", flush=True)
 

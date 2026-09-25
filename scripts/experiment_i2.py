@@ -1,139 +1,189 @@
-"""I2. Error taxonomy: what kind of mistake does each model make?
+"""I2. Counterfactual arrows: edit the first arrow and let the model finish.
 
-Every incorrect top-1 candidate of the analysis subset is sorted into one kind.
-The *reaction centre* of a step is the set of atoms whose row of the
-bond--electron matrix changes between reactant and product.  A candidate that
-keeps the atom map has its own centre, and the kinds compare the two centres.
+A chemist reading a mechanism may ask what happens if the first arrow is drawn
+differently.  Arrow Flow Matching can answer, because its trajectory is a
+sequence of arrows it can be made to continue from any admissible state.  On test
+steps with at least one move, the first move is forced to the second or the third
+most probable admissible move, and the rest is decoded greedily.  The resulting
+product is compared with the greedy product of the unedited model, with the
+recorded product, with the other products the data record for the same reactant,
+and with the reactant.  No entrywise model offers this: it has no arrow to edit.
 
-* another recorded product -- the split records the candidate for this reactant
-  elsewhere, so the model answered a branch point with another of its branches;
-* right centre, wrong pairing -- the same atoms change, but their bonds or lone
-  pairs are redistributed differently;
-* part of the centre -- the candidate changes a proper subset of the atoms, and
-  the reactant returned unchanged is counted apart;
-* centre plus more atoms, overlapping centre, wrong centre -- the candidate
-  changes a superset, a partly shared set, or a disjoint set of atoms;
-* change on an identity step -- the step is an identity step and the candidate
-  is not;
-* no valid candidate, and not assignable for the two models whose SMILES carry
-  no atom map.
-
-Outputs in ``outputs/experiment_i2``: ``error_taxonomy`` (stacked bars per model)
-and ``error_table`` (the same shares as numbers).
+Outputs in ``outputs/experiment_i2``: ``counterfactual_outcomes`` (what the edited
+trajectories reach) and ``counterfactual_examples`` (one original and one edited
+trajectory, drawn, with its TikZ source for the paper).
 """
-import numpy as np
+import random
 
+import numpy as np
+import torch
+
+from chem import canonical_match_smiles
+from scripts.experiment_dump import afm_candidates
 from scripts.utils import (
-    ANALYSIS_CPU, DISPLAY_NAMES, MAPPED_MODELS, ROOT, TABLE_MODELS, changed_atoms, colored, experiment,
-    load_dump, load_truth, places, pmap, random_part, save_figure, step_matrices, top1_mapped,
+    ANALYSIS_GPU, GPU, ROOT, SOURCE_TAGS, STACKED_LABELS, Scene, afm_trace, autocast, batches, bootstrap,
+    electro_candidates, experiment, load_model, load_truth, prefix_states, save_body, save_drawing, save_figure,
+    stacked, stacked_rows, step_matrices, trajectory_tikz,
 )
 
 NAME = "experiment_i2"
-#: The kinds of error, their legend text and their colour.
-KINDS = (
-    ("branch", "another recorded product", "okc"),
-    ("pairing", "right centre, wrong pairing", "elec"),
-    ("partial", "part of the centre", "elec!45"),
-    ("unchanged", "reactant returned", "muted!55"),
-    ("extended", "centre plus more atoms", "eqc!80"),
-    ("overlap", "overlapping centre", "eqc!40"),
-    ("wrong", "wrong centre", "nogo"),
-    ("spurious", "change on an identity step", "pairc!70"),
-    ("invalid", "no valid candidate", "ink!85"),
-    ("unmapped", "not assignable (no atom map)", "muted!25"),
+#: Steps edited.
+STEPS = 5000
+#: Ranks of the forced first move, 0 being the unedited greedy trajectory.
+RANKS = (0, 1, 2)
+#: What an edited trajectory reaches, its legend text and its colour.
+OUTCOMES = (
+    ("recorded", "the recorded product", "okc"),
+    ("branch", "another recorded product", "okc!45"),
+    ("original", "the unedited product", "elec"),
+    ("reactant", "the reactant", "muted!55"),
+    ("other", "another valid product", "nogo"),
+    ("invalid", "no valid product", "ink!85"),
 )
 
 
-def centres(task: tuple[str, str, str]) -> tuple[frozenset, frozenset] | None:
-    """Reaction centres of the recorded product and of the candidate, or None if the atoms differ."""
-    reactant, product, candidate = task
-    _, rbe, pbe = step_matrices(reactant, product)
-    predicted = step_matrices(reactant, candidate)
-    return None if predicted is None else (changed_atoms(rbe, pbe), changed_atoms(rbe, predicted[2]))
-
-
-def kind(centre: tuple[frozenset, frozenset] | None) -> str:
-    """The kind of a mapped error whose candidate is not another recorded product."""
-    if centre is None:
-        return "wrong"
-    true, pred = centre
-    order = (
-        (not true, "spurious"), (not pred, "unchanged"), (pred == true, "pairing"),
-        (pred < true, "partial"), (pred > true, "extended"), (bool(pred & true), "overlap"),
-    )
-    return next((name for test, name in order if test), "wrong")
-
-
+@torch.no_grad()
 def compute() -> dict:
-    """The kind of every top-1 error of every model."""
+    """Greedy trajectories with the first move forced to each rank."""
     truth = load_truth()
-    out = {}
-    for model in TABLE_MODELS:
-        records = load_dump(model)
-        kinds = ["correct"] * len(records)
-        errors = [i for i, (r, gt, s) in enumerate(zip(records, truth["product"], truth["steps"]))
-                  if random_part(s) and not (r["ranked"] and r["ranked"][0] == gt)]
-        for i in errors:
-            r = records[i]
-            kinds[i] = ("invalid" if not r["ranked"] else "branch" if r["ranked"][0] in truth["branches"][i]
-                        else "unmapped" if model not in MAPPED_MODELS else "")
-        todo = [i for i in errors if not kinds[i]]
-        steps = truth["steps"]
-        for i, c in zip(todo, pmap(centres, [(steps[i][0], steps[i][1], top1_mapped(records[i])) for i in todo])):
-            kinds[i] = kind(c)
-        out[model] = [k for k, s in zip(kinds, truth["steps"]) if random_part(s)]
-    return {"kinds": out, "n": sum(random_part(s) for s in truth["steps"])}
+    pool = [i for i, (s, ref) in enumerate(zip(truth["steps"], truth["reference"])) if s[2] not in SOURCE_TAGS and ref]
+    chosen = random.Random(0).sample(pool, STEPS)
+    steps = [truth["steps"][i] for i in chosen]
+    network, collate, _ = load_model("afm")
+    # Many short greedy roll-outs of varying size: the uncompiled encoder avoids a
+    # recompilation per shape and runs the same on a GPU or on the cores of a CPU node.
+    network.encoder = network.encoder._orig_mod
+    runs = {k: [None] * STEPS for k in RANKS}
+    with autocast():
+        for group, batch in batches(steps, collate, 16):
+            for k in RANKS:
+                traces = afm_trace(network, batch, 1, forced=k)
+                products = afm_candidates(batch, traces)
+                for j, i in enumerate(group):
+                    mapped = products[j][0][0]
+                    runs[k][i] = {"product": canonical_match_smiles(mapped) if mapped else "",
+                                  "moves": traces[j][0]["moves"]}
+    reactants = [canonical_match_smiles(r) for r, _, _ in steps]
+    return {"runs": {"afm": runs, "electro": electro_runs(steps)}, "steps": steps, "reactants": reactants,
+            "product": [truth["product"][i] for i in chosen], "branches": [truth["branches"][i] for i in chosen],
+            "reference": [truth["reference"][i] for i in chosen]}
+
+
+@torch.no_grad()
+def electro_runs(steps: list) -> dict:
+    """ELECTRO's greedy paths with the start atom forced to each rank.
+
+    ELECTRO's first decision is the atom its electron path starts from, scored by
+    its start head.  That atom is forced to its ``(r + 1)``-th most probable
+    choice and the rest of the path is decoded greedily (a beam of width one).
+    The edit is coarser than Arrow Flow Matching's, which fixes a whole move.
+    """
+    network, collate, _ = load_model("electro")
+    runs = {k: [None] * len(steps) for k in RANKS}
+    for group, batch in batches(steps, collate, 16):
+        node = network._node_mask(batch["lengths"], batch["atom_index"].size(1))
+        h0 = network._encode_graphs(batch, batch["bond_order"].unsqueeze(1), node)[:, 0]
+        context = network.reagent_agg(h0, batch["reagent_mask"].bool())
+        start = network._action_logits(network.start_head, h0, context, node, None)
+        rows = torch.arange(len(group), device=node.device)
+        for k in RANKS:
+            mask = torch.zeros_like(node)
+            mask[rows, start.topk(k + 1, dim=1).indices[:, k]] = True
+            candidates, paths = electro_candidates(network, batch, 1, mask)
+            for j, i in enumerate(group):
+                mapped = candidates[j][0][0]
+                runs[k][i] = {"product": canonical_match_smiles(mapped) if mapped else "", "path": paths[j][0]}
+    return runs
+
+
+def outcome(product: str, original: str, recorded: str, branches: frozenset, reactant: str) -> str:
+    """What one edited trajectory reached, first match in the order of :data:`OUTCOMES`."""
+    order = ((not product, "invalid"), (product == recorded, "recorded"), (product in branches, "branch"),
+             (product == original, "original"), (product == reactant, "reactant"))
+    return next((name for test, name in order if test), "other")
 
 
 def report(results: dict) -> None:
-    """Stacked bars of the error kinds per model, and the table of the same numbers."""
-    shares = {m: {k: 100 * np.mean(np.array(v) == k) for k, _, _ in KINDS} for m, v in results["kinds"].items()}
-    models = list(reversed(TABLE_MODELS))
-    coords = ",".join(DISPLAY_NAMES[m] for m in models)
+    """Stacked bars of the outcomes per rank and the drawn example."""
+    n = len(results["steps"])
+    kinds = {
+        (model, k): [outcome(runs[k][i]["product"], runs[0][i]["product"] if k else "", results["product"][i],
+                             results["branches"][i], results["reactants"][i]) for i in range(n)]
+        for model, runs in results["runs"].items() for k in RANKS
+    }
+    names = {"afm": "Arrow Flow Matching", "electro": "ELECTRO"}
+    edits = {0: "unedited", 1: "second choice forced", 2: "third choice forced"}
+    order = list(reversed(list(kinds)))
+    # Two-line tick labels, the model over the edit, leave the bars most of the width.
+    ticks = ",".join(rf"{{{names[model]}\\{edits[k]}}}" for model, k in order)
     bars = "".join(
-        rf"\addplot[fill={c}, draw=ink!60, line width=0.2pt] coordinates {{"
-        + " ".join(f"({shares[m][k]:.3f},{DISPLAY_NAMES[m]})" for m in models) + rf"}};\addlegendentry{{{text}}}"
-        for k, text, c in KINDS
+        rf"\addplot[fill={c}, draw=ink!50] coordinates {{"
+        + " ".join(stacked(100 * np.mean(np.array(kinds[key]) == name), str(p)) for p, key in enumerate(order))
+        + rf"}};\addlegendentry{{{text}}}"
+        for name, text, c in OUTCOMES
     )
-    totals = "".join(
-        rf"\node[anchor=west, font=\tiny] at (axis cs:{sum(shares[m].values()):.3f},{DISPLAY_NAMES[m]}) "
-        rf"{{{sum(shares[m].values()):.1f}\%}};"
-        for m in models
-    )
+    runs = results["runs"]["afm"]
+    kinds_afm = {k: kinds[("afm", k)] for k in RANKS}
     body = (
-        r"\begin{tikzpicture}\begin{axis}[xbar stacked, bar width=9pt, width=13.5cm, height=9cm, "
-        rf"xmin=0, xmax=45, symbolic y coords={{{coords}}}, ytick=data, "
-        r"xlabel={share of all test steps whose top-1 candidate is wrong (\%)}, "
-        r"xmajorgrids=true, grid style={dashed,opacity=0.3}, label style={font=\small}, "
-        r"tick label style={font=\scriptsize}, legend style={font=\scriptsize, draw=none, fill=none, "
-        r"at={(0.5,-0.14)}, anchor=north, cells={anchor=west}}, legend columns=3, "
-        r"reverse legend=false, clip=false]"
-        + bars + totals + r"\end{axis}\end{tikzpicture}"
+        r"\begin{tikzpicture}\begin{axis}[xbar stacked, bar width=11pt, width=12cm, height=6.4cm, xmin=0, xmax=100, "
+        rf"ytick={{0,...,{len(order) - 1}}}, yticklabels={{{ticks}}}, yticklabel style={{align=right}}, "
+        r"xlabel={share of edited trajectories (\%)}, "
+        r"label style={font=\small}, tick label style={font=\scriptsize}, legend style={font=\scriptsize, draw=none, "
+        r"fill=none, at={(0.5,1.02)}, anchor=south}, legend columns=3, " + STACKED_LABELS + "]" + bars
+        + r"\end{axis}\end{tikzpicture}"
     )
+    in_reference = {k: bootstrap([bool(runs[k][i]["moves"]) and runs[k][i]["moves"][0] in results["reference"][i]
+                                  for i in range(n)]) for k in RANKS}
+    centres = [{a for move in ref for a in move[1:]} for ref in results["reference"]]
+    start_in_centre = {k: float(np.mean([bool(results["runs"]["electro"][k][i]["path"])
+                                         and results["runs"]["electro"][k][i]["path"][0] in centres[i]
+                                         for i in range(n)])) for k in RANKS}
     caption = (
-        rf"Every incorrect top-1 candidate on the {results['n']:,} steps of the random part of the analysis subset, sorted by "
-        r"how its reaction centre, the set of atoms whose bonds or lone pairs change, relates to the "
-        r"centre of the recorded product. The length of a bar is the top-1 error rate, printed at its "
-        r"end. Green errors are no errors of chemistry: the candidate is another product the data "
-        r"record for the same reactant. Grey: the model returns the reactant unchanged. Purple errors put the "
-        r"change on the right atoms. Orange and "
-        r"brown errors change atoms that do not react. Black candidates are not molecules. The two "
-        r"string models emit SMILES without an atom map, so their other errors cannot be assigned."
+        rf"On {n:,} test steps with at least one move, the first decision of Arrow Flow Matching and of ELECTRO, the "
+        r"two models that build a mechanism in sequence, is forced to its second or third choice. For Arrow Flow "
+        r"Matching the first move is forced to the "
+        r"second or the third most probable admissible move and the rest of the trajectory is decoded "
+        r"greedily. The unedited greedy trajectory is the reference row. A forced move is still an arrow the "
+        r"mask admits, so every edited trajectory ends in a valid state. Green: the edit lands on a product the "
+        r"data record for this reactant. Purple: the model steers back to the unedited product when that one "
+        r"is not recorded, the edit being undone or absorbed. Orange: a new product. Each trajectory counts in "
+        r"the first class it fits, in the order of the legend. The forced move is one of the reference moves on "
+        rf"{100 * in_reference[1][0]:.1f}\% (second) and {100 * in_reference[2][0]:.1f}\% (third) of the "
+        rf"steps, against {100 * in_reference[0][0]:.1f}\% for the unedited first move. ELECTRO's first "
+        r"decision is the atom its electron path starts from, so its edit forces that atom to its second or third "
+        r"choice, a coarser edit than a whole move; its paths start on an atom of the reaction centre on "
+        rf"{100 * start_in_centre[1]:.1f}\% and {100 * start_in_centre[2]:.1f}\% of the edited steps, against "
+        rf"{100 * start_in_centre[0]:.1f}\% unedited."
     )
-    save_figure(ROOT / "outputs" / NAME / "error_taxonomy", body, "I2. What kind of mistake does each model make?",
-                caption, "15cm")
-    header = " & ".join([r"\rotatebox{75}{" + text + "}" for _, text, _ in KINDS] + [r"\rotatebox{75}{all errors}"])
-    totals = [sum(shares[m].values()) for m in TABLE_MODELS]
-    rows = " ".join(
-        f"{DISPLAY_NAMES[m]} & " + " & ".join(f"{shares[m][k]:.2f}" for k, _, _ in KINDS)
-        + f" & {colored(f'{total:.2f}', place)} \\\\" + (r" \midrule" if m == "reactron" else "")
-        for m, total, place in zip(TABLE_MODELS, totals, places(totals, higher=False, precision=2))
+    save_figure(ROOT / "outputs" / NAME / "counterfactual_outcomes", body, caption, "15cm")
+    save_body(ROOT / "outputs" / NAME / "counterfactual_outcomes_body", body)
+    draw_example(results, kinds_afm)
+
+
+def draw_example(results: dict, kinds: dict) -> None:
+    """One step where editing the first arrow leads to another recorded product."""
+    runs, steps = results["runs"]["afm"], results["steps"]
+    sizes = [len(step_matrices(r, r)[0]) for r, _, _ in steps]
+    pick = min((i for i in range(len(steps)) if kinds[1][i] == "branch" and kinds[0][i] == "recorded"
+                and 1 <= len(runs[0][i]["moves"]) <= 3 and 1 <= len(runs[1][i]["moves"]) <= 3),
+               key=lambda i: sizes[i])
+    reactant, product, _ = steps[pick]
+    ids, rbe, _ = step_matrices(reactant, product)
+    both = [prefix_states(rbe, runs[k][pick]["moves"]) for k in (0, 1)]
+    scene = Scene(ids, both[0] + both[1][1:])
+    rows = []
+    for k in (0, 1):
+        moves = runs[k][pick]["moves"]
+        labels = [r"$B^r$"] + [rf"$x_{{{j}}}$" for j in range(1, len(moves))] + [r"product"]
+        rows.append((f"({'ab'[k]})", trajectory_tikz(scene, both[k], moves, labels, prefix=f"k{k}s")[0], scene.height))
+    caption = (
+        r"A test step whose reactant the data resolve to two products. (a) The greedy trajectory of Arrow Flow "
+        r"Matching reaches the recorded product. (b) With its first move replaced by the second most probable "
+        r"admissible move, the model completes the edited mechanism to the other recorded product. Changed "
+        r"atoms and bonds are orange, a breaking bond is dotted."
     )
-    table = r"\begin{tabular}{@{}l" + "r" * (len(KINDS) + 1) + r"@{}}\toprule model & " + header + r" \\ \midrule " + rows + r"\bottomrule\end{tabular}"
-    save_figure(ROOT / "outputs" / NAME / "error_table", table, "I2. Error kinds in numbers",
-                r"The shares of the figure, in \% of all steps of the analysis subset. The three lowest error "
-                r"totals are coloured as in the paper's table.", "16cm")
+    save_drawing(ROOT / "outputs" / NAME / "counterfactual_examples", stacked_rows(rows), caption)
 
 
 if __name__ == "__main__":
-    experiment(NAME, compute, report, ANALYSIS_CPU)
+    experiment(NAME, compute, report, ANALYSIS_GPU, GPU)

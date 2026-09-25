@@ -1,177 +1,172 @@
-"""I3. Arrow account of the outputs: can a candidate be explained by curly arrows?
+"""I3. Move-level uncertainty: where along a trajectory is the model unsure?
 
-Arrow Flow Matching emits every candidate together with the moves that made it.
-Any other model emits a product only, and a chemist who wants its mechanism has to
-recover it afterwards.  For every candidate of every model the recovery is tried
-in the order a chemist would need it:
+Before every decision the move head of Arrow Flow Matching is a distribution over
+the admissible moves and the stop.  Its entropy says how unsure the model is about
+the next arrow.  A step whose reactant the data resolve to several products (a
+*branching* reactant) should put that uncertainty on the one decision that
+chooses the branch, and the moves that follow from the choice, such as the
+departure of a leaving group after an attack, should be nearly certain.
 
-1. the candidate is a valid molecule;
-2. it carries exactly the reactant's atoms under the atom map;
-3. it carries the reactant's valence electrons;
-4. its difference from the reactant factors into curly arrows or pairs of
-   half-arrows (:func:`scripts.utils.recovery_moves`), the neutral recovery that
-   asks nothing of the product beyond conserving electrons;
-5. it factors into moves of the alphabet whose every prefix is representable
-   and whose endpoint the table accepts (:func:`models.afm.decompose`), a test
-   that uses Arrow Flow Matching's own table and bridge;
-6. every intermediate of that path is itself a valid local state.
+The entropies are read from the top-1 trajectories of the dump.  For Discrete
+FlowER, which shares the network and changes entries instead of moving arrows, the
+analogue is the summed entropy of its per-entry heads at every Euler step: its
+uncertainty cannot be pinned on one arrow.
 
-A level is counted only when all levels before it hold.  The Molecular
-Transformer and Graph2SMILES emit SMILES without an atom map, so for them only
-the first level exists.  For Arrow Flow Matching the sixth level is also read off
-its own trajectories, the path it actually took.
-
-Outputs in ``outputs/experiment_i3``: ``arrow_account`` (the share of candidates
-reaching each level) and ``arrow_account_table``.
+Outputs in ``outputs/experiment_i3``: ``move_entropy`` (entropy against the
+position in the trajectory) and ``uncertain_arrow`` (one branching step drawn
+with its alternative first arrows and their probabilities, and its TikZ source
+for the paper).
 """
 import numpy as np
 
-from models.afm import decompose, in_sector
 from scripts.utils import (
-    ANALYSIS_CPU, DISPLAY_NAMES, MAPPED_MODELS, ROOT, TABLE_MODELS, color, electrons, experiment, load_dump,
-    load_truth, mark, pmap, prefix_states, random_part, ranked_cells, recovery_moves, save_figure, step_matrices,
+    ANALYSIS_CPU, ROOT, Scene, bootstrap, changed_atoms, chemist_form, color, experiment, load_dump, load_truth,
+    pmap, prefix_states, random_part, save_body, save_drawing, save_figure, step_matrices, trajectory_tikz,
 )
 
 NAME = "experiment_i3"
-#: The levels of the account, as the figure names them.
-LEVELS = ("valid", "same atoms", "same electrons", "curly arrows", "alphabet path", "valid intermediates")
+#: Decisions shown on the position axis.
+POSITIONS = 6
 
 
-def account(task: tuple[str, str]) -> int:
-    """How many levels of the account a mapped candidate reaches (0 to 6)."""
-    reactant, candidate = task
-    matrices = step_matrices(reactant, candidate)
-    if matrices is None:
-        return 1
-    ids, rbe, pbe = matrices
-    ids = ids.astype(np.int64)
-    if electrons(rbe) != electrons(pbe):
-        return 2
-    if recovery_moves(rbe, pbe) is None:
-        return 3
-    moves = decompose(ids, rbe, pbe)
-    if moves is None:
-        return 4
-    return 5 + all(in_sector(s, ids) for s in prefix_states(rbe, moves))
-
-
-def own_path(task: tuple[str, list]) -> bool:
-    """Whether every state of Arrow Flow Matching's own trajectory is a valid local state.
-
-    A trajectory the model's fallback replaced by the reactant has no moves, and
-    passes trivially.
-    """
-    reactant, moves = task
-    ids, rbe, _ = step_matrices(reactant, reactant)
-    return all(in_sector(s, ids.astype(np.int64)) for s in prefix_states(rbe, moves))
+def centre_size(pair: tuple[str, str]) -> tuple[int, int]:
+    """Atom count of a step and the size of its reaction centre."""
+    _, rbe, pbe = step_matrices(*pair)
+    return len(rbe), len(changed_atoms(rbe, pbe))
 
 
 def compute() -> dict:
-    """The level every top-1 and every ranked candidate of every model reaches."""
+    """Entropy and its share on the reaction centre along the chains behind both models' top-1 candidates."""
     truth = load_truth()
+    afm = load_dump("afm")
+    discrete = load_dump("flower_discrete")
     keep = [i for i, s in enumerate(truth["steps"]) if random_part(s)]
-    reactants = [truth["steps"][i][0] for i in keep]
-    out, raw = {}, {}
-    for model in TABLE_MODELS:
-        dump = load_dump(model)
-        records = [dump[i] for i in keep]
-        raw[model] = float(np.mean([r["valid"] for r in records]))
-        if model not in MAPPED_MODELS:
-            out[model] = {"top1": np.array([int(bool(r["ranked"])) for r in records]), "all": None}
-            continue
-        tasks = [(reactants[i], m) for i, r in enumerate(records) for m in r["mapped"]]
-        levels = pmap(account, tasks)
-        owner = np.array([i for i, r in enumerate(records) for _ in r["mapped"]])
-        first = np.array([k == 0 for r in records for k in range(len(r["mapped"]))])
-        top1 = np.zeros(len(records), dtype=int)
-        top1[owner[first]] = np.array(levels)[first]
-        out[model] = {"top1": top1, "all": np.array(levels)}
-    dump = load_dump("afm")
-    afm = [dump[i] for i in keep]
-    own = pmap(own_path, [(reactants[i], [] if r["trace"][0]["fallback"] else r["trace"][0]["moves"])
-                          for i, r in enumerate(afm) if r["ranked"]])
-    return {"levels": out, "afm_own_path": float(np.mean(own)), "n": len(reactants), "raw_valid": raw}
+    rows = []
+    for i in keep:
+        trace = afm[i]["trace"][0] if afm[i]["ranked"] else None
+        if trace is not None and not trace["fallback"]:
+            rows.append({
+                "entropy": trace["entropy"], "centre_entropy": trace["centre_entropy"],
+                "centre_mass": trace["centre_mass"], "branching": len(truth["branches"][i]) > 1,
+                "correct": afm[i]["ranked"][0] == truth["product"][i], "top": trace["top"],
+                "moves": trace["moves"], "index": i,
+            })
+    sizes = pmap(centre_size, [truth["steps"][i][:2] for i in keep])
+    example = max(
+        (row for row in rows if row["branching"] and row["correct"] and 2 <= len(row["moves"]) <= 4
+         and row["top"][0][1][1] > 0.12 and all(m is not None for m, _ in row["top"][0])),
+        key=lambda row: row["entropy"][0] - 0.002 * len(truth["steps"][row["index"]][0]),
+    )
+    return {"rows": rows, "flow": np.stack([discrete[i]["entropy"] for i in keep]),
+            "flow_centre": np.stack([discrete[i]["centre_entropy"] for i in keep]),
+            "flow_branching": np.array([len(truth["branches"][i]) > 1 for i in keep]),
+            "uniform": float(np.mean([1 - ((n - z) / n) ** 2 for n, z in sizes if z])),
+            "example": example, "example_step": truth["steps"][example["index"]]}
 
 
-def shares(levels: np.ndarray) -> list[float]:
-    """Share of candidates reaching each level, in %."""
-    return [100 * float(np.mean(levels >= k + 1)) for k in range(len(LEVELS))]
+def _series(values: list[np.ndarray]) -> str:
+    """pgfplots coordinates with symmetric error bars from bootstrap intervals."""
+    out = []
+    for k, v in enumerate(values):
+        mean, lo, hi = bootstrap(v)
+        out.append(f"({k + 1},{mean:.5f}) +- (0,{(hi - lo) / 2:.5f})")
+    return " ".join(out)
 
 
-def all_shares(results: dict, model: str) -> list[float]:
-    """Levels over all candidates: raw validity over the ten draws, then shares of the valid ones.
-
-    The ranked list keeps valid candidates only, so the first level is read from
-    the fraction of valid draws the dump stores, and every further level is the
-    share of those valid candidates that reach it, times that fraction.
-    """
-    valid = results["raw_valid"][model]
-    return [100 * valid] + [valid * v for v in shares(results["levels"][model]["all"])[1:]]
+def _panel(title: str, xlabel: str, ylabel: str, ticks: int, plots: str, extra: str = "") -> str:
+    """One panel of the entropy figure."""
+    return (
+        rf"\nextgroupplot[title={{{title}}}, xlabel={{{xlabel}}}, ylabel={{{ylabel}}}, xtick={{1,...,{ticks}}}{extra}]"
+        + plots
+    )
 
 
 def report(results: dict) -> None:
-    """Lines of the share reaching each level, for the top-1 and for all ranked candidates."""
-    ticks = ",".join(f"{{{t}}}" for t in LEVELS)
-    panels = []
-    for p, (key, title) in enumerate((("top1", "(a) Top-1 candidates"), ("all", "(b) All ten candidates"))):
-        plots = []
-        for model in TABLE_MODELS:
-            levels = results["levels"][model][key]
-            if levels is None and key == "all":
-                plots.append(rf"\addplot[color={color(model)}, mark={mark(model)}, mark size=2pt, thick] coordinates "
-                             rf"{{(0,{100 * results['raw_valid'][model]:.3f})}};")
-                continue
-            values = (shares(levels) if key == "top1" else all_shares(results, model))[: 6 if model in MAPPED_MODELS else 1]
-            coords = " ".join(f"({k},{v:.3f})" for k, v in enumerate(values))
-            plots.append(rf"\addplot[color={color(model)}, mark={mark(model)}, mark size=2pt, thick] coordinates {{{coords}}};"
-                         + (rf"\addlegendentry{{{DISPLAY_NAMES[model]}}}" if p == 0 else ""))
-        legend = (r", legend style={font=\scriptsize, draw=none, fill=none, at={(1.08,-0.42)}, anchor=north, "
-                  r"cells={anchor=west}}, legend columns=5" if p == 0 else "")
-        shift = "" if p == 0 else r", at={(a.east)}, anchor=west, xshift=1.4cm"
-        panels.append(
-            rf"\begin{{axis}}[name={'ab'[p]}{shift}, width=8.6cm, height=6.4cm, ymin=0, ymax=102, "
-            rf"xtick={{0,...,5}}, xticklabels={{{ticks}}}, xticklabel style={{rotate=30, anchor=east, font=\scriptsize}}, "
-            rf"ylabel={{share reaching the level (\%)}}, title={{{title}}}, title style={{font=\small}}, "
-            r"ymajorgrids=true, xmajorgrids=true, grid style={dashed,opacity=0.3}, label style={font=\small}, "
-            rf"tick label style={{font=\scriptsize}}{legend}]" + "".join(plots) + r"\end{axis}"
+    """The entropy profiles, their share on the centre, and the drawing of an uncertain arrow."""
+    rows = results["rows"]
+    groups = (("branching reactant", True, color("afm"), "*"), ("single-product reactant", False, "ink!55", "o"))
+    flow, flow_centre, branching = results["flow"], results["flow_centre"], results["flow_branching"]
+    steps = flow.shape[1]
+
+    def afm_lines(key: str, legend: bool) -> str:
+        out = ""
+        for label, flag, c, m in groups:
+            chosen = [r for r in rows if r["branching"] == flag]
+            per_position = [np.array([r[key][k] for r in chosen if len(r[key]) > k]) for k in range(POSITIONS)]
+            out += (rf"\addplot[color={c}, mark={m}, thick, error bars/.cd, y dir=both, y explicit] coordinates "
+                    rf"{{{_series(per_position)}}};" + (rf"\addlegendentry{{{label}}}" if legend else ""))
+        return out
+
+    def flow_lines(values: np.ndarray) -> str:
+        return "".join(
+            rf"\addplot[color={c}, mark={m}, thick, error bars/.cd, y dir=both, y explicit] coordinates "
+            rf"{{{_series([values[branching == flag, k] for k in range(steps)])}}};"
+            for _, flag, c, m in groups
         )
-    body = r"\begin{tikzpicture}" + "".join(panels) + r"\end{tikzpicture}"
-    caption = (
-        rf"How far each candidate on the {results['n']:,} steps of the random part of the analysis subset can be explained by "
-        r"curly arrows. Each level requires the ones on its left: a valid molecule, the reactant's atoms, "
-        r"the reactant's electrons, a factorisation into curly arrows or pairs of half-arrows (the neutral "
-        r"recovery), a path of moves of the alphabet that ends in a state Arrow Flow Matching's table accepts, "
-        r"and a path whose every intermediate is a valid local state. Levels one to four ask the same of every "
-        r"model; levels five and six ask for Arrow Flow Matching's own construction. The two string models stop "
-        r"at the first level, since their SMILES carry no atom map. In (b) the first level is the share of the "
-        r"ten sampled candidates that are valid, and each further level is that share times the fraction of the "
-        r"distinct valid candidates that reach it. Every candidate of Arrow Flow Matching comes with its own path "
-        r"of moves, which the recovery need not find. The last level asks more than the model: of its own "
-        rf"top-1 trajectories, {100 * results['afm_own_path']:.1f}\% pass only through valid local states, "
-        r"the others through intermediates such as a hydrogen bonded to two atoms."
+
+    def uniform(ticks: int) -> str:
+        return rf"\addplot[black, densely dashed, domain=0.5:{ticks + 0.5}, samples=2, forget plot] {{{results['uniform']:.4f}}};"
+    share = ", ymin=0, ymax=1.02"
+    body = (
+        r"\begin{tikzpicture}\begin{groupplot}[group style={group name=g, group size=2 by 2, horizontal sep=62pt, "
+        r"vertical sep=58pt}, width=7.6cm, height=5.6cm, ymin=0, ymajorgrids=true, grid style={dashed,opacity=0.3}, "
+        r"label style={font=\small}, tick label style={font=\scriptsize}, title style={font=\small}, "
+        r"legend style={font=\scriptsize, fill=white, fill opacity=0.8, text opacity=1, draw=none, at={(0.97,0.97)}, "
+        r"anchor=north east}, xmin=0.5]"
+        + _panel("(a) Arrow Flow Matching", "decision of the top-1 trajectory", "entropy of the move head (nats)",
+                 POSITIONS, afm_lines("entropy", True))
+        + _panel("(b) Discrete FlowER", "Euler step of the top-1 chain", "summed entropy of the entry heads (nats)",
+                 steps, flow_lines(flow))
+        + _panel("(c) Arrow Flow Matching", "decision of the top-1 trajectory", "share of entropy on the centre",
+                 POSITIONS, uniform(POSITIONS) + afm_lines("centre_entropy", False), share)
+        + _panel("(d) Discrete FlowER", "Euler step of the top-1 chain", "share of entropy on the centre",
+                 steps, uniform(steps) + flow_lines(flow_centre), share)
+        + r"\end{groupplot}\end{tikzpicture}"
     )
-    save_figure(ROOT / "outputs" / NAME / "arrow_account", body, "I3. Can a candidate be explained by curly arrows?",
-                caption, "18cm")
-    cells = {}
-    for key in ("top1", "all"):
-        grid = []
-        for model in TABLE_MODELS:
-            levels = results["levels"][model][key]
-            values = [100 * results["raw_valid"][model]] if levels is None else (
-                shares(levels) if key == "top1" else all_shares(results, model))
-            grid.append([(v,) if k == 0 or model in MAPPED_MODELS else "--" for k, v in enumerate(values)]
-                        + ["--"] * (len(LEVELS) - len(values)))
-        cells[key] = ranked_cells(grid, [True] * len(grid), show=lambda s: f"{s[0]:.2f}")
-    rows = [f"{DISPLAY_NAMES[model] if key == 'top1' else ''} & {name} & " + " & ".join(cells[key][m]) + r" \\"
-            for m, model in enumerate(TABLE_MODELS) for key, name in (("top1", "top-1"), ("all", "all"))]
-    table = (r"\begin{tabular}{@{}llrrrrrr@{}}\toprule model & candidates & " + " & ".join(LEVELS)
-             + r" \\ \midrule " + " ".join(rows) + r"\bottomrule\end{tabular}")
-    save_figure(ROOT / "outputs" / NAME / "arrow_account_table", table, "I3. The arrow account in numbers",
-                r"Share of candidates (\%) reaching each level of the account. For all ten candidates the first "
-                r"level is the share of valid draws, and each further level that share times the fraction of the "
-                r"distinct valid candidates that reach the level. The first three places of each column are "
-                r"coloured as in the paper's table, among the top-1 rows and among the rows of all candidates "
-                r"apart.", "17cm")
+    first = np.array([int(np.argmax(r["entropy"]) == 0) for r in rows if r["branching"] and len(r["entropy"]) > 2])
+    caption = (
+        r"Uncertainty along the chain that produced each model's top-1 candidate, on the "
+        rf"{len(rows):,} steps of the random part of the analysis subset, with 95\% bootstrap intervals. (a) Entropy "
+        r"of the masked move head of Arrow Flow Matching before each decision, a decision being a move or the "
+        r"final stop; on "
+        rf"{100 * first.mean():.0f}\% of the branching trajectories with at least two moves the most uncertain "
+        r"decision is the first. (b) The summed entropy of Discrete FlowER's entry heads at each Euler step. The "
+        r"two scales differ, one a single categorical and the other a sum over the entries, so (c) and (d) put "
+        r"both on one scale: the share of the entropy carried by the moves or entries that touch the reaction "
+        r"centre, the atoms whose row the recorded step changes. The dashed line is the share of atom pairs that "
+        r"touch the centre, the value of uncertainty spread evenly."
+    )
+    save_figure(ROOT / "outputs" / NAME / "move_entropy", body, caption, "17cm")
+    save_body(ROOT / "outputs" / NAME / "move_entropy_body", body)
+
+    example = results["example"]
+    reactant, product, _ = results["example_step"]
+    ids, rbe, _ = step_matrices(reactant, product)
+    moves = example["moves"]
+    states = prefix_states(rbe, moves)
+    alternatives = [(m, p) for m, p in example["top"][0]]
+    focus = {a for m, _ in alternatives for a in m[1:]}
+    scene = Scene(ids, states, focus)
+    drawing, _ = trajectory_tikz(
+        scene, states, moves,
+        [r"$B^r$"] + [rf"$x_{{{k}}}$" for k in range(1, len(moves))] + [r"$B^p$"],
+    )
+    overlay = "\n".join(
+        scene.arrow("s0", next(iter(chemist_form([m]))), "pairarrow" + ("" if k == 0 else ",opacity=0.35"), f"{p:.2f}")
+        for k, (m, p) in enumerate(alternatives)
+    )
+    entropy = ", ".join(f"{h:.2f}" for h in example["entropy"])
+    caption = (
+        r"A test step whose reactant the data resolve to several products. The first panel draws, on the "
+        r"reactant, the three most probable first moves of Arrow Flow Matching as curly arrows, the chosen "
+        r"one solid and the others faded, each labelled with its probability under the move head. The "
+        r"following panels are the top-1 trajectory, whose product is the recorded one. The entropies of "
+        rf"its decisions are {entropy} nats: the uncertainty sits on the first arrow, and the moves that "
+        r"follow it are nearly certain. Atoms and bonds that change are drawn in orange, a bond that breaks "
+        r"is dotted, and grey stubs are bonds to atoms not drawn."
+    )
+    save_drawing(ROOT / "outputs" / NAME / "uncertain_arrow",
+                 r"\begin{tikzpicture}[font=\small]" + drawing + overlay + r"\end{tikzpicture}", caption)
 
 
 if __name__ == "__main__":

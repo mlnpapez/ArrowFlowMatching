@@ -51,7 +51,7 @@ from scripts.utils import (
     FINETUNED, GPU, MAPPED_MODELS, PAPER_PROTOCOL, REPORT_ONLY_FLAG, ROOT, RUN_FLAG, TABLE_MODELS, TABLE_RULE,
     afm_trace, analysis_subset, autocast, batches, bootstrap, captioned, chain_uncertainty, colored, compile_pdf,
     document, electro_candidates, load_dump, load_model, load_results, load_truth, places, pmap, random_part,
-    save_results, submit, top_chain, why_inexpressible,
+    result_record, save_results, submit, top_chain, why_inexpressible,
 )
 
 NAME = "experiment_dump"
@@ -140,12 +140,8 @@ def dump(name: str) -> list[dict]:
                 for k, i in enumerate(group):
                     records[i] = mapped_record(candidates[k], ranked[k])
             else:
-                for k, (i, result) in enumerate(zip(group, network.predict(batch, BUDGET))):
-                    records[i] = {
-                        "ranked": [s for s, _ in result.ranked], "mapped": None,
-                        "scores": [float(v) for _, v in result.ranked],
-                        "valid": float(np.mean([bool(a) for a in result.attempts])),
-                    }
+                for i, result in zip(group, network.predict(batch, BUDGET)):
+                    records[i] = result_record(result)
             if model == "afm":
                 for k, i in enumerate(group):
                     records[i]["trace"] = [
@@ -239,7 +235,7 @@ def report(summary: dict) -> None:
         r"as in the paper's table."
     )
     doc = document(tikz=False)
-    doc.append(NoEscape(captioned(body, "The shared prediction dump against the full test split", caption, "18cm")))
+    doc.append(NoEscape(captioned(body, caption, "18cm")))
     compile_pdf(doc, ROOT / "outputs" / NAME / "dump_check")
 
     parts = summary["parts"]
@@ -262,7 +258,7 @@ def report(summary: dict) -> None:
         r"experiments that need the reference path leave them out. Each column head gives the size of its part."
     )
     doc = document(tikz=False)
-    doc.append(NoEscape(captioned(table, "Steps the training bridge cannot write", caption, "16cm")))
+    doc.append(NoEscape(captioned(table, caption, "16cm")))
     compile_pdf(doc, ROOT / "outputs" / NAME / "inexpressible")
 
 
