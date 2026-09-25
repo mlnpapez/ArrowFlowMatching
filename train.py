@@ -99,6 +99,7 @@ def main(cfg: DictConfig) -> None:
         monitor=cfg.model.get("monitor", "val_loss"),
         patience=cfg.model.get("patience", 10),
         ckpt_dir=ckpt_dir,
+        mode=cfg.model.get("monitor_mode", "min"),
     )
 
     # Several GPUs train data-parallel, one process per GPU launched by ``srun``.

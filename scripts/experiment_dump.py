@@ -31,7 +31,7 @@ Run from the repository root::
     python -m scripts.experiment_dump                  # one GPU job per model, then the report
     python -m scripts.experiment_dump --after 123      # the same, once job 123 has succeeded
     python -m scripts.experiment_dump --run afm        # one model, inside a job
-    python -m scripts.experiment_dump afm_finetuned    # a fine-tuned run, then the report
+    python -m scripts.experiment_dump afm_finetuned_polar  # a fine-tuned run, then the report
     python -m scripts.experiment_dump --report-only    # the checks
 """
 import json
@@ -48,10 +48,10 @@ from models.base import Score
 from models.recon import rank_mapped, reconstruct
 from scripts.utils import (
     AFTER_FLAG, ANALYSIS_CPU, ANALYSIS_GPU, ANALYSIS_MEM, ANALYSIS_SIZE, BUDGET, DISPLAY_NAMES, FINETUNE_MODELS,
-    FINETUNED, GPU, MAPPED_MODELS, PAPER_PROTOCOL, REPORT_ONLY_FLAG, ROOT, RUN_FLAG, TABLE_MODELS, TABLE_RULE,
-    afm_trace, analysis_subset, autocast, batches, bootstrap, captioned, chain_uncertainty, colored, compile_pdf,
-    document, electro_candidates, load_dump, load_model, load_results, load_truth, places, pmap, random_part,
-    result_record, save_results, submit, top_chain, why_inexpressible,
+    FINETUNE_TAGS, GPU, MAPPED_MODELS, PAPER_PROTOCOL, REPORT_ONLY_FLAG, ROOT, RUN_FLAG, TABLE_MODELS, TABLE_RULE,
+    afm_trace, analysis_subset, autocast, base_model, batches, bootstrap, captioned, chain_uncertainty, colored,
+    compile_pdf, document, electro_candidates, finetuned, load_dump, load_model, load_results, load_truth, places,
+    pmap, random_part, result_record, save_results, submit, top_chain, why_inexpressible,
 )
 
 NAME = "experiment_dump"
@@ -104,8 +104,8 @@ def dump(name: str) -> list[dict]:
     Parameters
     ----------
     name : str
-        Model key, with :data:`scripts.utils.FINETUNED` appended for a fine-tuned
-        run, which is dumped exactly like the model it was fine-tuned from.
+        Model key, or the key of a fine-tuned run (:func:`scripts.utils.finetuned`),
+        which is dumped exactly like the model it was fine-tuned from.
 
     Returns
     -------
@@ -113,7 +113,7 @@ def dump(name: str) -> list[dict]:
         One record per step of the subset, in subset order.
     """
     network, collate, cfg = load_model(name, overrides=PAPER_PROTOCOL)
-    model = name.removesuffix(FINETUNED)
+    model = base_model(name)
     steps = analysis_subset()
     chemist = load_results("experiment_chemist_arrows")["test"]
     size = cfg.model.get("eval_batch_size", cfg.eval_batch_size)
@@ -273,7 +273,7 @@ def main() -> None:
         report(summary)
     else:
         after = args[args.index(AFTER_FLAG) + 1] if AFTER_FLAG in args else ""
-        known = (*TABLE_MODELS, *(m + FINETUNED for m in FINETUNE_MODELS))
+        known = (*TABLE_MODELS, *(finetuned(m, v) for m in FINETUNE_MODELS for v in FINETUNE_TAGS))
         models = [m for m in args if m in known] or list(TABLE_MODELS)
         jobs = [
             submit(f"{NAME}_{m}", ANALYSIS_GPU, ANALYSIS_MEM, f"python -m scripts.{NAME} {RUN_FLAG} {m}\n", gres=GPU,

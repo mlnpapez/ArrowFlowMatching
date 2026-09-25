@@ -991,11 +991,32 @@ class ArrowFlowMatching(MappedCandidates, BaseMechModel):
         torch.Tensor
             Mean cross-entropy over the batch.
         """
+        counts = batch["move_count"]
+        taken = (torch.rand(counts.shape[0], device=counts.device) * (counts + 1)).long().clamp(max=counts)
+        return -self.next_log_prob(batch, taken).mean()
+
+    def next_log_prob(self, batch: dict, taken: torch.Tensor) -> torch.Tensor:
+        """Log-probability of the reference decision after the first ``taken`` moves of each path.
+
+        The first ``taken`` moves of the reference path are applied to the
+        reactant, and the network scores what the path does next: its next move,
+        or the stop class when the path is complete.
+
+        Parameters
+        ----------
+        batch : dict
+            Collated on-device batch with the reference moves.
+        taken : torch.Tensor
+            ``(B,)`` number of moves already applied, at most the path length.
+
+        Returns
+        -------
+        torch.Tensor
+            ``(B,)`` log-probabilities.
+        """
         source = self._source(batch)
         moves, counts = batch["moves"], batch["move_count"]
         b, n, _ = source.shape
-        taken = (torch.rand(b, device=source.device) * (counts + 1)).long().clamp(max=counts)
-
         state = source.clone()
         positions = torch.arange(moves.shape[1], device=source.device)
         scatter_moves(state, moves[..., 0], moves[..., 1], moves[..., 2], positions[None, :] < taken[:, None])
@@ -1005,7 +1026,27 @@ class ArrowFlowMatching(MappedCandidates, BaseMechModel):
         chosen = moves[rows, taken.clamp(max=moves.shape[1] - 1)]
         move_index = (chosen[:, 0] * n + chosen[:, 1]) * n + chosen[:, 2]
         stop_index = torch.full_like(move_index, NUM_MOVES * n * n)
-        return -log_probs[rows, torch.where(taken < counts, move_index, stop_index)].mean()
+        return log_probs[rows, torch.where(taken < counts, move_index, stop_index)]
+
+    @torch.no_grad()
+    def reference_log_prob(self, batch: dict) -> torch.Tensor:
+        """Exact log-probability of each step's reference trajectory, stop included.
+
+        Parameters
+        ----------
+        batch : dict
+            Collated on-device batch with the reference moves.
+
+        Returns
+        -------
+        torch.Tensor
+            ``(B,)`` summed log-probabilities of every decision along the path.
+        """
+        counts = batch["move_count"]
+        return sum(
+            torch.where(k <= counts, self.next_log_prob(batch, counts.clamp(max=k)).float(), 0.0)
+            for k in range(int(counts.max()) + 1)
+        )
 
     @torch.no_grad()
     def _rollout(self, atom_ids, lengths, source, width):

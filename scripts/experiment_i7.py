@@ -6,7 +6,7 @@ arrows on the step, each time in the same chemist arrow form and the same style:
 
 * the arrows of the top-1 trajectory of Arrow Flow Matching;
 * the arrows of the top-1 trajectory of Arrow Flow Matching fine-tuned on the
-  curated PMechDB training steps (``experiment_finetune``);
+  curated PMechDB and RMechDB training steps (``experiment_finetune``);
 * the arrows of ELECTRO's own electron path for its top-1 candidate, where the
   path gives arrows (ELECTRO has no single-electron moves);
 * the arrows the PMechDB or RMechDB curator drew.
@@ -35,8 +35,8 @@ import random
 from pylatex import Document, NoEscape
 
 from scripts.utils import (
-    ANALYSIS_CPU, PAPER_COLORS, PAPER_TIKZ, Scene, apply_arrows, compile_pdf, experiment, load_results,
-    output_dir, save_figure, step_matrices, symmetry_classes, up_to_symmetry,
+    ANALYSIS_CPU, PAPER_COLORS, PAPER_TIKZ, Scene, apply_arrows, compile_pdf, experiment, finetuned,
+    load_results, output_dir, save_figure, step_matrices, symmetry_classes, up_to_symmetry,
 )
 
 NAME = "experiment_i7"
@@ -45,7 +45,7 @@ STEPS = 50
 #: Booklets, one per rater, each with its own order of the panels.
 RATERS = 5
 #: The sources of arrows, as ``(key of experiment_i1's arrows or "curator", name)``.
-SOURCES = (("afm", "Arrow Flow Matching"), ("afm_finetuned", "Arrow Flow Matching fine-tuned"),
+SOURCES = (("afm", "Arrow Flow Matching"), (finetuned("afm", "curated"), "Arrow Flow Matching fine-tuned"),
            ("electro", "ELECTRO"), ("curator", "database curator"))
 #: The sources that are models, whose correctness the design table counts.
 MODELS = tuple(source for source in SOURCES if source[0] != "curator")

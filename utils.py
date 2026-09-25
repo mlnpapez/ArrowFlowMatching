@@ -45,7 +45,7 @@ def set_seed(seed: int) -> None:
     torch.cuda.manual_seed_all(seed)
 
 
-def default_callbacks(monitor: str, patience: int, ckpt_dir: Path) -> list:
+def default_callbacks(monitor: str, patience: int, ckpt_dir: Path, mode: str = "min") -> list:
     """Create standard Lightning callbacks for training.
 
     Parameters
@@ -56,6 +56,8 @@ def default_callbacks(monitor: str, patience: int, ckpt_dir: Path) -> list:
         Early stopping patience (epochs without improvement).
     ckpt_dir : Path
         Directory where checkpoints are saved.
+    mode : str
+        Whether the metric improves downwards ("min", a loss) or upwards ("max", an accuracy).
 
     Returns
     -------
@@ -75,11 +77,11 @@ def default_callbacks(monitor: str, patience: int, ckpt_dir: Path) -> list:
             dirpath=ckpt_dir,
             filename="best",
             monitor=monitor,
-            mode="min",
+            mode=mode,
             save_last=True,
             enable_version_counter=False,
         ),
-        EarlyStopping(monitor=monitor, patience=patience, mode="min"),
+        EarlyStopping(monitor=monitor, patience=patience, mode=mode),
     ]
 
 

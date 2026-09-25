@@ -36,11 +36,13 @@ meaningful), ``generalisation`` and ``generalisation_table`` (the result).
 """
 import os
 import random
+import subprocess
 import sys
 from collections import Counter
 
 import numpy as np
 import scipy.sparse as sparse
+import torch
 from omegaconf import OmegaConf
 from rdkit import Chem, DataStructs
 from rdkit.Chem import rdFingerprintGenerator
@@ -48,6 +50,7 @@ from rdkit.Chem import rdFingerprintGenerator
 from chem import ELEM_LIST, canonical_match_smiles
 from data import read_steps
 from models.afm import SYMMETRIC, decompose
+from models.recon import rank_mapped
 from scripts.experiment_sizes import train_queue
 from scripts.utils import (
     ANALYSIS_CPU, ANALYSIS_GPU, ANALYSIS_MEM, BUDGET, DATA_ROOT, DISPLAY_NAMES, GPU, MEM, PAPER_PROTOCOL, PLACES_NOTE, PLOT,
@@ -78,6 +81,23 @@ SIMILARITY_STEPS = 2000
 FAR = 4
 #: Move counts at or above this are pooled into one bin.
 LONG = 8
+#: Examples per held-out signature the split models are fine-tuned on.
+SHOTS = (1, 10, 100)
+#: One fine-tuning recipe for both models: a low constant rate after a short
+#: warmup, a fixed budget of epochs without early stopping, and the checkpoint
+#: chosen by the loss on the held-out validation steps.
+FEWSHOT = ("++model.lr=1.0e-4", "++model.warmup_steps=100", "++model.min_lr_ratio=1.0", "++model.max_epochs=20",
+           "++model.patience=20", "++model.devices=1", "++model.batch_size=96")
+#: Seen training steps replayed beside the examples, so that fine-tuning does not
+#: forget the seen signatures.
+REPLAY = 20000
+#: The controlled pair, fine-tuned and diagnosed.
+PAIR = ("afm", "flower_discrete")
+#: The flow models whose held-out predictions are diagnosed.
+FLOW = ("afm", "flower_discrete", "flower")
+MASKS_FLAG = "--masks"
+DIAGNOSE_FLAG = "--diagnose"
+FOLLOWUP_FLAG = "--followup"
 #: The training recipe Discrete FlowER takes from Arrow Flow Matching.
 RECIPE = ("devices", "max_epochs", "lr", "warmup_steps", "batch_size")
 AFM_CONFIG = OmegaConf.load(ROOT / "configs" / "model" / "afm.yaml")
@@ -291,6 +311,110 @@ def submit_all() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Follow-up: few-shot adaptation and the diagnosis of the held-out errors
+# ---------------------------------------------------------------------------
+
+#: Queues of the short follow-up jobs: any fast partition with a free GPU.
+FAST_ANY = ("amdgpufast,h200fast", "4:00:00")
+
+
+def shots_path(k: int):
+    """The masks of the fine-tuning set with ``k`` examples per held-out signature."""
+    return output_dir(NAME) / f"shots_{k}.npz"
+
+
+def shot_masks() -> None:
+    """Write the fine-tuning masks for every entry of :data:`SHOTS`.
+
+    Each held-out signature contributes its first ``k`` training steps in a
+    seeded order, so the sets are nested.  The same :data:`REPLAY` seen training
+    steps are added to every set.  The checkpoint is chosen on the validation
+    steps with a held-out signature, the target of the adaptation, which are
+    disjoint from the test split.  Forgetting is read on the seen test part.
+    """
+    sigs = load_results(NAME, "signatures.pkl")["train"]
+    held = load_results(NAME, "split.pkl")["held"]
+    val = ~np.load(SPLIT_PATH)["val"]
+    rng = np.random.default_rng(0)
+    groups: dict[tuple, list[int]] = {}
+    for i in rng.permutation([i for i, s in enumerate(sigs) if s in held]):
+        groups.setdefault(sigs[i], []).append(int(i))
+    replay = rng.choice([i for i, s in enumerate(sigs) if s not in held], REPLAY, replace=False)
+    for k in SHOTS:
+        train = np.zeros(len(sigs), dtype=bool)
+        train[[i for group in groups.values() for i in group[:k]]] = True
+        train[replay] = True
+        np.savez(shots_path(k), train=train, val=val)
+        print(f"{k} shots: {int(train.sum()) - REPLAY} examples of {len(groups)} signatures")
+
+
+def finetune_command(model: str, k: int) -> str:
+    """Fine-tune a split model on ``k`` examples per held-out signature with :data:`FEWSHOT`."""
+    return (f"python train.py model={model} model_name={model}_nano{SUFFIX}_k{k} {' '.join(SIZES[model]['nano'])} "
+            f"+finetune_from=outputs/runs/{model}_nano{SUFFIX}/checkpoints/best.ckpt "
+            f"+data.split={shots_path(k).relative_to(ROOT)} {' '.join(FEWSHOT)}")
+
+
+@torch.no_grad()
+def diagnose(name: str) -> list[dict]:
+    """The mapped top-1 of every held-out step and, for Arrow Flow Matching, the likelihood of the reference.
+
+    Returns
+    -------
+    list of dict
+        Per held-out step, ``top1`` (mapped top-1 product, empty when there is
+        none), ``best`` (log-probability of the most likely sampled trajectory)
+        and ``reference`` (exact log-probability of the reference trajectory,
+        NaN for a model without one).
+    """
+    network, collate, cfg = load_model(name, overrides=PAPER_PROTOCOL)
+    split = load_results(NAME, "split.pkl")
+    steps = split["test"][len(split["parts"]["seen"]):]
+    likelihood = name.startswith("afm")
+    records: list[dict] = [{} for _ in steps]
+    with autocast():
+        for group, batch in batches(steps, collate, cfg.model.get("eval_batch_size", cfg.eval_batch_size)):
+            candidates = network.mapped_candidates(batch, BUDGET)
+            ranked = rank_mapped(candidates, network.aggregate, network.hparams.rank_length_penalty)
+            reference = network.reference_log_prob(batch).cpu().numpy() if likelihood else np.full(len(group), np.nan)
+            for k, i in enumerate(group):
+                records[i] = {"top1": ranked[k][0][0] if ranked[k] else "",
+                              "best": max(score.logp for _, score in candidates[k]), "reference": float(reference[k])}
+            print(f"{name}: {sum(bool(r) for r in records)}/{len(steps)}", flush=True)
+    return records
+
+
+def queued(job: str) -> bool:
+    """Whether a job of this name waits or runs in the queue."""
+    return job in subprocess.run(["squeue", "--me", "-h", "-o", "%j"], capture_output=True, text=True).stdout.split()
+
+
+def submit_followup() -> None:
+    """Submit the diagnosis of the held-out errors, the few-shot fine-tunings and their predictions, and the report.
+
+    Diagnoses already queued or on disk, and masks already on disk, are reused.
+    """
+    diagnoses = [submit(f"{NAME}_diagnose_{name}", FAST_ANY, ANALYSIS_MEM,
+                        f"python -m scripts.{NAME} {DIAGNOSE_FLAG} {name}\n", gres=GPU)
+                 for name in (*(m + SUFFIX for m in FLOW), "afm") if not queued(f"{NAME}_diagnose_{name}")
+                 and not (output_dir(NAME) / f"{name}_diagnosis.pkl").exists()]
+    masks = "" if shots_path(SHOTS[-1]).exists() else submit(
+        f"{NAME}_masks", ANALYSIS_CPU, ANALYSIS_MEM, f"python -m scripts.{NAME} {MASKS_FLAG}\n")
+    predictions = []
+    for model in PAIR:
+        for k in SHOTS:
+            tuned = submit(f"{NAME}_{model}_k{k}_train", FAST_ANY, MEM, finetune_command(model, k) + "\n", gres=GPU,
+                           after=masks)
+            predictions.append(submit(f"{NAME}_{model}_k{k}", FAST_ANY, ANALYSIS_MEM,
+                                      f"python -m scripts.{NAME} {RUN_FLAG} {model}{SUFFIX}_k{k}\n", gres=GPU,
+                                      after=tuned))
+    report = submit(f"{NAME}_report", PLOT, ANALYSIS_MEM, f"python -m scripts.{NAME} {REPORT_ONLY_FLAG}\n",
+                    after=":".join(diagnoses + predictions), kind="afterany")
+    print(f"Submitted the diagnoses ({' '.join(diagnoses)}), the masks ({masks}), the fine-tunings and their "
+          f"predictions ({' '.join(predictions)}) and the report ({report})")
+
+
+# ---------------------------------------------------------------------------
 # Figures and tables
 # ---------------------------------------------------------------------------
 
@@ -416,13 +540,41 @@ def retention(seen: np.ndarray, held: np.ndarray, draws: int = 2000, seed: int =
     return float(held.mean() / seen.mean()), float(np.percentile(ratio, 2.5)), float(np.percentile(ratio, 97.5))
 
 
-def scores(split: dict, name: str) -> dict:
-    """Per-step top-1 hits and validity of one checkpoint, per part of the test split."""
-    records = load_results(NAME, f"{name}.pkl")
+def recorded(split: dict) -> list[set]:
+    """Every canonical product the three splits record for the reactant of each predicted test step, cached.
+
+    A reactant often reacts in several recorded ways, so a candidate that is not
+    the recorded product of its step can still be the product of another
+    recorded step of the same reactant.
+    """
+    path = output_dir(NAME) / "recorded.pkl"
+    if path.exists():
+        return load_results(NAME, "recorded.pkl")
+    wanted = {r for r, _, _ in split["test"]}
+    products: dict[str, set] = {r: set() for r in wanted}
+    for part in SPLITS:
+        for r, p, _ in read_steps(os.path.join(DATA_ROOT, f"{part}.txt")):
+            products.get(r, set()).add(p)
+    unique = sorted({p for ps in products.values() for p in ps})
+    canon = dict(zip(unique, pmap(canonical_match_smiles, unique, 64)))
+    out = [{canon[p] for p in products[r]} for r, _, _ in split["test"]]
+    save_results(NAME, out, "recorded.pkl")
+    return out
+
+
+def scores(split: dict, name: str, experiment: str = NAME) -> dict:
+    """Per-step hits and validity of one checkpoint, per part of the test split, from an experiment's predictions.
+
+    ``top1`` asks for the recorded product of the step and ``branch`` for any
+    product recorded for its reactant.
+    """
+    records = load_results(experiment, f"{name}.pkl")
     top1 = np.array([r["ranked"][:1] == [g] for r, g in zip(records, split["product"])])
+    branch = np.array([bool(r["ranked"]) and r["ranked"][0] in b for r, b in zip(records, recorded(split))])
     valid = np.array([r["valid"] for r in records])
     seen = len(split["parts"]["seen"])
-    return {"top1": {"seen": top1[:seen], "held-out": top1[seen:]}, "valid": {"seen": valid[:seen], "held-out": valid[seen:]}}
+    parted = lambda x: {"seen": x[:seen], "held-out": x[seen:]}
+    return {"top1": parted(top1), "branch": parted(branch), "valid": parted(valid)}
 
 
 def result_report(split: dict) -> None:
@@ -457,7 +609,8 @@ def result_report(split: dict) -> None:
         + r"}, xticklabel style={rotate=25, anchor=north east, font=\scriptsize}, enlarge x limits=0.15]"
         + columns + labels
         + rf"\nextgroupplot[title={{(b) Held-out top-1 against distance to training}}, xlabel={{moves to add or remove}}, "
-          rf"ylabel={{top-1 on the held-out part}}, ymin=0, xtick={{1,...,{FAR}}}, xticklabels={{"
+          rf"ylabel={{top-1 on the held-out part}}, ymin=0, legend columns=2, "
+          rf"legend style={{at={{(0.5,-0.28)}}, anchor=north}}, xtick={{1,...,{FAR}}}, xticklabels={{"
         + ",".join([str(d) for d in distances][:-1] + [rf"$\geq${FAR}"]) + "}]" + lines
         + r"\end{groupplot}\end{tikzpicture}"
     )
@@ -473,24 +626,27 @@ def result_report(split: dict) -> None:
     save_figure(output_dir(NAME) / "generalisation", body, caption, "18cm")
 
     cells = [
-        [bootstrap(full[m]["top1"]["seen"]), bootstrap(full[m]["top1"]["held-out"]),
-         retention(full[m]["top1"]["seen"], full[m]["top1"]["held-out"]),
-         bootstrap(ours[m]["top1"]["seen"]), bootstrap(ours[m]["top1"]["held-out"]), keep[m],
+        [*(stat for run in (full[m], ours[m]) for stat in (
+            bootstrap(run["top1"]["seen"]), bootstrap(run["top1"]["held-out"]),
+            retention(run["top1"]["seen"], run["top1"]["held-out"]), bootstrap(run["branch"]["held-out"]))),
          bootstrap(ours[m]["valid"]["held-out"])]
         for m in models
     ]
     rows = ranked_cells(cells, [True] * len(models))
     table = (
-        r"\begin{tabular}{@{}lccccccc@{}}\toprule & \multicolumn{3}{c}{trained on the full split} & "
-        r"\multicolumn{4}{c}{trained on the move-signature split} \\ \cmidrule(lr){2-4}\cmidrule(l){5-8} "
-        r"model & seen & held-out & retention & seen & held-out & retention & validity, held-out \\ \midrule "
+        r"\begin{tabular}{@{}lccccccccc@{}}\toprule & \multicolumn{4}{c}{trained on the full split} & "
+        r"\multicolumn{5}{c}{trained on the move-signature split} \\ \cmidrule(lr){2-5}\cmidrule(l){6-10} "
+        r"model & seen & held-out & retention & any product & seen & held-out & retention & any product & "
+        r"validity \\ \midrule "
         + " ".join(f"{DISPLAY_NAMES[m]} & " + " & ".join(r) + r" \\" for m, r in zip(models, rows))
         + r" \bottomrule\end{tabular}"
     )
     caption = (
         rf"Top-1 on the {len(split['parts']['seen']):,} seen and the {len(split['parts']['held-out']):,} held-out test "
         r"steps of the move-signature split, for each model trained on the full training split and retrained on the "
-        r"split. The retention is the held-out top-1 as a share of the seen top-1. For the models trained on the "
+        r"split. The retention is the held-out top-1 as a share of the seen top-1. \emph{Any product} is the held-out "
+        r"top-1 when a candidate counts as correct if it is any product the data record for the step's reactant. "
+        r"Validity is taken on the held-out part. For the models trained on the "
         r"full split it measures how hard the held-out steps are when their signatures are seen in training. For "
         r"the retrained models it measures how well a model predicts steps whose combination of moves it has never "
         r"seen. Validity is the share of candidates that parse as molecules. Intervals are 95\% bootstrap "
@@ -499,11 +655,126 @@ def result_report(split: dict) -> None:
     save_figure(output_dir(NAME) / "generalisation_table", table, caption, "20cm")
 
 
+def predicted_signature(pair: tuple[str, str]) -> tuple | None:
+    """The signature of a predicted step, None when there is no candidate or no decomposition."""
+    return signature(pair) if pair[1] else None
+
+
+def contains(first: tuple, second: tuple) -> bool:
+    """Whether the move multiset ``first`` contains the move multiset ``second``."""
+    return not Counter(second) - Counter(first)
+
+
+#: The kinds of held-out error, in table order, with the test that picks each.
+#: A seen signature is compared with the reference signature as a multiset.
+ERRORS = (
+    ("the reactant", lambda p, t, seen, held: p == ()),
+    ("no candidate, or not writable as moves", lambda p, t, seen, held: p is None),
+    ("the right signature on other atoms", lambda p, t, seen, held: p == t),
+    ("a seen signature with every reference move and more", lambda p, t, seen, held: p in seen and contains(p, t)),
+    ("a seen signature with only some reference moves", lambda p, t, seen, held: p in seen and contains(t, p)),
+    ("a seen signature sharing some moves", lambda p, t, seen, held: p in seen and bool(Counter(p) & Counter(t))),
+    ("a seen signature sharing no move", lambda p, t, seen, held: p in seen),
+    ("another held-out signature", lambda p, t, seen, held: p in held),
+    ("a signature absent from training", lambda p, t, seen, held: True),
+)
+
+
+def error_kind(predicted: tuple | None, truth: tuple, seen: set, held: set) -> str:
+    """The first kind of :data:`ERRORS` a wrong prediction falls into."""
+    return next(name for name, test in ERRORS if test(predicted, truth, seen, held))
+
+
+def diagnosis_report(split: dict) -> None:
+    """What the flow models predict when they miss a held-out step, and how likely Arrow Flow Matching finds the reference."""
+    names = [n for n in (*(m + SUFFIX for m in FLOW), "afm") if (output_dir(NAME) / f"{n}_diagnosis.pkl").exists()]
+    if not names:
+        return
+    first = len(split["parts"]["seen"])
+    steps, truth = split["test"][first:], split["signature"]["held-out"]
+    products = split["product"][first:]
+    held = split["held"]
+    seen = {s for s in split["counts"] if s not in held}
+    columns, likelihood = {}, {}
+    for name in names:
+        records = load_results(NAME, f"{name}_diagnosis.pkl")
+        top = pmap(canonical_match_smiles, [r["top1"] for r in records], 64)
+        right = np.array([t == g for t, g in zip(top, products)])
+        other = np.array([t in b for t, b in zip(top, recorded(split)[first:])]) & ~right
+        wrong = np.nonzero(~right)[0]
+        predicted = pmap(predicted_signature, [(steps[i][0], records[i]["top1"]) for i in wrong], 64)
+        kinds = Counter(error_kind(p, truth[i], seen, held) for p, i in zip(predicted, wrong))
+        columns[name] = (right.mean(), {kind: kinds[kind] / len(steps) for kind, _ in ERRORS}, other.mean())
+        gap = np.array([r["reference"] - r["best"] for r in records])
+        likelihood[name] = (gap, right)
+    label = lambda n: DISPLAY_NAMES[max((m for m in MODELS if n.startswith(m)), key=len)] + (
+        "" if n.endswith(SUFFIX) else ", full training split")
+    rows = ["correct top-1 & " + " & ".join(f"{100 * columns[n][0]:.1f}" for n in names) + r" \\",
+            "wrong top-1 that is another product recorded for the reactant & "
+            + " & ".join(f"{100 * columns[n][2]:.1f}" for n in names) + r" \\ \midrule"]
+    rows += [f"{kind} & " + " & ".join(f"{100 * columns[n][1][kind]:.1f}" for n in names) + r" \\"
+             for kind, _ in ERRORS]
+    tuned = [n for n in names if n.startswith("afm")]
+    rows += [r"\midrule \multicolumn{" + str(len(names) + 1) + r"}{@{}l}{Arrow Flow Matching, reference trajectory} \\"]
+    rows += [rf"{text} & " + " & ".join(value(*likelihood[n]) if n in tuned else "" for n in names) + r" \\"
+             for text, value in (
+                 ("median log-likelihood gap, correct steps", lambda g, r: f"{np.median(g[r]):.2f}"),
+                 ("median log-likelihood gap, wrong steps", lambda g, r: f"{np.median(g[~r]):.2f}"),
+                 (r"wrong steps with a gap above $-\log 10$", lambda g, r: f"{100 * np.mean(g[~r] > -np.log(10)):.1f}"),
+                 ("wrong steps with a gap above zero", lambda g, r: f"{100 * np.mean(g[~r] > 0):.1f}"),
+             )]
+    table = (r"\begin{tabular}{@{}l" + "r" * len(names) + r"@{}}\toprule share of held-out steps (\%) & "
+             + " & ".join(rf"\rotatebox{{60}}{{{label(n)}}}" for n in names) + r" \\ \midrule "
+             + " ".join(rows) + r" \bottomrule\end{tabular}")
+    caption = (
+        rf"What the flow models predict on the {len(steps):,} held-out test steps of the move-signature split, by the "
+        r"signature of their top-1 candidate. A wrong top-1 falls into the first kind that fits it. A seen signature "
+        r"occurs in training, and it is compared with the reference signature move by move. "
+        r"The last rows compare, for Arrow Flow Matching, the exact log-likelihood of the reference trajectory with "
+        r"that of the most likely of the ten sampled trajectories. A gap above zero means that the model gives the "
+        r"reference more probability than anything it sampled. The top-1 is drawn anew here, so its accuracy can "
+        r"differ slightly from the main table."
+    )
+    save_figure(output_dir(NAME) / "diagnosis_table", table, caption, "14cm")
+
+
+def fewshot_report(split: dict) -> None:
+    """Held-out and seen top-1 of the controlled pair against the examples per held-out signature."""
+    budget = (0, *SHOTS)
+    run = lambda m, k: m + SUFFIX + (f"_k{k}" if k else "")
+    ready = {m: [k for k in budget if (output_dir(NAME) / f"{run(m, k)}.pkl").exists()] for m in PAIR}
+    stats = {(m, k): {p: bootstrap(scores(split, run(m, k))["top1"][p]) for p in PARTS} for m in PAIR for k in ready[m]}
+    lines = "".join(
+        rf"\addplot[color={color(m)}, mark={mark(m)}, thick{', densely dashed' if p == 'seen' else ''}, error bars/.cd, "
+        rf"y dir=both, y explicit] coordinates {{"
+        + " ".join(f"({budget.index(k)},{stats[m, k][p][0]:.4f}) +- (0,{(stats[m, k][p][2] - stats[m, k][p][1]) / 2:.4f})"
+                   for k in ready[m])
+        + rf"}};\addlegendentry{{{DISPLAY_NAMES[m]}, {p}}}"
+        for m in PAIR for p in PARTS
+    )
+    body = (
+        r"\begin{tikzpicture}\begin{axis}[" + AXIS + r", width=9cm, height=6cm, legend style={at={(0.97,0.03)}, "
+        r"anchor=south east}, xlabel={examples per held-out signature}, ylabel={top-1}, ymin=0, ymax=1, "
+        rf"xtick={{0,...,{len(budget) - 1}}}, xticklabels={{{','.join(map(str, budget))}}}]" + lines
+        + r"\end{axis}\end{tikzpicture}"
+    )
+    caption = (
+        r"Few-shot adaptation to the held-out signatures of the move-signature split. Each model trained on the split "
+        rf"is fine-tuned on $k$ training steps of each held-out signature together with {REPLAY:,} replayed seen steps, "
+        r"with one recipe for both models, and $k = 0$ is the model before fine-tuning. Solid lines give the top-1 on "
+        r"the held-out part and dashed lines on the seen part, with 95\% bootstrap intervals. The checkpoint is chosen "
+        r"by the loss on the validation steps with a held-out signature, which are disjoint from the test steps."
+    )
+    save_figure(output_dir(NAME) / "fewshot", body, caption, "10cm")
+
+
 def report() -> None:
     """Every figure and table from what is on disk."""
     split = load_results(NAME, "split.pkl")
     split_report(split)
     result_report(split)
+    diagnosis_report(split)
+    fewshot_report(split)
 
 
 def main() -> None:
@@ -514,6 +785,12 @@ def main() -> None:
         split_report(split)
     elif args[:1] == [RUN_FLAG]:
         save_results(NAME, predict(args[1]), f"{args[1]}.pkl")
+    elif args[:1] == [DIAGNOSE_FLAG]:
+        save_results(NAME, diagnose(args[1]), f"{args[1]}_diagnosis.pkl")
+    elif args[:1] == [MASKS_FLAG]:
+        shot_masks()
+    elif args[:1] == [FOLLOWUP_FLAG]:
+        submit_followup()
     elif args[:1] == [REPORT_ONLY_FLAG]:
         report()
     else:

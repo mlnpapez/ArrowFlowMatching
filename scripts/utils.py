@@ -413,17 +413,13 @@ DISPLAY_NAMES = {
 
 #: The models whose own process can be read as curly arrows, and how each is read:
 #: Arrow Flow Matching's move sequence, ELECTRO's electron path, and the chain of
-#: states of each FlowER model.  The three flow models fine-tuned on the curated
-#: PMechDB steps (``experiment_finetune``) are read the same way.  Every row of an
-#: interpretability table is one of these.
+#: states of each FlowER model.  Their fine-tuned runs (``experiment_finetune``)
+#: are read the same way (:data:`NATIVE_RUNS`).
 NATIVE_SOURCES = {
-    "afm": "Arrow Flow Matching",
     "electro": "ELECTRO",
-    "flower_discrete": "Discrete FlowER",
     "flower": "Continuous FlowER",
-    "afm_finetuned": "Arrow Flow Matching, fine-tuned",
-    "flower_discrete_finetuned": "Discrete FlowER, fine-tuned",
-    "flower_finetuned": "Continuous FlowER, fine-tuned",
+    "flower_discrete": "Discrete FlowER",
+    "afm": "Arrow Flow Matching",
 }
 
 #: The models of the paper's headline table, in its row order: the six baselines
@@ -895,11 +891,45 @@ def analysis_subset() -> list[tuple[str, str, str]]:
 PAPER_PROTOCOL = ("model.decode=sample", "model.ranking=frequency")
 
 
-#: Suffix of a model key, and of its run directory, for the run fine-tuned on the
-#: curated PMechDB training steps (``scripts.experiment_finetune``).
+#: Suffix of a model key, and of its run directory, for a run fine-tuned on
+#: curated training steps (``scripts.experiment_finetune``), followed by the name
+#: of the step set.
 FINETUNED = "_finetuned"
-#: The models fine-tuned, the three flow models, so that the contrast is fair.
-FINETUNE_MODELS = ("flower", "flower_discrete", "afm")
+#: The step sets fine-tuned on, by name: the curated PMechDB steps alone, and the
+#: curated steps of PMechDB and RMechDB together.
+FINETUNE_TAGS = {"polar": "[PM]", "curated": "[PM,RS,RC]"}
+#: What the table rows call each step set.
+FINETUNE_LABELS = {"polar": "fine-tuned on polar steps", "curated": "fine-tuned on polar and radical steps"}
+#: The models fine-tuned: the four whose own process can be read as arrows.
+FINETUNE_MODELS = ("electro", "flower", "flower_discrete", "afm")
+
+
+def finetuned(model: str, variant: str) -> str:
+    """The key of ``model`` fine-tuned on the step set ``variant`` of :data:`FINETUNE_TAGS`."""
+    return f"{model}{FINETUNED}_{variant}"
+
+
+def base_model(name: str) -> str:
+    """The model key a possibly fine-tuned key starts from."""
+    return name.split(FINETUNED)[0]
+
+
+#: Every native source followed by its fine-tuned runs, the key of each run and
+#: its row label.  Every row of an interpretability table is one of these.
+NATIVE_RUNS = {
+    key: label for model, name in NATIVE_SOURCES.items()
+    for key, label in [(model, name)] + [(finetuned(model, v), f"{name}, {FINETUNE_LABELS[v]}") for v in FINETUNE_TAGS]
+}
+
+
+def table_label(key: str) -> str:
+    """The row label of a run in a table that sets each model's fine-tuned runs under it."""
+    return NATIVE_RUNS[key] if key in NATIVE_SOURCES else r"\quad " + NATIVE_RUNS[key].split(", ", 1)[1]
+
+
+def group_rule(keys: list[str], k: int) -> str:
+    """The rule after row ``k`` of such a table, drawn where the next model begins."""
+    return r" \midrule" if k + 1 < len(keys) and keys[k + 1] in NATIVE_SOURCES else ""
 
 
 def load_model(model: str, size: str = ANALYSIS_SIZE, trained: bool = True, overrides: tuple[str, ...] = ()):
@@ -1092,7 +1122,7 @@ def native_arrows(name: str, records: list[dict], steps: list, index: list[int])
     Parameters
     ----------
     name : str
-        A key of :data:`NATIVE_SOURCES`.
+        A key of :data:`NATIVE_RUNS`.
     records : list of dict
         The model's dump.
     steps : list
@@ -1100,7 +1130,7 @@ def native_arrows(name: str, records: list[dict], steps: list, index: list[int])
     index : list of int
         Steps to read.
     """
-    model = name.removesuffix(FINETUNED)
+    model = base_model(name)
     if model == "afm":
         return [chemist_form(records[i]["trace"][0]["moves"]) if records[i]["ranked"]
                 and not records[i]["trace"][0]["fallback"] else None for i in index]
@@ -1117,11 +1147,11 @@ def native_sources(truth: dict, index: list[int]) -> tuple[dict, dict]:
     Returns
     -------
     arrows, correct : dict
-        Per key of :data:`NATIVE_SOURCES`, one arrow multiset (or None) and one
+        Per key of :data:`NATIVE_RUNS`, one arrow multiset (or None) and one
         boolean per step.
     """
     arrows, correct = {}, {}
-    for name in NATIVE_SOURCES:
+    for name in NATIVE_RUNS:
         records = load_dump(name)
         arrows[name] = native_arrows(name, records, truth["steps"], index)
         correct[name] = [bool(records[i]["ranked"]) and records[i]["ranked"][0] == truth["product"][i] for i in index]

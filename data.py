@@ -17,6 +17,8 @@ from typing import Callable
 
 import hydra
 import numpy as np
+from scipy.sparse import csr_matrix
+from scipy.sparse.csgraph import connected_components
 import lightning.pytorch as pl
 from omegaconf import DictConfig
 from torch.utils.data import DataLoader, Dataset, Sampler
@@ -78,6 +80,32 @@ def load_steps(
         rng = random.Random(seed)
         steps = rng.sample(steps, subsample)
     return steps
+
+
+def held_out_mechanisms(steps: list[tuple[str, str, str]], share: float, seed: int) -> tuple[list, list]:
+    """Split steps into a training and a held-out part along whole mechanisms.
+
+    Consecutive steps of one mechanism share a molecule, the product of one being
+    the reactant of the next, and the branches of one reactant share that
+    reactant, so a held-out step whose neighbours are trained on is nearly seen.
+    Steps linked in either way form one mechanism, and whole mechanisms, in a
+    seeded order, are held out until ``share`` of the steps are.
+
+    Returns
+    -------
+    tuple of list
+        The training steps and the held-out steps.
+    """
+    producer = {product: k for k, (_, product, _) in enumerate(steps)}
+    sibling = {reactant: k for k, (reactant, _, _) in enumerate(steps)}
+    links = [(k, producer[r]) for k, (r, _, _) in enumerate(steps) if r in producer]
+    rows, cols = np.array(links + [(k, sibling[r]) for k, (r, _, _) in enumerate(steps)]).T
+    graph = csr_matrix((np.ones(len(rows)), (rows, cols)), shape=(len(steps), len(steps)))
+    _, label = connected_components(graph, directed=False)
+    order = np.random.default_rng(seed).permutation(label.max() + 1)
+    count = np.searchsorted(np.cumsum(np.bincount(label)[order]), share * len(steps)) + 1
+    held = np.isin(label, order[:count])
+    return [s for s, h in zip(steps, held) if not h], [s for s, h in zip(steps, held) if h]
 
 
 def load_split(
@@ -374,16 +402,15 @@ class MechDataModule(pl.LightningDataModule):
             )
             val_steps = load_steps(os.path.join(root, "val.txt"))
             # Fine-tuning on the training steps of some source tags (``data.tags``,
-            # such as the curated PMechDB steps).  The validation split holds no
-            # tagged steps, so a seeded tenth of the chosen steps is held out to
-            # validate on instead.  The tags enter the cache keys, and a run
-            # without them keeps its old keys.
+            # such as the curated PMechDB and RMechDB steps).  The validation split
+            # holds no tagged steps, so a seeded tenth of the chosen steps, in whole
+            # mechanisms as the test split holds them, is validated on instead.  The
+            # tags enter the cache keys, and a run without them keeps its old keys.
             tags = self.cfg.data.get("tags")
-            tag_key = (tuple(tags),) if tags else ()
+            tag_key = (tuple(tags), "mechanisms") if tags else ()
             if tags:
                 chosen = [s for s in train_steps if s[2] in tags]
-                random.Random(self.cfg.seed).shuffle(chosen)
-                train_steps, val_steps = chosen[len(chosen) // 10:], chosen[: len(chosen) // 10]
+                train_steps, val_steps = held_out_mechanisms(chosen, 0.1, self.cfg.seed)
             # Some models train only on the steps their target representation
             # covers (ELECTRO's paper filters to the LEF subset); validation and
             # test are never filtered.

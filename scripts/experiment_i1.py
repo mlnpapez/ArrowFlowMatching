@@ -4,7 +4,8 @@ Only models whose own process can be read as curly arrows take part
 (:data:`scripts.utils.NATIVE_SOURCES`): Arrow Flow Matching (its move sequence),
 ELECTRO (its electron path), and Discrete and Continuous FlowER (the chain of
 states behind their top-1 candidate, read as arrows where every update
-conserves electrons), and the fine-tuned flow models.  On the chemist-arrow test
+conserves electrons), each also fine-tuned on two sets of curated steps
+(:data:`scripts.utils.NATIVE_RUNS`).  On the chemist-arrow test
 set every model's own arrows for its top-1 candidate are compared with the arrows
 the PMechDB or RMechDB curator drew, after mapping every atom to its symmetry
 class.
@@ -25,10 +26,10 @@ Outputs in ``outputs/experiment_i1``: ``arrow_account``, ``arrow_f1``,
 import numpy as np
 
 from scripts.utils import (
-    ANALYSIS_CPU, BB, CHEMIST_GROUPS, CO, HO, NATIVE_SOURCES, PLACES_NOTE, ROOT, Scene, bootstrap,
+    ANALYSIS_CPU, BB, CHEMIST_GROUPS, CO, HO, NATIVE_RUNS, PLACES_NOTE, ROOT, Scene, bootstrap, group_rule,
     experiment, f1, load_dump, load_results, load_truth, native_sources, paired_difference, prefix_states,
-    ranked_cells, save_drawing, save_figure, stacked_rows, step_matrices, symmetry_classes, trajectory_tikz,
-    up_to_symmetry,
+    ranked_cells, save_drawing, save_figure, stacked_rows, step_matrices, symmetry_classes, table_label,
+    trajectory_tikz, up_to_symmetry,
 )
 
 NAME = "experiment_i1"
@@ -65,7 +66,7 @@ def report(results: dict) -> None:
     drawn, arrows, correct, classes = results["drawn"], results["arrows"], results["correct"], results["classes"]
     groups = [(group, [k for k, s in enumerate(results["steps"]) if s[2] in tags]) for group, tags in CHEMIST_GROUPS]
     cells = []
-    for source in NATIVE_SOURCES:
+    for source in NATIVE_RUNS:
         row = []
         for _, members in groups:
             right = [k for k in members if correct[source][k]]
@@ -74,8 +75,9 @@ def report(results: dict) -> None:
                     (100 * np.mean([exact(arrows[source][k], drawn[k], classes[k]) for k in right]),) if right else "--"]
         cells.append(row)
     shown = ranked_cells(cells, [True] * len(cells), show=lambda s: f"{s[0]:.1f}")
-    rows = " ".join(f"{name} & " + " & ".join(row) + r" \\" + (r" \midrule" if source == "flower" else "")
-                    for (source, name), row in zip(NATIVE_SOURCES.items(), shown))
+    keys = list(NATIVE_RUNS)
+    rows = " ".join(f"{table_label(key)} & " + " & ".join(row) + r" \\" + group_rule(keys, r)
+                    for r, (key, row) in enumerate(zip(keys, shown)))
     header = " & ".join(rf"\multicolumn{{3}}{{c}}{{{group.split(',')[0]} ({len(m)})}}" for group, m in groups)
     columns = (r"\shortstack{arrow\\account} & \shortstack{chemist's\\arrows} & "
                r"\shortstack{chemist's arrows,\\correct product}")
@@ -86,7 +88,8 @@ def report(results: dict) -> None:
     caption = (
         rf"Each model's own mechanism read as curly arrows, on {len(drawn)} test steps whose arrows chemists drew "
         r"in PMechDB (polar) and RMechDB (radical): the moves of Arrow Flow Matching, the electron path of "
-        r"ELECTRO and the chain of states of the FlowER models. \emph{Arrow account}: the share of steps on "
+        r"ELECTRO and the chain of states of the FlowER models, each as trained and fine-tuned on curated "
+        r"training steps, either the polar steps alone or the polar and radical steps. \emph{Arrow account}: the share of steps on "
         r"which the mechanism gives arrows at all, that is, every one of its steps conserves electrons. "
         r"\emph{Chemist's arrows}: the share on which these arrows equal the chemist's, over all steps and over "
         r"the steps whose predicted product is correct. Values in \%." + PLACES_NOTE
@@ -97,14 +100,15 @@ def report(results: dict) -> None:
     for group, members in groups:
         base = [arrow_f1(arrows[PAIRED_AGAINST][k], drawn[k], classes[k]) for k in members]
         grid = []
-        for source in NATIVE_SOURCES:
+        for source in NATIVE_RUNS:
             mine = [arrow_f1(arrows[source][k], drawn[k], classes[k]) for k in members]
             both = [n for n, k in enumerate(members) if not correct[source][k] and not correct[PAIRED_AGAINST][k]]
             grid.append([bootstrap(mine), paired_difference(mine, base), str(len(both)),
                          paired_difference([mine[n] for n in both], [base[n] for n in both]) if len(both) >= 5 else "--"])
         paired.append(rf"\midrule\multicolumn{{5}}{{@{{}}l}}{{\emph{{{group}}} ({len(members)} steps)}} \\ \midrule "
                       + " ".join(f"{name} & " + " & ".join(row) + r" \\"
-                                 for name, row in zip(NATIVE_SOURCES.values(), ranked_cells(grid, [True] * len(grid)))))
+                                 for name, row in zip(map(table_label, NATIVE_RUNS),
+                                                      ranked_cells(grid, [True] * len(grid)))))
     table = (
         r"\begin{tabular}{@{}lrrrr@{}}\toprule & \multicolumn{2}{c}{all steps} & \multicolumn{2}{c}{both wrong} \\"
         r"\cmidrule(lr){2-3}\cmidrule(lr){4-5} model & arrow F1 & difference & steps & difference \\ "
