@@ -20,19 +20,39 @@ Matching beside the curator's arrows, a polar step with a bond shift and a
 radical step drawn with half-arrows, one row each; its TikZ source is written
 separately for the paper, which sets it with its own caption.
 
-Outputs in ``outputs/experiment_i1``: ``arrow_account``, ``arrow_f1``,
-``chemist_trajectories`` and ``chemist_trajectories.tikz``.
-"""
-import numpy as np
+The two models that score arrows, Arrow Flow Matching and ELECTRO, are also
+asked where the chemist's mechanism stands among the mechanisms they consider:
+each samples :data:`SAMPLES` mechanisms per step, and a table gives how often the
+chemist's arrows are the best-scored one, drawn lower, or never drawn.  Arrow
+Flow Matching also scores the chemist's route decision by decision, and a figure
+draws the probability of each chemist decision and of stopping early along it.
 
+Outputs in ``outputs/experiment_i1``: ``arrow_account``, ``arrow_f1``, ``route_rank``,
+``route_probability``, ``chemist_trajectories`` and ``chemist_trajectories.tikz``.
+"""
+import math
+from collections import Counter
+
+import numpy as np
+import torch
+
+from chem import apply_changes, electro_path_to_changes
+from models.afm import COLLIGATION, HOMOLYSIS, NUM_MOVES, _order, scatter_moves
 from scripts.utils import (
-    ANALYSIS_CPU, BB, CHEMIST_GROUPS, CO, HO, NATIVE_RUNS, PLACES_NOTE, ROOT, Scene, bootstrap, group_rule,
-    experiment, f1, load_dump, load_results, load_truth, native_sources, paired_difference, prefix_states,
-    ranked_cells, save_drawing, save_figure, stacked_rows, step_matrices, symmetry_classes, table_label,
-    trajectory_tikz, up_to_symmetry,
+    ANALYSIS_GPU, BB, CHEMIST_GROUPS, CO, DEVICE, FINETUNE_STYLES, GPU, HO, NATIVE_RUNS, PAPER_PROTOCOL, PLACES_NOTE,
+    ROOT, Scene, afm_trace, autocast, base_model, batches, bootstrap, chemist_form, expand, experiment, f1,
+    finetuned, group_rule, load_dump, load_model, load_results, load_truth, native_sources, paired_difference,
+    path_arrows, prefix_states, ranked_cells, save_drawing, save_figure, stacked_rows, step_matrices,
+    symmetry_classes, table_label, trajectory_tikz, up_to_symmetry,
 )
 
 NAME = "experiment_i1"
+#: Mechanisms each model samples per step for the rank of the chemist's route.
+SAMPLES = 100
+#: The runs that score arrows: Arrow Flow Matching and ELECTRO, as trained and fine-tuned.
+ROUTE_RUNS = [key for key in NATIVE_RUNS if base_model(key) in ("afm", "electro")]
+#: Positions of the chemist's route the probability figure draws.
+ROUTE_POSITIONS = 3
 #: The row every paired difference is taken against.
 PAIRED_AGAINST = "afm"
 
@@ -47,16 +67,121 @@ def arrow_f1(predicted, drawn, classes) -> float:
     return 0.0 if predicted is None else f1(up_to_symmetry(predicted, classes), up_to_symmetry(drawn, classes))
 
 
+def hashable(arrows: Counter, classes: np.ndarray) -> tuple:
+    """An arrow multiset up to symmetry, as a key that distinct mechanisms can be grouped by."""
+    return tuple(sorted(up_to_symmetry(arrows, classes).items()))
+
+
+def best_scores(mechanisms: list[tuple[Counter | None, float]], classes: np.ndarray) -> dict:
+    """The distinct mechanisms among sampled ones, each with the best score it was drawn with."""
+    out = {}
+    for arrows, score in mechanisms:
+        key = hashable(arrows, classes) if arrows is not None else None
+        out[key] = max(out.get(key, -math.inf), score)
+    out.pop(None, None)
+    return out
+
+
+def head_probabilities(network, batch: dict, taken: torch.Tensor) -> tuple[np.ndarray, np.ndarray]:
+    """The move head after the first ``taken`` moves of each route: move and stop probabilities.
+
+    Returns
+    -------
+    moves : np.ndarray
+        ``(B, NUM_MOVES, N, N)`` probability of every move.
+    stop : np.ndarray
+        ``(B,)`` probability of the stop class.
+    """
+    source = network._source(batch)
+    moves = batch["moves"]
+    b, n, _ = source.shape
+    state = source.clone()
+    positions = torch.arange(moves.shape[1], device=DEVICE)
+    scatter_moves(state, moves[..., 0], moves[..., 1], moves[..., 2], positions[None, :] < taken[:, None])
+    log_probs = network._score(batch["atom_ids"], batch["lengths"], state, source, taken.float())
+    probs = log_probs.float().exp().cpu().numpy()
+    return probs[:, :-1].reshape(b, NUM_MOVES, n, n), probs[:, -1]
+
+
+def equivalent(head: np.ndarray, move: tuple, classes: np.ndarray) -> float:
+    """The probability of a move summed over the moves symmetric atoms make equal to it."""
+    kind, i, j = move
+    rows, cols = classes == classes[i], classes == classes[j]
+    pairs = np.outer(rows, cols) | (np.outer(cols, rows) if kind in (HOMOLYSIS, COLLIGATION) else False)
+    return float(head[kind, : len(classes), : len(classes)][pairs].sum())
+
+
+@torch.no_grad()
+def afm_routes(key: str, steps: list, drawn: list[Counter], classes: list[np.ndarray]) -> list[dict]:
+    """Arrow Flow Matching's probabilities along the chemist's route, and the mechanisms it samples.
+
+    The chemist's arrows are expanded into moves and put in the greedy admissible
+    order of the training bridge.  The network then scores every decision of this
+    route, teacher-forced: the probability of each chemist move at the state it is
+    taken from, of the final stop, and of stopping early at every intermediate
+    state.  :data:`SAMPLES` trajectories drawn by the model's own sampler give the
+    distinct mechanisms it considers, each with its best trajectory score.
+    """
+    network, collate, _ = load_model(key, overrides=PAPER_PROTOCOL)
+    # Many small batches of varying size: the uncompiled encoder avoids a
+    # recompilation per shape and runs the same on a GPU or on a CPU node.
+    network.encoder = network.encoder._orig_mod
+    out = [{} for _ in steps]
+    with autocast():
+        for group, batch in batches(steps, collate, 8):
+            ordered = [_order(step_matrices(*steps[i][:2])[1], list(expand(drawn[i]).elements())) for i in group]
+            routes = [r or [] for r in ordered]
+            counts = torch.as_tensor([len(r) for r in routes], device=DEVICE)
+            padded = np.zeros((len(routes), max(1, int(counts.max())), 3), dtype=np.int64)
+            for row, r in enumerate(routes):
+                padded[row, : len(r)] = r
+            batch["moves"] = torch.as_tensor(padded, device=DEVICE)
+            heads = [head_probabilities(network, batch, counts.clamp(max=k)) for k in range(int(counts.max()) + 1)]
+            traces = afm_trace(network, batch, SAMPLES)
+            for j, (i, r) in enumerate(zip(group, routes)):
+                moves = [equivalent(heads[k][0][j], r[k], classes[i]) for k in range(len(r))]
+                out[i] = {"ordered": ordered[j] is not None, "moves": len(r),
+                          "decision": moves + [float(heads[len(r)][1][j])],
+                          "stop": [float(heads[k][1][j]) for k in range(1, len(r))],
+                          "mechanisms": best_scores([(chemist_form(t["moves"]), t["score"]) for t in traces[j]],
+                                                    classes[i])}
+    return out
+
+
+@torch.no_grad()
+def electro_routes(key: str, steps: list, classes: list[np.ndarray]) -> list[dict]:
+    """The mechanisms ELECTRO samples, each electron path read as arrows, with its best score."""
+    network, collate, _ = load_model(key, overrides=PAPER_PROTOCOL)
+    out = [{} for _ in steps]
+    for group, batch in batches(steps, collate, 8):
+        node = network._node_mask(batch["lengths"], batch["atom_index"].size(1))
+        for j, (i, paths) in enumerate(zip(group, network.search_paths(batch, SAMPLES, node))):
+            rbe = batch["reactant_be"][j]
+            read = [(path_arrows(p, rbe, apply_changes(rbe, electro_path_to_changes(p, rbe))), s) for p, s in paths]
+            out[i] = {"mechanisms": best_scores(read, classes[i])}
+    return out
+
+
+def rank(record: dict, drawn: Counter, classes: np.ndarray) -> float:
+    """Where the chemist's route ranks among the distinct mechanisms sampled; infinity when never drawn."""
+    mechanisms, own = record["mechanisms"], hashable(drawn, classes)
+    return 1 + sum(score > mechanisms[own] for score in mechanisms.values()) if own in mechanisms else math.inf
+
+
 def compute() -> dict:
-    """Every native source's arrows on the chemist-arrow test steps, and the curator's."""
+    """Every native source's arrows on the chemist-arrow test steps, the curator's, and the route scores."""
     truth = load_truth()
     chemist = load_results("experiment_chemist_arrows")["arrows"]
     steps = truth["steps"]
     index = [i for i, (r, p, _) in enumerate(steps) if (r, p) in chemist]
     arrows, correct = native_sources(truth, index)
     afm = load_dump("afm")
-    return {"steps": [steps[i] for i in index], "drawn": [chemist[steps[i][:2]] for i in index], "arrows": arrows,
-            "correct": correct, "classes": [symmetry_classes(steps[i][0]) for i in index],
+    chosen, drawn = [steps[i] for i in index], [chemist[steps[i][:2]] for i in index]
+    classes = [symmetry_classes(steps[i][0]) for i in index]
+    routes = {key: afm_routes(key, chosen, drawn, classes) if base_model(key) == "afm"
+              else electro_routes(key, chosen, classes) for key in ROUTE_RUNS}
+    return {"steps": chosen, "drawn": drawn, "arrows": arrows, "correct": correct, "classes": classes,
+            "routes": routes,
             "afm_moves": [[] if not afm[i]["ranked"] or afm[i]["trace"][0]["fallback"] else afm[i]["trace"][0]["moves"]
                           for i in index]}
 
@@ -121,7 +246,83 @@ def report(results: dict) -> None:
         r"paired-bootstrap intervals." + PLACES_NOTE
     )
     save_figure(ROOT / "outputs" / NAME / "arrow_f1", table, caption, "14cm")
+    route_report(results, groups)
     draw_examples(results)
+
+
+def route_report(results: dict, groups: list) -> None:
+    """The rank of the chemist's route among sampled mechanisms, and the probabilities along it."""
+    drawn, classes, routes = results["drawn"], results["classes"], results["routes"]
+    keys = list(routes)
+    cells = []
+    for key in keys:
+        row = []
+        for _, members in groups:
+            ranks = np.array([rank(routes[key][k], drawn[k], classes[k]) for k in members])
+            row += [(100 * np.mean(ranks == 1),), f"{100 * np.mean((ranks > 1) & np.isfinite(ranks)):.1f}",
+                    f"{100 * np.mean(np.isinf(ranks)):.1f}"]
+        cells.append(row)
+    # Only the first column of each group is coloured, the share of steps the chemist's route wins.
+    shown = ranked_cells(cells, [True] * len(cells), show=lambda s: f"{s[0]:.1f}")
+    rows = " ".join(f"{table_label(key)} & " + " & ".join(row) + r" \\" + group_rule(keys, r)
+                    for r, (key, row) in enumerate(zip(keys, shown)))
+    header = " & ".join(rf"\multicolumn{{3}}{{c}}{{{group.split(',')[0]} ({len(m)})}}" for group, m in groups)
+    columns = r"first & lower & never drawn"
+    table = (
+        r"\begin{tabular}{@{}lrrrrrr@{}}\toprule & " + header + r" \\ \cmidrule(lr){2-4}\cmidrule(lr){5-7}"
+        rf"model & {columns} & {columns} \\ \midrule " + rows + r"\bottomrule\end{tabular}"
+    )
+    caption = (
+        rf"Where the chemist's mechanism ranks among the mechanisms a model considers. Each model draws {SAMPLES} "
+        r"mechanisms with its own sampler on every chemist-arrow test step, and equal arrow sets, up to "
+        r"symmetry, are merged, each with the best score it was drawn with. \emph{First}: the chemist's arrows "
+        r"are the best-scored mechanism. \emph{Lower}: they are drawn, below another mechanism. \emph{Never "
+        r"drawn}: no sample gives them. Only Arrow Flow Matching and ELECTRO score arrows, so only they take "
+        r"part. Values in \%. The first three places of the first column of each group are coloured as in the "
+        r"paper's table."
+    )
+    save_figure(ROOT / "outputs" / NAME / "route_rank", table, caption, "16cm")
+    route_probability(results, groups)
+
+
+def route_probability(results: dict, groups: list) -> None:
+    """Probability of each decision along the chemist's route, and of stopping before it ends."""
+    routes = results["routes"]
+    runs = [key for key in routes if base_model(key) == "afm"]
+    styles = {"afm": ("ink", "*")} | {finetuned("afm", v): style for v, style in FINETUNE_STYLES.items()}
+    panels = ""
+    for g, (group, members) in enumerate(groups):
+        kept = [k for k in members if routes["afm"][k]["ordered"]]
+        longest = min(ROUTE_POSITIONS, max(routes["afm"][k]["moves"] for k in kept))
+        for quantity, (label, values) in enumerate((
+                ("probability of the chemist's decision", lambda r, p: r["decision"][p] if p < len(r["decision"]) else None),
+                ("probability of stopping early", lambda r, p: r["stop"][p] if p < len(r["stop"]) else None))):
+            lines = ""
+            for key in runs:
+                color, mark = styles[key]
+                points = [(p + 1, [v for k in kept for v in [values(routes[key][k], p)] if v is not None])
+                          for p in range(longest + 1 - quantity)]
+                lines += (rf"\addplot[color={color}, mark={mark}, thick] coordinates {{"
+                          + " ".join(f"({x},{np.mean(v):.4f})" for x, v in points if v) + "};"
+                          + (rf"\addlegendentry{{{table_label(key).removeprefix(chr(92) + 'quad ')}}}"
+                             if g == quantity == 0 else ""))
+            panels += (rf"\nextgroupplot[title={{{group.split(',')[0]}}}, ylabel={{{label}}}, "
+                       rf"xlabel={{{'decision' if quantity == 0 else 'moves taken'}}}]" + lines)
+    body = (
+        r"\begin{tikzpicture}\begin{groupplot}[group style={group size=2 by 2, horizontal sep=56pt, vertical sep=54pt, "
+        r"columns=2}, width=7cm, height=5cm, ymin=0, ymax=1.02, xtick distance=1, label style={font=\small}, "
+        r"tick label style={font=\scriptsize}, title style={font=\small}, grid=major, grid style={dashed,opacity=0.3}, "
+        r"legend style={font=\scriptsize, draw=none, legend columns=3, at={(1.1,1.25)}, anchor=south}]" + panels
+        + r"\end{groupplot}\end{tikzpicture}"
+    )
+    caption = (
+        r"Arrow Flow Matching along the chemist's route, teacher-forced. The chemist's arrows are expanded into "
+        r"moves in the greedy admissible order of the training bridge, and the network scores every decision "
+        r"of this route. Top: the mean probability of the chemist's decision at each position, the last "
+        r"decision of a route being its stop. Bottom: the mean probability of stopping after each move of a "
+        r"route that has not ended, a premature stop. One line per run, as trained and fine-tuned."
+    )
+    save_figure(ROOT / "outputs" / NAME / "route_probability", body, caption, "15cm")
 
 
 def examples(results: dict) -> list[int]:
@@ -178,4 +379,4 @@ def draw_examples(results: dict) -> None:
 
 
 if __name__ == "__main__":
-    experiment(NAME, compute, report, ANALYSIS_CPU)
+    experiment(NAME, compute, report, ANALYSIS_GPU, GPU)

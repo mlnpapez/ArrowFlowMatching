@@ -406,11 +406,18 @@ class MechDataModule(pl.LightningDataModule):
             # holds no tagged steps, so a seeded tenth of the chosen steps, in whole
             # mechanisms as the test split holds them, is validated on instead.  The
             # tags enter the cache keys, and a run without them keeps its old keys.
+            # ``data.replay`` mixes that many seeded untagged training steps into
+            # the fine-tuning steps, so that the model keeps seeing its original
+            # task; they enter the training cache key.
             tags = self.cfg.data.get("tags")
             tag_key = (tuple(tags), "mechanisms") if tags else ()
+            replay = self.cfg.data.get("replay", 0)
+            replay_key = (("replay", replay),) if replay else ()
             if tags:
                 chosen = [s for s in train_steps if s[2] in tags]
+                others = [s for s in train_steps if s[2] not in tags]
                 train_steps, val_steps = held_out_mechanisms(chosen, 0.1, self.cfg.seed)
+                train_steps += random.Random(self.cfg.seed).sample(others, replay)
             # Some models train only on the steps their target representation
             # covers (ELECTRO's paper filters to the LEF subset); validation and
             # test are never filtered.
@@ -427,7 +434,7 @@ class MechDataModule(pl.LightningDataModule):
             split = self.cfg.data.get("split")
             masks = np.load(split) if split else {"train": None, "val": None}
             self.train_ds = self._featurized(
-                "train", train_steps, (limit, subsample, cache_seed, *tag_key), trainable, masks["train"]
+                "train", train_steps, (limit, subsample, cache_seed, *tag_key, *replay_key), trainable, masks["train"]
             )
             self.val_ds = self._featurized("val", val_steps, tag_key, keep=masks["val"])
         if stage == "test":

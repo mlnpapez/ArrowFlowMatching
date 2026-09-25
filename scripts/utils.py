@@ -45,6 +45,7 @@ from rdkit.Chem import rdDepictor
 from torch.utils.data import DataLoader
 
 import models  # noqa: F401  registers all model classes
+from utils import _flags, composition
 from chem import (
     ELEM_LIST, atom_types_and_be, canonical_match_smiles, extract_changes, mol_from_mapped_smiles,
     electro_path_to_changes, product_mapped_smiles_from_be, round_be_matrix,
@@ -422,18 +423,19 @@ NATIVE_SOURCES = {
     "afm": "Arrow Flow Matching",
 }
 
-#: The models of the paper's headline table, in its row order: the six baselines
-#: first, then the three flow models, which is the grouping the table rules off.
+#: The models of the paper's headline table, in its row order: five baselines
+#: first, then ELECTRO and the three flow models, the models whose process can be
+#: read as curly arrows, which is the grouping the table rules off.
 #: ``reactron_faithful`` is in the sweep but not in the table -- it is the
 #: published Reactron at its published width, kept as a reference point for the
 #: retuned ``reactron`` rather than as a competitor at the equal budget.
 TABLE_MODELS = (
-    "molecular_transformer", "graph2smiles", "mecht5", "mechllama", "electro",
-    "reactron", "flower", "flower_discrete", "afm",
+    "molecular_transformer", "graph2smiles", "mecht5", "mechllama", "reactron",
+    "electro", "flower", "flower_discrete", "afm",
 )
 #: Index the table draws its horizontal rule before, separating the baselines from
-#: the flow models.
-TABLE_RULE = TABLE_MODELS.index("flower")
+#: the models whose process can be read as curly arrows.
+TABLE_RULE = TABLE_MODELS.index("electro")
 #: The models whose candidates keep the reactant's atom map, so that their
 #: products can be compared with the reactant atom by atom.  The Molecular
 #: Transformer and Graph2SMILES emit map-free SMILES and are left out.
@@ -893,19 +895,29 @@ PAPER_PROTOCOL = ("model.decode=sample", "model.ranking=frequency")
 
 #: Suffix of a model key, and of its run directory, for a run fine-tuned on
 #: curated training steps (``scripts.experiment_finetune``), followed by the name
-#: of the step set.
+#: of the run.
 FINETUNED = "_finetuned"
-#: The step sets fine-tuned on, by name: the curated PMechDB steps alone, and the
-#: curated steps of PMechDB and RMechDB together.
-FINETUNE_TAGS = {"polar": "[PM]", "curated": "[PM,RS,RC]"}
-#: What the table rows call each step set.
-FINETUNE_LABELS = {"polar": "fine-tuned on polar steps", "curated": "fine-tuned on polar and radical steps"}
+#: Untagged training steps replayed with the curated steps of a replay run, so that
+#: the model keeps seeing its original task while it is fine-tuned.
+REPLAY = 20000
+#: The fine-tuning runs, by name: the source tags fine-tuned on, the curated
+#: PMechDB steps alone or the curated steps of PMechDB and RMechDB together, and
+#: how many untagged training steps are replayed with them.
+FINETUNE_SETS = {"polar": ("[PM]", 0), "polar_replay": ("[PM]", REPLAY),
+                 "curated": ("[PM,RS,RC]", 0), "curated_replay": ("[PM,RS,RC]", REPLAY)}
+#: What the table rows call each fine-tuning run.
+FINETUNE_LABELS = {"polar": "fine-tuned on polar steps", "polar_replay": "fine-tuned on polar steps, with replay",
+                   "curated": "fine-tuned on polar and radical steps",
+                   "curated_replay": "fine-tuned on polar and radical steps, with replay"}
+#: How figures draw each fine-tuning run: its colour and its mark, open for a replay run.
+FINETUNE_STYLES = {"polar": ("elec", "square*"), "polar_replay": ("elec", "square"), "curated": ("okc", "*"),
+                   "curated_replay": ("okc", "o")}
 #: The models fine-tuned: the four whose own process can be read as arrows.
 FINETUNE_MODELS = ("electro", "flower", "flower_discrete", "afm")
 
 
 def finetuned(model: str, variant: str) -> str:
-    """The key of ``model`` fine-tuned on the step set ``variant`` of :data:`FINETUNE_TAGS`."""
+    """The key of ``model`` fine-tuned as the run ``variant`` of :data:`FINETUNE_SETS`."""
     return f"{model}{FINETUNED}_{variant}"
 
 
@@ -918,7 +930,7 @@ def base_model(name: str) -> str:
 #: its row label.  Every row of an interpretability table is one of these.
 NATIVE_RUNS = {
     key: label for model, name in NATIVE_SOURCES.items()
-    for key, label in [(model, name)] + [(finetuned(model, v), f"{name}, {FINETUNE_LABELS[v]}") for v in FINETUNE_TAGS]
+    for key, label in [(model, name)] + [(finetuned(model, v), f"{name}, {FINETUNE_LABELS[v]}") for v in FINETUNE_SETS]
 }
 
 
@@ -1003,25 +1015,32 @@ def batches(steps: list, collate, size: int):
         yield group, {k: v.to(DEVICE) if torch.is_tensor(v) else v for k, v in batch.items()}
 
 
-def result_record(result) -> dict:
+def result_record(result, reactant: str) -> dict:
     """The prediction record of one step from a model's ranked map-free result.
 
     Parameters
     ----------
     result : models.base.StepResult
         What :meth:`predict` returns for the step.
+    reactant : str
+        The step's reactant, against which the candidates are checked.
 
     Returns
     -------
     dict
         ``ranked`` (canonical products, best first), ``mapped`` (None, as the
-        products carry no atom map), ``scores`` and ``valid`` (the fraction of
-        candidates that parse as molecules).
+        products carry no atom map), ``scores``, ``valid`` (the fraction of
+        candidates that parse as molecules) and ``conserved`` (the fractions
+        that keep the reactant's valence electrons, heavy atoms and protons, as
+        :func:`utils.compute_metrics` counts them).
     """
+    source = composition(reactant)
+    flags = np.array([_flags(source, composition(a) if a else None) for a in result.attempts], dtype=float)
     return {
         "ranked": [s for s, _ in result.ranked], "mapped": None,
         "scores": [float(v) for _, v in result.ranked],
-        "valid": float(np.mean([bool(a) for a in result.attempts])),
+        "valid": float(flags[:, 0].mean()),
+        "conserved": tuple(float(v) for v in flags[:, 1:].mean(0)),
     }
 
 

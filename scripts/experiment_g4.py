@@ -22,6 +22,7 @@ Run from the repository root::
     python -m scripts.experiment_g4                  # masks, four trainings, predictions, report
     python -m scripts.experiment_g4 --masks          # the training masks (inside a job)
     python -m scripts.experiment_g4 --run afm_g4_1   # one checkpoint predicts both parts (inside a job)
+    python -m scripts.experiment_g4 --repredict      # rerun the predictions of the trained checkpoints
     python -m scripts.experiment_g4 --report-only    # the figure and the table
 
 Outputs in ``outputs/experiment_g4``: ``data_efficiency`` and ``data_efficiency_table``.
@@ -30,7 +31,9 @@ import sys
 
 import numpy as np
 
-from scripts.experiment_g8 import AFM_CONFIG, FAST_ANY, MASKS_FLAG, PAIR, PARTS, RECIPE, predict, scores
+from scripts.experiment_g8 import (
+    AFM_CONFIG, FAST_ANY, MASKS_FLAG, PAIR, PARTS, RECIPE, REPREDICT_FLAG, predict, scores, submit_predictions,
+)
 from scripts.utils import (
     ANALYSIS_CPU, ANALYSIS_MEM, DISPLAY_NAMES, GPU, MEM, PLACES_NOTE, PLOT, REPORT_ONLY_FLAG, ROOT, RUN_FLAG, SIZES,
     bootstrap, color, load_results, mark, output_dir, ranked_cells, save_figure, save_results, submit,
@@ -102,7 +105,9 @@ def report() -> None:
     for m in PAIR:
         for p in ready[m]:
             s = scores(split, name(m, p), EXPERIMENT_G8 if p == 100 else NAME)
-            stats[m, p] = {"top1": {q: bootstrap(s["top1"][q]) for q in PARTS}, "valid": bootstrap(s["valid"]["seen"])}
+            stats[m, p] = {"top1": {q: bootstrap(s["top1"][q]) for q in PARTS}, "valid": bootstrap(s["valid"]["seen"]),
+                           "conserved": bootstrap(s["conserved"]["seen"]),
+                           "unique": bootstrap(s["top1"]["held-out"][s["unique"]["held-out"]])}
     lines = "".join(
         rf"\addplot[color={color(m)}, mark={mark(m)}, thick{', densely dashed' if q == 'held-out' else ''}] "
         rf"coordinates {{" + " ".join(f"({p},{stats[m, p]['top1'][q][0]:.4f})" for p in ready[m])
@@ -125,16 +130,21 @@ def report() -> None:
     )
     save_figure(output_dir(NAME) / "data_efficiency", body, caption, "10cm")
     keys = [(m, p) for p in shares for m in PAIR if p in ready[m]]
-    cells = [[stats[k]["top1"]["seen"], stats[k]["top1"]["held-out"], stats[k]["valid"]] for k in keys]
+    cells = [[stats[k]["top1"]["seen"], stats[k]["top1"]["held-out"], stats[k]["unique"], stats[k]["valid"],
+              stats[k]["conserved"]] for k in keys]
     rows = ranked_cells(cells, [True] * len(keys))
     table = (
-        r"\begin{tabular}{@{}lrccc@{}}\toprule model & data (\%) & top-1, seen & top-1, held-out & validity, seen "
+        r"\begin{tabular}{@{}lrccccc@{}}\toprule model & data (\%) & top-1, seen & top-1, held-out & "
+        r"top-1, held-out, one product & validity, seen & conservation, seen "
         r"\\ \midrule " + " ".join(f"{DISPLAY_NAMES[m]} & {p} & " + " & ".join(r) + r" \\"
                                    for (m, p), r in zip(keys, rows)) + r" \bottomrule\end{tabular}"
     )
     caption = (
         r"Top-1 and validity of the controlled pair against the share of the training split, with 95\% bootstrap "
-        r"intervals over steps. Validity is the share of candidates that parse as molecules." + PLACES_NOTE
+        r"intervals over steps. \emph{One product} keeps the held-out steps whose reactant has one recorded product, "
+        r"where no choice between recorded reactions is involved. Validity is the share of candidates that parse as "
+        r"molecules, and conservation the mean share that keeps the reactant's valence electrons, heavy atoms and "
+        r"protons." + PLACES_NOTE
     )
     save_figure(output_dir(NAME) / "data_efficiency_table", table, caption, "12cm")
 
@@ -147,6 +157,8 @@ def main() -> None:
         save_results(NAME, predict(args[1]), f"{args[1]}.pkl")
     elif args[:1] == [REPORT_ONLY_FLAG]:
         report()
+    elif args[:1] == [REPREDICT_FLAG]:
+        submit_predictions(NAME, [run(m, p) for m in PAIR for p in PERCENT])
     else:
         submit_all()
 

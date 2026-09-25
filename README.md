@@ -33,7 +33,7 @@ configs/                   Hydra configs. model/common.yaml holds the shared opt
 scripts/utils.py           Cluster settings, the width ladder, model styles, LaTeX helpers, and everything the experiments share.
 scripts/experiment_table.py  The repeated-runs study behind the headline table, and the table.
 scripts/experiment_sizes.py  The five-width sweep of every model, and its figures.
-scripts/experiment_*.py    One analysis experiment each (dump, chemist arrows, fine-tuning, I1 to I7, G8), see below.
+scripts/experiment_*.py    One analysis experiment each (dump, chemist arrows, fine-tuning, I1 to I7, G4, G8), see below.
 environment.yml            The pinned software environment, named basic.
 ```
 
@@ -244,7 +244,11 @@ The split is a pair of masks, `outputs/experiment_g8/split.npz`, that `train.py`
 | `outputs/experiment_g8/split_figure.pdf` | Signatures per frequency decade, moves per step, distance of the held-out signatures to training, reactant similarity to training |
 | `outputs/experiment_g8/split_table.pdf` | Counts of the split |
 | `outputs/experiment_g8/generalisation.pdf` | Top-1 on the seen and held-out parts, and held-out top-1 against the distance to training |
-| `outputs/experiment_g8/generalisation_table.pdf` | Top-1 and retention of the full-data and the retrained models |
+| `outputs/experiment_g8/generalisation_table.pdf` | Top-1, retention and validity of the full-data and the retrained models |
+| `outputs/experiment_g8/diagnosis_table.pdf` | What the flow models predict on held-out steps, and the likelihood Arrow Flow Matching gives the reference |
+| `outputs/experiment_g8/fewshot.pdf` | The pair fine-tuned on 1, 10 and 100 examples per held-out signature |
+
+`python -m scripts.experiment_g8 --followup` submits the diagnosis and the few-shot fine-tunings. `scripts/experiment_g4.py` trains the same pair on 1% and 10% of the training split with the optimiser of Arrow Flow Matching, and draws `outputs/experiment_g4/data_efficiency.pdf` and `data_efficiency_table.pdf`.
 
 ## Metrics
 

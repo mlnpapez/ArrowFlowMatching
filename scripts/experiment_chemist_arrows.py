@@ -108,6 +108,7 @@ def report(results: dict) -> None:
         rows.append(rf"\texttt{{{tag}}} & {DATABASES[tag]} & " + " & ".join(cells) + r" \\")
     kinds = results["kinds"]
     total = sum(kinds.values())
+    kept_test = sum(counts[(tag, "test", "kept")] for tag in SOURCE_TAGS)
     body = (
         r"\begin{tabular}{@{}ll" + "rrrrr" * len(SPLITS) + r"@{}}\toprule "
         r"& & \multicolumn{5}{c}{FlowER train} & \multicolumn{5}{c}{FlowER test} \\"
@@ -127,8 +128,9 @@ def report(results: dict) -> None:
         r"\texttt{RS} and \texttt{RC} steps all match RMechDB, so both tags are RMechDB. Of the kept arrows, "
         rf"{100 * kinds['lb'] / total:.0f}\% are lone pair to bond, {100 * kinds['ba'] / total:.0f}\% bond to "
         rf"lone pair, {100 * kinds['bb'] / total:.0f}\% bond migrations, {100 * kinds['ho'] / total:.0f}\% "
-        rf"homolyses and {100 * kinds['co'] / total:.0f}\% colligations. The kept test steps "
-        rf"({len(results['test']):,}) are the chemist-arrow test set."
+        rf"homolyses and {100 * kinds['co'] / total:.0f}\% colligations. The {kept_test:,} kept test steps, "
+        rf"{len(results['test']):,} of them distinct (a step can recur in the test split), are the "
+        r"chemist-arrow test set."
     )
     save_figure(ROOT / "outputs" / NAME / "chemist_arrow_set", body,
                 caption, "20cm")

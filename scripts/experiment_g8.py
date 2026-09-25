@@ -28,6 +28,8 @@ Run from the repository root::
     python -m scripts.experiment_g8                  # split, trainings, predictions, report
     python -m scripts.experiment_g8 --split          # build the split and its figure (inside a job)
     python -m scripts.experiment_g8 --run afm_g8     # one checkpoint predicts both parts (inside a job)
+    python -m scripts.experiment_g8 --followup       # diagnosis and few-shot adaptation
+    python -m scripts.experiment_g8 --repredict      # rerun every prediction of the trained checkpoints
     python -m scripts.experiment_g8 --report-only    # the split figure and the result figures
 
 Outputs in ``outputs/experiment_g8``: ``split.npz`` (the masks the trainings read
@@ -98,6 +100,7 @@ FLOW = ("afm", "flower_discrete", "flower")
 MASKS_FLAG = "--masks"
 DIAGNOSE_FLAG = "--diagnose"
 FOLLOWUP_FLAG = "--followup"
+REPREDICT_FLAG = "--repredict"
 #: The training recipe Discrete FlowER takes from Arrow Flow Matching.
 RECIPE = ("devices", "max_epochs", "lr", "warmup_steps", "batch_size")
 AFM_CONFIG = OmegaConf.load(ROOT / "configs" / "model" / "afm.yaml")
@@ -277,7 +280,7 @@ def predict(name: str) -> list[dict]:
     with autocast():
         for group, batch in batches(steps, collate, cfg.model.get("eval_batch_size", cfg.eval_batch_size)):
             for i, result in zip(group, network.predict(batch, BUDGET)):
-                records[i] = result_record(result)
+                records[i] = result_record(result, steps[i][0])
             print(f"{name}: {sum(bool(r) for r in records)}/{len(steps)}", flush=True)
     return records
 
@@ -412,6 +415,15 @@ def submit_followup() -> None:
                     after=":".join(diagnoses + predictions), kind="afterany")
     print(f"Submitted the diagnoses ({' '.join(diagnoses)}), the masks ({masks}), the fine-tunings and their "
           f"predictions ({' '.join(predictions)}) and the report ({report})")
+
+
+def submit_predictions(experiment: str, names: list[str]) -> None:
+    """Rerun the predictions of trained checkpoints of an experiment, and then its report."""
+    jobs = [submit(f"{experiment}_{name}", FAST_ANY, ANALYSIS_MEM, f"python -m scripts.{experiment} {RUN_FLAG} {name}\n",
+                   gres=GPU) for name in names]
+    report = submit(f"{experiment}_report", PLOT, ANALYSIS_MEM, f"python -m scripts.{experiment} {REPORT_ONLY_FLAG}\n",
+                    after=":".join(jobs), kind="afterany")
+    print(f"Submitted the predictions ({' '.join(jobs)}) and the report ({report})")
 
 
 # ---------------------------------------------------------------------------
@@ -566,15 +578,22 @@ def scores(split: dict, name: str, experiment: str = NAME) -> dict:
     """Per-step hits and validity of one checkpoint, per part of the test split, from an experiment's predictions.
 
     ``top1`` asks for the recorded product of the step and ``branch`` for any
-    product recorded for its reactant.
+    product recorded for its reactant.  ``unique`` marks the steps whose
+    reactant has one recorded product, on which the answer is unambiguous.
+    ``conserved`` is the mean of the electron, heavy-atom and proton checks
+    over a step's candidates, the conservation pillar of the paper's score.
     """
     records = load_results(experiment, f"{name}.pkl")
     top1 = np.array([r["ranked"][:1] == [g] for r, g in zip(records, split["product"])])
-    branch = np.array([bool(r["ranked"]) and r["ranked"][0] in b for r, b in zip(records, recorded(split))])
+    products = recorded(split)
+    branch = np.array([bool(r["ranked"]) and r["ranked"][0] in b for r, b in zip(records, products)])
+    unique = np.array([len(b) == 1 for b in products])
     valid = np.array([r["valid"] for r in records])
+    conserved = np.array([np.mean(r["conserved"]) for r in records])
     seen = len(split["parts"]["seen"])
     parted = lambda x: {"seen": x[:seen], "held-out": x[seen:]}
-    return {"top1": parted(top1), "branch": parted(branch), "valid": parted(valid)}
+    return {"top1": parted(top1), "branch": parted(branch), "valid": parted(valid), "conserved": parted(conserved),
+            "unique": parted(unique)}
 
 
 def result_report(split: dict) -> None:
@@ -629,15 +648,15 @@ def result_report(split: dict) -> None:
         [*(stat for run in (full[m], ours[m]) for stat in (
             bootstrap(run["top1"]["seen"]), bootstrap(run["top1"]["held-out"]),
             retention(run["top1"]["seen"], run["top1"]["held-out"]), bootstrap(run["branch"]["held-out"]))),
-         bootstrap(ours[m]["valid"]["held-out"])]
+         bootstrap(ours[m]["valid"]["held-out"]), bootstrap(ours[m]["conserved"]["held-out"])]
         for m in models
     ]
     rows = ranked_cells(cells, [True] * len(models))
     table = (
-        r"\begin{tabular}{@{}lccccccccc@{}}\toprule & \multicolumn{4}{c}{trained on the full split} & "
-        r"\multicolumn{5}{c}{trained on the move-signature split} \\ \cmidrule(lr){2-5}\cmidrule(l){6-10} "
+        r"\begin{tabular}{@{}lcccccccccc@{}}\toprule & \multicolumn{4}{c}{trained on the full split} & "
+        r"\multicolumn{6}{c}{trained on the move-signature split} \\ \cmidrule(lr){2-5}\cmidrule(l){6-11} "
         r"model & seen & held-out & retention & any product & seen & held-out & retention & any product & "
-        r"validity \\ \midrule "
+        r"validity & conservation \\ \midrule "
         + " ".join(f"{DISPLAY_NAMES[m]} & " + " & ".join(r) + r" \\" for m, r in zip(models, rows))
         + r" \bottomrule\end{tabular}"
     )
@@ -646,7 +665,8 @@ def result_report(split: dict) -> None:
         r"steps of the move-signature split, for each model trained on the full training split and retrained on the "
         r"split. The retention is the held-out top-1 as a share of the seen top-1. \emph{Any product} is the held-out "
         r"top-1 when a candidate counts as correct if it is any product the data record for the step's reactant. "
-        r"Validity is taken on the held-out part. For the models trained on the "
+        r"Validity and conservation are taken on the held-out part. Conservation is the mean of the electron, "
+        r"heavy-atom and proton checks, as in the paper's composite score. For the models trained on the "
         r"full split it measures how hard the held-out steps are when their signatures are seen in training. For "
         r"the retrained models it measures how well a model predicts steps whose combination of moves it has never "
         r"seen. Validity is the share of candidates that parse as molecules. Intervals are 95\% bootstrap "
@@ -739,33 +759,48 @@ def diagnosis_report(split: dict) -> None:
 
 
 def fewshot_report(split: dict) -> None:
-    """Held-out and seen top-1 of the controlled pair against the examples per held-out signature."""
+    """Held-out and seen top-1 of the controlled pair against the examples per held-out signature.
+
+    Panel (a) takes every step, panel (b) only the steps whose reactant has one
+    recorded product, where no choice between recorded reactions is involved.
+    """
     budget = (0, *SHOTS)
     run = lambda m, k: m + SUFFIX + (f"_k{k}" if k else "")
     ready = {m: [k for k in budget if (output_dir(NAME) / f"{run(m, k)}.pkl").exists()] for m in PAIR}
-    stats = {(m, k): {p: bootstrap(scores(split, run(m, k))["top1"][p]) for p in PARTS} for m in PAIR for k in ready[m]}
-    lines = "".join(
-        rf"\addplot[color={color(m)}, mark={mark(m)}, thick{', densely dashed' if p == 'seen' else ''}, error bars/.cd, "
-        rf"y dir=both, y explicit] coordinates {{"
-        + " ".join(f"({budget.index(k)},{stats[m, k][p][0]:.4f}) +- (0,{(stats[m, k][p][2] - stats[m, k][p][1]) / 2:.4f})"
-                   for k in ready[m])
-        + rf"}};\addlegendentry{{{DISPLAY_NAMES[m]}, {p}}}"
-        for m in PAIR for p in PARTS
-    )
+    hits = {(m, k): scores(split, run(m, k)) for m in PAIR for k in ready[m]}
+    stats = {(m, k, only): {p: bootstrap(h["top1"][p][h["unique"][p] | (not only)]) for p in PARTS}
+             for (m, k), h in hits.items() for only in (False, True)}
+
+    def lines(only: bool, legend: bool) -> str:
+        return "".join(
+            rf"\addplot[color={color(m)}, mark={mark(m)}, thick{', densely dashed' if p == 'seen' else ''}, "
+            rf"error bars/.cd, y dir=both, y explicit] coordinates {{"
+            + " ".join(f"({budget.index(k)},{stats[m, k, only][p][0]:.4f}) +- "
+                       f"(0,{(stats[m, k, only][p][2] - stats[m, k, only][p][1]) / 2:.4f})" for k in ready[m])
+            + "};" + (rf"\addlegendentry{{{DISPLAY_NAMES[m]}, {p}}}" if legend else "")
+            for m in PAIR for p in PARTS
+        )
+
+    panel = lambda title, only: (
+        rf"\nextgroupplot[title={{{title}}}, xlabel={{examples per held-out signature}}, ylabel={{top-1}}, "
+        rf"ymin=0, ymax=1, xtick={{0,...,{len(budget) - 1}}}, xticklabels={{{','.join(map(str, budget))}}}]"
+        + lines(only, not only))
     body = (
-        r"\begin{tikzpicture}\begin{axis}[" + AXIS + r", width=9cm, height=6cm, legend style={at={(0.97,0.03)}, "
-        r"anchor=south east}, xlabel={examples per held-out signature}, ylabel={top-1}, ymin=0, ymax=1, "
-        rf"xtick={{0,...,{len(budget) - 1}}}, xticklabels={{{','.join(map(str, budget))}}}]" + lines
-        + r"\end{axis}\end{tikzpicture}"
+        r"\begin{tikzpicture}\begin{groupplot}[group style={group size=2 by 1, horizontal sep=50pt}, " + AXIS
+        + r", width=8cm, height=6cm, legend style={at={(0.97,0.03)}, anchor=south east}]"
+        + panel("(a) All steps", False) + panel("(b) Steps whose reactant has one recorded product", True)
+        + r"\end{groupplot}\end{tikzpicture}"
     )
     caption = (
         r"Few-shot adaptation to the held-out signatures of the move-signature split. Each model trained on the split "
         rf"is fine-tuned on $k$ training steps of each held-out signature together with {REPLAY:,} replayed seen steps, "
         r"with one recipe for both models, and $k = 0$ is the model before fine-tuning. Solid lines give the top-1 on "
         r"the held-out part and dashed lines on the seen part, with 95\% bootstrap intervals. The checkpoint is chosen "
-        r"by the loss on the validation steps with a held-out signature, which are disjoint from the test steps."
+        r"by the loss on the validation steps with a held-out signature, which are disjoint from the test steps. (a) "
+        r"Every step. (b) Only the steps whose reactant has one product recorded in the data. On the other steps the "
+        r"reactant reacts in several recorded ways, and the top-1 also measures which of them a model ranks first."
     )
-    save_figure(output_dir(NAME) / "fewshot", body, caption, "10cm")
+    save_figure(output_dir(NAME) / "fewshot", body, caption, "17cm")
 
 
 def report() -> None:
@@ -791,6 +826,9 @@ def main() -> None:
         shot_masks()
     elif args[:1] == [FOLLOWUP_FLAG]:
         submit_followup()
+    elif args[:1] == [REPREDICT_FLAG]:
+        submit_predictions(NAME, [*MODELS, *(m + SUFFIX for m in MODELS),
+                                  *(m + SUFFIX + f"_k{k}" for m in PAIR for k in SHOTS)])
     elif args[:1] == [REPORT_ONLY_FLAG]:
         report()
     else:

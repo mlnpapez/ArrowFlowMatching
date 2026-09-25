@@ -215,7 +215,7 @@ def build_table(runs: dict[str, list[dict]], output_file: Path) -> None:
     doc = document(tikz=False)
 
     rows = build_rows(runs)
-    # The rule separating the six baselines from the three flow models sits after
+    # The rule separating the five baselines from ELECTRO and the three flow models sits after
     # however many baselines actually have runs, so a partially finished study
     # still rules off in the right place.
     baselines = sum(1 for m in TABLE_MODELS[:TABLE_RULE] if m in runs)
