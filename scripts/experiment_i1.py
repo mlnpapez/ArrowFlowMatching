@@ -27,8 +27,12 @@ chemist's arrows are the best-scored one, drawn lower, or never drawn.  Arrow
 Flow Matching also scores the chemist's route decision by decision, and a figure
 draws the probability of each chemist decision and of stopping early along it.
 
+Table 3 of the paper is also given as the mean and deviation over
+:data:`scripts.utils.ARROW_SEEDS`, each seed repeating the fine-tuning, the
+decoding and the sampling of mechanisms from the one trained checkpoint.
+
 Outputs in ``outputs/experiment_i1``: ``arrow_account``, ``arrow_f1``, ``route_rank``,
-``route_probability``, ``chemist_trajectories`` and ``chemist_trajectories.tikz``.
+``route_probability``, ``arrow_seeds``, ``chemist_trajectories`` and ``chemist_trajectories.tikz``.
 """
 import math
 from collections import Counter
@@ -39,18 +43,24 @@ import torch
 from chem import apply_changes, electro_path_to_changes
 from models.afm import COLLIGATION, HOMOLYSIS, NUM_MOVES, _order, scatter_moves
 from scripts.utils import (
-    ANALYSIS_GPU, BB, CHEMIST_GROUPS, CO, DEVICE, FINETUNE_STYLES, GPU, HO, NATIVE_RUNS, PAPER_PROTOCOL, PLACES_NOTE,
-    ROOT, Scene, afm_trace, autocast, base_model, batches, bootstrap, chemist_form, expand, experiment, f1,
-    finetuned, group_rule, load_dump, load_model, load_results, load_truth, native_sources, paired_difference,
-    path_arrows, prefix_states, ranked_cells, save_drawing, save_figure, stacked_rows, step_matrices,
+    ANALYSIS_GPU, ARROW_SEEDS, BB, CHEMIST_GROUPS, CO, DEVICE, FINETUNE_STYLES, GPU, HO, NATIVE_RUNS, NATIVE_SOURCES,
+    PAPER_PROTOCOL, PLACES_NOTE, ROOT, Scene, afm_trace, autocast, base_model, batches, bootstrap, chemist_form, expand,
+    experiment, f1,    finetuned, group_rule, load_dump, load_model, load_results, load_truth, native_sources, paired_difference,
+    path_arrows, prefix_states, ranked_cells, save_drawing, save_figure, seeded, stacked_rows, step_matrices,
     symmetry_classes, table_label, trajectory_tikz, up_to_symmetry,
 )
 
 NAME = "experiment_i1"
 #: Mechanisms each model samples per step for the rank of the chemist's route.
 SAMPLES = 100
-#: The runs that score arrows: Arrow Flow Matching and ELECTRO, as trained and fine-tuned.
-ROUTE_RUNS = [key for key in NATIVE_RUNS if base_model(key) in ("afm", "electro")]
+#: The models that score arrows.
+ROUTE_MODELS = ("afm", "electro")
+#: Their runs, as trained and fine-tuned.
+ROUTE_RUNS = [key for key in NATIVE_RUNS if base_model(key) in ROUTE_MODELS]
+#: The fine-tuning the summary table reports beside each model as trained.
+TABLE_VARIANT = "curated_replay"
+#: The runs of the summary table, each model as trained and fine-tuned, averaged over :data:`ARROW_SEEDS`.
+TABLE_RUNS = [key for model in NATIVE_SOURCES for key in (model, finetuned(model, TABLE_VARIANT))]
 #: Positions of the chemist's route the probability figure draws.
 ROUTE_POSITIONS = 3
 #: The row every paired difference is taken against.
@@ -168,20 +178,30 @@ def rank(record: dict, drawn: Counter, classes: np.ndarray) -> float:
     return 1 + sum(score > mechanisms[own] for score in mechanisms.values()) if own in mechanisms else math.inf
 
 
+def scored(keys: list[str], steps: list, drawn: list[Counter], classes: list[np.ndarray]) -> dict:
+    """The route scores of every run in ``keys``, each by the reader of its model."""
+    return {key: afm_routes(key, steps, drawn, classes) if base_model(key) == "afm"
+            else electro_routes(key, steps, classes) for key in keys}
+
+
 def compute() -> dict:
     """Every native source's arrows on the chemist-arrow test steps, the curator's, and the route scores."""
     truth = load_truth()
     chemist = load_results("experiment_chemist_arrows")["arrows"]
     steps = truth["steps"]
     index = [i for i, (r, p, _) in enumerate(steps) if (r, p) in chemist]
-    arrows, correct = native_sources(truth, index)
+    arrows, correct = native_sources(truth, index, list(NATIVE_RUNS))
     afm = load_dump("afm")
     chosen, drawn = [steps[i] for i in index], [chemist[steps[i][:2]] for i in index]
     classes = [symmetry_classes(steps[i][0]) for i in index]
-    routes = {key: afm_routes(key, chosen, drawn, classes) if base_model(key) == "afm"
-              else electro_routes(key, chosen, classes) for key in ROUTE_RUNS}
+    seeds = {}
+    for seed in ARROW_SEEDS[1:]:
+        keys = [seeded(key, seed) for key in TABLE_RUNS]
+        seed_arrows, seed_correct = native_sources(truth, index, keys)
+        seeds[seed] = {"arrows": seed_arrows, "correct": seed_correct,
+                       "routes": scored([k for k in keys if base_model(k) in ROUTE_MODELS], chosen, drawn, classes)}
     return {"steps": chosen, "drawn": drawn, "arrows": arrows, "correct": correct, "classes": classes,
-            "routes": routes,
+            "routes": scored(ROUTE_RUNS, chosen, drawn, classes), "seeds": seeds,
             "afm_moves": [[] if not afm[i]["ranked"] or afm[i]["trace"][0]["fallback"] else afm[i]["trace"][0]["moves"]
                           for i in index]}
 
@@ -247,8 +267,52 @@ def report(results: dict) -> None:
     )
     save_figure(ROOT / "outputs" / NAME / "arrow_f1", table, caption, "14cm")
     route_report(results, groups)
+    summary_table(results, groups)
     draw_examples(results)
 
+
+
+def measures(arrows: list, routes: list | None, drawn: list[Counter], classes: list[np.ndarray],
+             members: list[int]) -> list[float]:
+    """Account, chemist, first and drawn of one run on some steps, in %; the last two NaN without routes."""
+    ranks = np.array([rank(routes[k], drawn[k], classes[k]) for k in members]) if routes else np.full(1, np.nan)
+    return [100 * np.mean([arrows[k] is not None for k in members]),
+            100 * np.mean([exact(arrows[k], drawn[k], classes[k]) for k in members]),
+            100 * np.mean(ranks == 1) if routes else math.nan, 100 * np.mean(np.isfinite(ranks)) if routes else math.nan]
+
+
+def summary_table(results: dict, groups: list) -> None:
+    """The arrows of every model as trained and fine-tuned, as mean and deviation over :data:`ARROW_SEEDS`."""
+    drawn, classes = results["drawn"], results["classes"]
+    runs = {0: results} | results["seeds"]
+    cells = []
+    for model in NATIVE_SOURCES:
+        row = []
+        for _, members in groups:
+            per_run = [np.array([measures(runs[s]["arrows"][seeded(key, s)], runs[s]["routes"].get(seeded(key, s)),
+                                          drawn, classes, members) for s in ARROW_SEEDS])
+                       for key in (model, finetuned(model, TABLE_VARIANT))]
+            row += [(v[:, m].mean(), v[:, m].std()) if np.isfinite(v[:, m]).all() else "--"
+                    for m in range(4) for v in per_run]
+        cells.append(row)
+    shown = ranked_cells(cells, [True] * len(cells), show=lambda s: rf"{s[0]:.1f} {{\scriptsize $\pm${s[1]:.1f}}}")
+    rows = " ".join(f"{name} & " + " & ".join(row) + r" \\" for name, row in zip(NATIVE_SOURCES.values(), shown))
+    metrics = ("account", "chemist", "first", "drawn")
+    header = " & ".join(rf"\multicolumn{{8}}{{c}}{{{group.split(',')[0]} ({len(m)})}}" for group, m in groups)
+    table = (
+        r"\begin{tabular}{@{}l*{16}{r}@{}}\toprule & " + header + r" \\ \cmidrule(lr){2-9}\cmidrule(lr){10-17} & "
+        + " & ".join(rf"\multicolumn{{2}}{{c}}{{{m}}}" for m in metrics * 2) + r" \\ fine-tuned & "
+        + " & ".join(["no & yes"] * 8) + r" \\ \midrule " + rows + r"\bottomrule\end{tabular}"
+    )
+    caption = (
+        rf"Table 3 of the paper as the mean and standard deviation over {len(ARROW_SEEDS)} seeds. Each seed repeats "
+        r"the fine-tuning, the decoding and the sampling of mechanisms from the one trained checkpoint of every "
+        r"model. \emph{Account}: the steps with arrows. \emph{Chemist}: the steps whose top-1 arrows equal the "
+        rf"chemist's. \emph{{First}} and \emph{{drawn}}: among {SAMPLES} sampled mechanisms, the chemist's is the "
+        r"best-scored one, or is drawn at all. \emph{Fine-tuned}: on the polar and radical curated steps with "
+        r"replay. Values in \%." + PLACES_NOTE
+    )
+    save_figure(ROOT / "outputs" / NAME / "arrow_seeds", table, caption, "20cm")
 
 def route_report(results: dict, groups: list) -> None:
     """The rank of the chemist's route among sampled mechanisms, and the probabilities along it."""

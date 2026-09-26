@@ -9,11 +9,13 @@ is removed.  A signature is held out only if each of its moves still occurs in
 a kept training signature.  The held-out steps are therefore new combinations of
 known arrows, not new arrows.
 
-Five models are retrained on the split.  Arrow Flow Matching and Discrete FlowER
-share the network, the data and the training recipe of ``configs/model/afm.yaml``
+The four models whose process can be read as curly arrows are retrained on the
+split with three training seeds.  Arrow Flow Matching and Discrete FlowER share
+the network, the data and the training recipe of ``configs/model/afm.yaml``
 (data-parallel on four GPUs, the same batch, rate and epochs), so they differ
-only in the head.  Continuous FlowER, MechT5 and the Molecular Transformer train
-with their own settings for the same number of epochs.
+only in the head.  ELECTRO and Continuous FlowER train with their own settings
+for the same number of epochs.  Each retrained model is then fine-tuned on a few
+training steps of each held-out signature (few-shot adaptation).
 
 Every model predicts two parts of the test split under the protocol of the
 paper's table: a random sample of the steps with a kept signature (the *seen*
@@ -25,10 +27,9 @@ the drop the steps cause by themselves.
 
 Run from the repository root::
 
-    python -m scripts.experiment_g8                  # split, trainings, predictions, report
+    python -m scripts.experiment_g8                  # every missing stage, for every model and seed
     python -m scripts.experiment_g8 --split          # build the split and its figure (inside a job)
-    python -m scripts.experiment_g8 --run afm_g8     # one checkpoint predicts both parts (inside a job)
-    python -m scripts.experiment_g8 --followup       # diagnosis and few-shot adaptation
+    python -m scripts.experiment_g8 --run afm_g8_s1  # one checkpoint predicts both parts (inside a job)
     python -m scripts.experiment_g8 --repredict      # rerun every prediction of the trained checkpoints
     python -m scripts.experiment_g8 --report-only    # the split figure and the result figures
 
@@ -38,7 +39,6 @@ meaningful), ``generalisation`` and ``generalisation_table`` (the result).
 """
 import os
 import random
-import subprocess
 import sys
 from collections import Counter
 
@@ -53,19 +53,21 @@ from chem import ELEM_LIST, canonical_match_smiles
 from data import read_steps
 from models.afm import SYMMETRIC, decompose
 from models.recon import rank_mapped
-from scripts.experiment_sizes import train_queue
 from scripts.utils import (
-    ANALYSIS_CPU, ANALYSIS_GPU, ANALYSIS_MEM, BUDGET, DATA_ROOT, DISPLAY_NAMES, GPU, MEM, PAPER_PROTOCOL, PLACES_NOTE, PLOT,
-    REPORT_ONLY_FLAG, ROOT, RUN_FLAG, SIZES, autocast, batches, bootstrap, color, load_model,
-    load_results, mark, output_dir, pattern, pmap, ranked_cells, result_record, save_figure, save_results,
+    ANALYSIS_CPU, ANALYSIS_MEM, BUDGET, DATA_ROOT, DISPLAY_NAMES, GPU, MEM, PAPER_PROTOCOL, PLACES_NOTE, PLOT,
+    REPORT_ONLY_FLAG, ROOT, RUN_FLAG, SIZES, autocast, batches, color, load_model,
+    load_results, mark, output_dir, pmap, ranked_cells, result_record, save_body, save_figure, save_results,
     step_matrices, submit, submit_multi_gpu,
 )
 
 NAME = "experiment_g8"
 SPLIT_FLAG = "--split"
 SPLITS = ("train", "val", "test")
-#: The five split models, in the order of the figures.
-MODELS = ("afm", "flower_discrete", "flower", "mecht5", "molecular_transformer")
+#: The split models, the four whose process can be read as curly arrows, in the
+#: order of the paper's tables.
+MODELS = ("electro", "flower", "flower_discrete", "afm")
+#: Training seeds of every retrained run.  The full-data checkpoints have one.
+SEEDS = (0, 1, 2)
 #: Suffix of a model key and of its run directory for the run trained on the split.
 SUFFIX = "_g8"
 #: Share of the eligible signatures held out in each decade of training frequency.
@@ -93,18 +95,23 @@ FEWSHOT = ("++model.lr=1.0e-4", "++model.warmup_steps=100", "++model.min_lr_rati
 #: Seen training steps replayed beside the examples, so that fine-tuning does not
 #: forget the seen signatures.
 REPLAY = 20000
-#: The controlled pair, fine-tuned and diagnosed.
-PAIR = ("afm", "flower_discrete")
+#: The controlled pair: one network, one data and one recipe, two heads.
+PAIR = ("flower_discrete", "afm")
 #: The flow models whose held-out predictions are diagnosed.
-FLOW = ("afm", "flower_discrete", "flower")
+FLOW = ("flower", "flower_discrete", "afm")
 MASKS_FLAG = "--masks"
 DIAGNOSE_FLAG = "--diagnose"
-FOLLOWUP_FLAG = "--followup"
 REPREDICT_FLAG = "--repredict"
 #: The training recipe Discrete FlowER takes from Arrow Flow Matching.
 RECIPE = ("devices", "max_epochs", "lr", "warmup_steps", "batch_size")
+#: Queues of the short jobs: any fast partition with a free GPU.
+FAST_ANY = ("amdgpufast,h200fast", "4:00:00")
+#: Queues of a single-GPU training that needs more than four hours.
+LONG_ANY = ("amdgpu,h200", "23:00:00")
 AFM_CONFIG = OmegaConf.load(ROOT / "configs" / "model" / "afm.yaml")
 SPLIT_PATH = output_dir(NAME) / "split.npz"
+#: Where the paper's tables and figures of the generalisation question go.
+PAPER_FIGS = ROOT / "paper" / "figs"
 #: Morgan fingerprints of the reactants, as in the similarity experiments.
 _FINGERPRINTS = rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=2048)
 
@@ -260,16 +267,39 @@ def build_split() -> dict:
 # Trainings and predictions
 # ---------------------------------------------------------------------------
 
-def train_command(model: str) -> str:
-    """The ``train.py`` command of one split model.
+def seeded(name: str, seed: int) -> str:
+    """A model key or run name with its training seed appended, seed 0 keeping the plain name."""
+    return name + (f"_s{seed}" if seed else "")
 
-    Discrete FlowER takes the data-parallel recipe of Arrow Flow Matching, and
-    every other baseline its own settings for Arrow Flow Matching's epochs.
+
+def done(run: str) -> bool:
+    """Whether a training run has left its best checkpoint."""
+    return (ROOT / "outputs" / "runs" / run / "checkpoints" / "best.ckpt").exists()
+
+
+def recipe(model: str, epochs: int) -> tuple[str, ...]:
+    """The training overrides of a retrained run.
+
+    The controlled pair takes the recipe of ``configs/model/afm.yaml``, and every
+    other model its own settings, both for ``epochs`` epochs without early
+    stopping, the lowest validation loss choosing the checkpoint.
     """
-    recipe = {"afm": (), "flower_discrete": tuple(f"++model.{k}={AFM_CONFIG[k]}" for k in RECIPE)}
-    overrides = recipe.get(model, (f"++model.max_epochs={AFM_CONFIG.max_epochs}",))
-    return (f"python train.py model={model} model_name={model}_nano{SUFFIX} {' '.join(SIZES[model]['nano'])} "
-            f"{' '.join(overrides)} +data.split={SPLIT_PATH.relative_to(ROOT)}")
+    shared = tuple(f"++model.{k}={AFM_CONFIG[k]}" for k in RECIPE if k != "max_epochs") * (model in PAIR)
+    return (*shared, f"++model.max_epochs={epochs}", f"++model.patience={epochs}")
+
+
+def train_job(job: str, model: str, run: str, overrides: str, seed: int, after: str) -> str:
+    """Submit one training, data-parallel for the controlled pair and on one GPU otherwise."""
+    command = (f"python train.py model={model} model_name={run} {' '.join(SIZES[model]['nano'])} seed={seed} "
+               f"{overrides}")
+    return (submit_multi_gpu(job, command, AFM_CONFIG.devices, after, links=1) if model in PAIR else
+            submit(job, LONG_ANY, MEM, command + "\n", gres=GPU, after=after))
+
+
+def predict_job(experiment: str, name: str, after: str) -> str:
+    """Submit the prediction of one checkpoint on both parts of the test split."""
+    return submit(f"{experiment}_{name}", FAST_ANY, ANALYSIS_MEM, f"python -m scripts.{experiment} {RUN_FLAG} {name}\n",
+                  gres=GPU, after=after)
 
 
 def predict(name: str) -> list[dict]:
@@ -285,41 +315,9 @@ def predict(name: str) -> list[dict]:
     return records
 
 
-def submit_all() -> None:
-    """Submit the split, the ten trainings and predictions, and the report.
-
-    A split already on disk is reused, so that a resubmission trains on the same
-    masks as the runs before it.
-    """
-    split = "" if (output_dir(NAME) / "split.pkl").exists() else submit(
-        f"{NAME}_split", ANALYSIS_CPU, "240000", f"python -m scripts.{NAME} {SPLIT_FLAG}\n", cpus=96)
-    print(f"Split job: {split or 'reused from disk'}")
-    trained = {
-        model: submit_multi_gpu(f"{NAME}_{model}_train", train_command(model), AFM_CONFIG.devices, split)
-        if model in ("afm", "flower_discrete") else
-        submit(f"{NAME}_{model}_train", train_queue(model, "nano"), MEM, train_command(model) + "\n", gres=GPU,
-               after=split)
-        for model in MODELS
-    }
-    print(f"Submitted the trainings ({trained})")
-    predictions = [
-        submit(f"{NAME}_{name}", ANALYSIS_GPU, ANALYSIS_MEM, f"python -m scripts.{NAME} {RUN_FLAG} {name}\n",
-               gres=GPU, after=after)
-        for model in MODELS for name, after in ((model, split), (model + SUFFIX, trained[model]))
-    ]
-    print(f"Submitted the predictions ({' '.join(predictions)})")
-    report = submit(f"{NAME}_report", PLOT, ANALYSIS_MEM, f"python -m scripts.{NAME} {REPORT_ONLY_FLAG}\n",
-                    after=":".join(predictions), kind="afterany")
-    print(f"Submitted the report ({report})")
-
-
 # ---------------------------------------------------------------------------
 # Follow-up: few-shot adaptation and the diagnosis of the held-out errors
 # ---------------------------------------------------------------------------
-
-#: Queues of the short follow-up jobs: any fast partition with a free GPU.
-FAST_ANY = ("amdgpufast,h200fast", "4:00:00")
-
 
 def shots_path(k: int):
     """The masks of the fine-tuning set with ``k`` examples per held-out signature."""
@@ -351,10 +349,9 @@ def shot_masks() -> None:
         print(f"{k} shots: {int(train.sum()) - REPLAY} examples of {len(groups)} signatures")
 
 
-def finetune_command(model: str, k: int) -> str:
+def finetune_overrides(model: str, k: int, seed: int) -> str:
     """Fine-tune a split model on ``k`` examples per held-out signature with :data:`FEWSHOT`."""
-    return (f"python train.py model={model} model_name={model}_nano{SUFFIX}_k{k} {' '.join(SIZES[model]['nano'])} "
-            f"+finetune_from=outputs/runs/{model}_nano{SUFFIX}/checkpoints/best.ckpt "
+    return (f"+finetune_from=outputs/runs/{seeded(f'{model}_nano{SUFFIX}', seed)}/checkpoints/best.ckpt "
             f"+data.split={shots_path(k).relative_to(ROOT)} {' '.join(FEWSHOT)}")
 
 
@@ -387,43 +384,52 @@ def diagnose(name: str) -> list[dict]:
     return records
 
 
-def queued(job: str) -> bool:
-    """Whether a job of this name waits or runs in the queue."""
-    return job in subprocess.run(["squeue", "--me", "-h", "-o", "%j"], capture_output=True, text=True).stdout.split()
+def submit_missing() -> None:
+    """Submit every stage of G8 whose output is not on disk, for every model and seed, and the report.
 
-
-def submit_followup() -> None:
-    """Submit the diagnosis of the held-out errors, the few-shot fine-tunings and their predictions, and the report.
-
-    Diagnoses already queued or on disk, and masks already on disk, are reused.
+    The stages are the split, the full-data predictions, the diagnosis, the
+    training on the split, its prediction, the few-shot masks, and each few-shot
+    fine-tuning with its prediction.  A stage waits for the stages it reads.
     """
-    diagnoses = [submit(f"{NAME}_diagnose_{name}", FAST_ANY, ANALYSIS_MEM,
-                        f"python -m scripts.{NAME} {DIAGNOSE_FLAG} {name}\n", gres=GPU)
-                 for name in (*(m + SUFFIX for m in FLOW), "afm") if not queued(f"{NAME}_diagnose_{name}")
-                 and not (output_dir(NAME) / f"{name}_diagnosis.pkl").exists()]
+    have = lambda name: (output_dir(NAME) / f"{name}.pkl").exists()
+    split = "" if have("split") else submit(f"{NAME}_split", ANALYSIS_CPU, "240000",
+                                            f"python -m scripts.{NAME} {SPLIT_FLAG}\n", cpus=96)
     masks = "" if shots_path(SHOTS[-1]).exists() else submit(
-        f"{NAME}_masks", ANALYSIS_CPU, ANALYSIS_MEM, f"python -m scripts.{NAME} {MASKS_FLAG}\n")
-    predictions = []
-    for model in PAIR:
-        for k in SHOTS:
-            tuned = submit(f"{NAME}_{model}_k{k}_train", FAST_ANY, MEM, finetune_command(model, k) + "\n", gres=GPU,
-                           after=masks)
-            predictions.append(submit(f"{NAME}_{model}_k{k}", FAST_ANY, ANALYSIS_MEM,
-                                      f"python -m scripts.{NAME} {RUN_FLAG} {model}{SUFFIX}_k{k}\n", gres=GPU,
-                                      after=tuned))
+        f"{NAME}_masks", ANALYSIS_CPU, ANALYSIS_MEM, f"python -m scripts.{NAME} {MASKS_FLAG}\n", after=split)
+    jobs = [predict_job(NAME, m, split) for m in MODELS if not have(m)]
+    jobs += [submit(f"{NAME}_diagnose_{name}", FAST_ANY, ANALYSIS_MEM, f"python -m scripts.{NAME} {DIAGNOSE_FLAG} {name}\n",
+                    gres=GPU, after=split)
+             for name in (*(m + SUFFIX for m in FLOW), "afm") if not have(f"{name}_diagnosis")]
+    for model in MODELS:
+        for seed in SEEDS:
+            key, run = seeded(model + SUFFIX, seed), seeded(f"{model}_nano{SUFFIX}", seed)
+            trained = "" if done(run) else train_job(
+                f"{NAME}_{key}_train", model, run, f"{' '.join(recipe(model, AFM_CONFIG.max_epochs))} "
+                f"+data.split={SPLIT_PATH.relative_to(ROOT)}", seed, split)
+            jobs += [predict_job(NAME, key, trained) for _ in range(not have(key))]
+            for k in SHOTS:
+                tuned = "" if done(f"{run}_k{k}") else submit(
+                    f"{NAME}_{key}_k{k}_train", FAST_ANY, MEM,
+                    f"python train.py model={model} model_name={run}_k{k} {' '.join(SIZES[model]['nano'])} seed={seed} "
+                    f"{finetune_overrides(model, k, seed)}\n", gres=GPU, after=":".join(filter(None, (trained, masks))))
+                jobs += [predict_job(NAME, f"{key}_k{k}", tuned) for _ in range(not have(f"{key}_k{k}"))]
     report = submit(f"{NAME}_report", PLOT, ANALYSIS_MEM, f"python -m scripts.{NAME} {REPORT_ONLY_FLAG}\n",
-                    after=":".join(diagnoses + predictions), kind="afterany")
-    print(f"Submitted the diagnoses ({' '.join(diagnoses)}), the masks ({masks}), the fine-tunings and their "
-          f"predictions ({' '.join(predictions)}) and the report ({report})")
+                    after=":".join(jobs), kind="afterany")
+    print(f"Submitted {len(jobs)} predictions and diagnoses with their trainings, and the report ({report})")
 
 
 def submit_predictions(experiment: str, names: list[str]) -> None:
     """Rerun the predictions of trained checkpoints of an experiment, and then its report."""
-    jobs = [submit(f"{experiment}_{name}", FAST_ANY, ANALYSIS_MEM, f"python -m scripts.{experiment} {RUN_FLAG} {name}\n",
-                   gres=GPU) for name in names]
+    jobs = [predict_job(experiment, name, "") for name in names]
     report = submit(f"{experiment}_report", PLOT, ANALYSIS_MEM, f"python -m scripts.{experiment} {REPORT_ONLY_FLAG}\n",
                     after=":".join(jobs), kind="afterany")
     print(f"Submitted the predictions ({' '.join(jobs)}) and the report ({report})")
+
+
+def write_table(name: str, body: str) -> None:
+    """Write a bare tabular into :data:`PAPER_FIGS` for the paper to input, its places set in bold text."""
+    (PAPER_FIGS / f"{name}.tex").write_text(body.replace(r"\boldmath ", r"\bfseries ") + "\n")
+    print(f"Saved {PAPER_FIGS / name}.tex")
 
 
 # ---------------------------------------------------------------------------
@@ -511,6 +517,7 @@ def split_report(split: dict) -> None:
         r"molecules, so the held-out part differs from training in its mechanism and not in its molecules."
     )
     save_figure(output_dir(NAME) / "split_figure", body, caption, "26cm")
+    save_body(PAPER_FIGS / "g8_split", body)
 
     effective = lambda sigs: float(np.exp(-sum(c / len(sigs) * np.log(c / len(sigs)) for c in Counter(sigs).values())))
     median = {p: float(np.median(split["similarity"][p])) for p in PARTS}
@@ -542,14 +549,7 @@ def split_report(split: dict) -> None:
         r"in several ways."
     )
     save_figure(output_dir(NAME) / "split_table", table, caption, "12cm")
-
-
-def retention(seen: np.ndarray, held: np.ndarray, draws: int = 2000, seed: int = 0) -> tuple[float, float, float]:
-    """Held-out top-1 as a share of seen top-1, with its 95% bootstrap interval over the steps of both parts."""
-    rng = np.random.default_rng(seed)
-    ratio = (held[rng.integers(0, len(held), (draws, len(held)))].mean(1)
-             / seen[rng.integers(0, len(seen), (draws, len(seen)))].mean(1))
-    return float(held.mean() / seen.mean()), float(np.percentile(ratio, 2.5)), float(np.percentile(ratio, 97.5))
+    write_table("g8_split_table", table)
 
 
 def recorded(split: dict) -> list[set]:
@@ -589,90 +589,81 @@ def scores(split: dict, name: str, experiment: str = NAME) -> dict:
     branch = np.array([bool(r["ranked"]) and r["ranked"][0] in b for r, b in zip(records, products)])
     unique = np.array([len(b) == 1 for b in products])
     valid = np.array([r["valid"] for r in records])
+    electron, atom, proton = (np.array([r["conserved"][k] for r in records]) for k in range(3))
     conserved = np.array([np.mean(r["conserved"]) for r in records])
     seen = len(split["parts"]["seen"])
     parted = lambda x: {"seen": x[:seen], "held-out": x[seen:]}
-    return {"top1": parted(top1), "branch": parted(branch), "valid": parted(valid), "conserved": parted(conserved),
-            "unique": parted(unique)}
+    return {"top1": parted(top1), "branch": parted(branch), "valid": parted(valid), "electron": parted(electron),
+            "atom": parted(atom), "proton": parted(proton), "conserved": parted(conserved), "unique": parted(unique)}
+
+
+#: The per-step quantities :func:`summary` averages.
+QUANTITIES = ("top1", "branch", "valid", "electron", "atom", "proton", "conserved")
+
+
+def summary(split: dict, name: str, experiment: str = NAME) -> dict:
+    """The mean of every quantity of :func:`scores` per part, with the three-pillar score.
+
+    The score is the geometric mean of top-1, validity and conservation, the
+    composite score of the paper without its pathway pillar, which a sample of
+    single steps cannot measure.  ``unique/held-out`` is the top-1 on the
+    held-out steps whose reactant has one recorded product.
+    """
+    s = scores(split, name, experiment)
+    out = {f"{q}/{p}": float(s[q][p].mean()) for q in QUANTITIES for p in PARTS}
+    out.update({f"score/{p}": (out[f"top1/{p}"] * out[f"valid/{p}"] * out[f"conserved/{p}"]) ** (1 / 3) for p in PARTS})
+    out["unique/held-out"] = float(s["top1"]["held-out"][s["unique"]["held-out"]].mean())
+    return out
+
+
+def available(names: list[str], experiment: str = NAME) -> list[str]:
+    """The names among ``names`` whose predictions are on disk."""
+    return [n for n in names if (output_dir(experiment) / f"{n}.pkl").exists()]
+
+
+def averaged(split: dict, names: list[str], experiment: str = NAME) -> dict:
+    """:func:`summary` averaged over the runs of ``names`` on disk, with their number under ``seeds``.
+
+    ``names`` must hold at least one run on disk.
+    """
+    runs = [summary(split, n, experiment) for n in available(names, experiment)]
+    return {**{key: float(np.mean([r[key] for r in runs])) for key in runs[0]}, "seeds": len(runs)}
 
 
 def result_report(split: dict) -> None:
-    """The generalisation figure and table of every model whose two checkpoints have predicted."""
-    models = [m for m in MODELS if all((output_dir(NAME) / f"{n}.pkl").exists() for n in (m, m + SUFFIX))]
-    full = {m: scores(split, m) for m in models}
-    ours = {m: scores(split, m + SUFFIX) for m in models}
-    keep = {m: retention(ours[m]["top1"]["seen"], ours[m]["top1"]["held-out"]) for m in models}
-    top = max(float(ours[m]["top1"][p].mean()) for m in models for p in PARTS)
-    columns = "".join(
-        rf"\addplot[ybar, bar width=9pt, bar shift={shift}pt, fill={color(m)}{tint}, draw={color(m)}{pattern(m) * (p == 'held-out')}, "
-        rf"forget plot] coordinates {{({k},{ours[m]['top1'][p].mean():.4f})}};"
-        for k, m in enumerate(models) for p, shift, tint in (("seen", -5, "!35"), ("held-out", 5, ""))
-    )
-    labels = "".join(rf"\node[font=\scriptsize, anchor=south] at (axis cs:{k},{ours[m]['top1']['seen'].mean() + 0.01:.4f}) "
-                     rf"{{{keep[m][0]:.2f}}};" for k, m in enumerate(models))
-    held_distance = np.array([split["distance"][s] for s in split["signature"]["held-out"]])
-    distances = range(1, FAR + 1)
-    binned = np.minimum(held_distance, FAR)
-    lines = "".join(
-        rf"\addplot[color={color(m)}, mark={mark(m)}, thick] coordinates {{"
-        + " ".join(f"({d},{ours[m]['top1']['held-out'][binned == d].mean():.4f})" for d in distances
-                   if (binned == d).sum() >= 30) + rf"}};\addlegendentry{{{DISPLAY_NAMES[m]}}}"
-        for m in models
-    )
-    body = (
-        r"\begin{tikzpicture}\begin{groupplot}[group style={group size=2 by 1, horizontal sep=60pt}, " + AXIS
-        + r", width=8.4cm, height=5.6cm]"
-        + rf"\nextgroupplot[title={{(a) Top-1 on the seen (light) and the held-out (dark) part}}, ylabel={{top-1}}, "
-          rf"ymin=0, ymax={min(1.0, top + 0.12):.2f}, xtick={{0,...,{len(models) - 1}}}, xticklabels={{"
-        + ",".join(DISPLAY_NAMES[m] for m in models)
-        + r"}, xticklabel style={rotate=25, anchor=north east, font=\scriptsize}, enlarge x limits=0.15]"
-        + columns + labels
-        + rf"\nextgroupplot[title={{(b) Held-out top-1 against distance to training}}, xlabel={{moves to add or remove}}, "
-          rf"ylabel={{top-1 on the held-out part}}, ymin=0, legend columns=2, "
-          rf"legend style={{at={{(0.5,-0.28)}}, anchor=north}}, xtick={{1,...,{FAR}}}, xticklabels={{"
-        + ",".join([str(d) for d in distances][:-1] + [rf"$\geq${FAR}"]) + "}]" + lines
-        + r"\end{groupplot}\end{tikzpicture}"
-    )
-    caption = (
-        r"Models retrained on the move-signature split and scored under the protocol of the paper's table. (a) "
-        r"Top-1 on the seen part, the test steps whose signature occurs in training, and on the held-out part, the "
-        r"test steps whose signature was removed from training. The number above each pair is the retention, the "
-        r"held-out top-1 as a share of the seen top-1. Arrow Flow Matching and Discrete FlowER share the network, "
-        r"the data and the training recipe and differ only in the head. (b) Top-1 on the held-out part against the "
-        r"fewest moves to add or remove to turn a step's signature into a training signature, for bins of at least "
-        r"30 steps."
-    )
-    save_figure(output_dir(NAME) / "generalisation", body, caption, "18cm")
-
+    """The generalisation table of every model with a full-data and a retrained run, averaged over the seeds."""
+    names = lambda m: [seeded(m + SUFFIX, seed) for seed in SEEDS]
+    models = [m for m in MODELS if available([m]) and available(names(m))]
+    runs = {m: (averaged(split, [m]), averaged(split, names(m))) for m in models}
+    point = lambda v: (v, v, v)
     cells = [
-        [*(stat for run in (full[m], ours[m]) for stat in (
-            bootstrap(run["top1"]["seen"]), bootstrap(run["top1"]["held-out"]),
-            retention(run["top1"]["seen"], run["top1"]["held-out"]), bootstrap(run["branch"]["held-out"]))),
-         bootstrap(ours[m]["valid"]["held-out"]), bootstrap(ours[m]["conserved"]["held-out"])]
+        [*(point(value) for run in runs[m] for value in (
+            run["top1/seen"], run["top1/held-out"], run["top1/held-out"] / run["top1/seen"], run["branch/held-out"])),
+         *(point(runs[m][1][q]) for q in ("valid/held-out", "electron/held-out", "atom/held-out", "proton/held-out"))]
         for m in models
     ]
-    rows = ranked_cells(cells, [True] * len(models))
+    rows = ranked_cells(cells, [True] * len(models), show=lambda v: f"{v[0]:.3f}")
     table = (
-        r"\begin{tabular}{@{}lcccccccccc@{}}\toprule & \multicolumn{4}{c}{trained on the full split} & "
-        r"\multicolumn{6}{c}{trained on the move-signature split} \\ \cmidrule(lr){2-5}\cmidrule(l){6-11} "
-        r"model & seen & held-out & retention & any product & seen & held-out & retention & any product & "
-        r"validity & conservation \\ \midrule "
+        r"\begin{tabular}{@{}lcccccccccccc@{}}\toprule & \multicolumn{4}{c}{trained on the full split} & "
+        r"\multicolumn{8}{c}{trained on the move-signature split} \\ \cmidrule(lr){2-5}\cmidrule(l){6-13} "
+        r"model & seen & held-out & ret. & any & seen & held-out & ret. & any & valid. & elec. & atom & prot. \\ "
+        r"\midrule "
         + " ".join(f"{DISPLAY_NAMES[m]} & " + " & ".join(r) + r" \\" for m, r in zip(models, rows))
         + r" \bottomrule\end{tabular}"
     )
     caption = (
         rf"Top-1 on the {len(split['parts']['seen']):,} seen and the {len(split['parts']['held-out']):,} held-out test "
         r"steps of the move-signature split, for each model trained on the full training split and retrained on the "
-        r"split. The retention is the held-out top-1 as a share of the seen top-1. \emph{Any product} is the held-out "
-        r"top-1 when a candidate counts as correct if it is any product the data record for the step's reactant. "
-        r"Validity and conservation are taken on the held-out part. Conservation is the mean of the electron, "
-        r"heavy-atom and proton checks, as in the paper's composite score. For the models trained on the "
-        r"full split it measures how hard the held-out steps are when their signatures are seen in training. For "
-        r"the retrained models it measures how well a model predicts steps whose combination of moves it has never "
-        r"seen. Validity is the share of candidates that parse as molecules. Intervals are 95\% bootstrap "
-        r"intervals over steps." + PLACES_NOTE
+        r"split, averaged over the training seeds of the retrained runs. The retention is the held-out top-1 as a share "
+        r"of the seen top-1. For the models trained on the full split it measures how hard the held-out steps are when "
+        r"their signatures are seen in training. For the retrained models it measures how well a model predicts steps "
+        r"whose combination of moves it has never seen. \emph{Any product} is the held-out top-1 when a candidate "
+        r"counts as correct if it is any product the data record for the step's reactant. Validity, electron "
+        r"conservation and conservation, the mean of the electron, heavy-atom and proton checks, are taken on the "
+        r"held-out part." + PLACES_NOTE
     )
     save_figure(output_dir(NAME) / "generalisation_table", table, caption, "20cm")
+    write_table("g8_table", table)
 
 
 def predicted_signature(pair: tuple[str, str]) -> tuple | None:
@@ -759,48 +750,43 @@ def diagnosis_report(split: dict) -> None:
 
 
 def fewshot_report(split: dict) -> None:
-    """Held-out and seen top-1 of the controlled pair against the examples per held-out signature.
+    """Held-out and seen top-1 of every model against the examples per held-out signature, averaged over the seeds.
 
-    Panel (a) takes every step, panel (b) only the steps whose reactant has one
-    recorded product, where no choice between recorded reactions is involved.
+    Panel (a) takes every step, panel (b) only the held-out steps whose reactant
+    has one recorded product, where no choice between recorded reactions is
+    involved.
     """
     budget = (0, *SHOTS)
-    run = lambda m, k: m + SUFFIX + (f"_k{k}" if k else "")
-    ready = {m: [k for k in budget if (output_dir(NAME) / f"{run(m, k)}.pkl").exists()] for m in PAIR}
-    hits = {(m, k): scores(split, run(m, k)) for m in PAIR for k in ready[m]}
-    stats = {(m, k, only): {p: bootstrap(h["top1"][p][h["unique"][p] | (not only)]) for p in PARTS}
-             for (m, k), h in hits.items() for only in (False, True)}
-
-    def lines(only: bool, legend: bool) -> str:
-        return "".join(
-            rf"\addplot[color={color(m)}, mark={mark(m)}, thick{', densely dashed' if p == 'seen' else ''}, "
-            rf"error bars/.cd, y dir=both, y explicit] coordinates {{"
-            + " ".join(f"({budget.index(k)},{stats[m, k, only][p][0]:.4f}) +- "
-                       f"(0,{(stats[m, k, only][p][2] - stats[m, k, only][p][1]) / 2:.4f})" for k in ready[m])
-            + "};" + (rf"\addlegendentry{{{DISPLAY_NAMES[m]}, {p}}}" if legend else "")
-            for m in PAIR for p in PARTS
-        )
-
-    panel = lambda title, only: (
+    names = lambda m, k: [seeded(m + SUFFIX, seed) + (f"_k{k}" if k else "") for seed in SEEDS]
+    stats = {(m, k): averaged(split, names(m, k)) for m in MODELS for k in budget if available(names(m, k))}
+    line = lambda m, quantity, style: (
+        rf"\addplot[color={color(m)}, mark={mark(m)}, thick{style}] coordinates {{"
+        + " ".join(f"({budget.index(k)},{stats[m, k][quantity]:.4f})" for k in budget if (m, k) in stats) + "};")
+    models = [m for m in MODELS if (m, 0) in stats]
+    panel = lambda title, plots: (
         rf"\nextgroupplot[title={{{title}}}, xlabel={{examples per held-out signature}}, ylabel={{top-1}}, "
-        rf"ymin=0, ymax=1, xtick={{0,...,{len(budget) - 1}}}, xticklabels={{{','.join(map(str, budget))}}}]"
-        + lines(only, not only))
+        rf"ymin=0, ymax=1, xtick={{0,...,{len(budget) - 1}}}, xticklabels={{{','.join(map(str, budget))}}}]" + plots)
     body = (
         r"\begin{tikzpicture}\begin{groupplot}[group style={group size=2 by 1, horizontal sep=50pt}, " + AXIS
         + r", width=8cm, height=6cm, legend style={at={(0.97,0.03)}, anchor=south east}]"
-        + panel("(a) All steps", False) + panel("(b) Steps whose reactant has one recorded product", True)
+        + panel("(a) All steps", "".join(line(m, "top1/held-out", "") + rf"\addlegendentry{{{DISPLAY_NAMES[m]}}}"
+                                         + line(m, "top1/seen", ", densely dashed, forget plot") for m in models))
+        + panel("(b) Steps whose reactant has one recorded product",
+                "".join(line(m, "unique/held-out", "") for m in models))
         + r"\end{groupplot}\end{tikzpicture}"
     )
     caption = (
         r"Few-shot adaptation to the held-out signatures of the move-signature split. Each model trained on the split "
         rf"is fine-tuned on $k$ training steps of each held-out signature together with {REPLAY:,} replayed seen steps, "
-        r"with one recipe for both models, and $k = 0$ is the model before fine-tuning. Solid lines give the top-1 on "
-        r"the held-out part and dashed lines on the seen part, with 95\% bootstrap intervals. The checkpoint is chosen "
-        r"by the loss on the validation steps with a held-out signature, which are disjoint from the test steps. (a) "
-        r"Every step. (b) Only the steps whose reactant has one product recorded in the data. On the other steps the "
-        r"reactant reacts in several recorded ways, and the top-1 also measures which of them a model ranks first."
+        r"with one recipe for every model, and $k = 0$ is the model before fine-tuning. Solid lines give the top-1 on "
+        r"the held-out part and dashed lines on the seen part, averaged over the training seeds. The checkpoint is "
+        r"chosen by the loss on the validation steps with a held-out signature, which are disjoint from the test "
+        r"steps. (a) Every step. (b) Only the held-out steps whose reactant has one product recorded in the data. On "
+        r"the other steps the reactant reacts in several recorded ways, and the top-1 also measures which of them a "
+        r"model ranks first."
     )
     save_figure(output_dir(NAME) / "fewshot", body, caption, "17cm")
+    save_body(PAPER_FIGS / "g8_fewshot", body)
 
 
 def report() -> None:
@@ -824,15 +810,15 @@ def main() -> None:
         save_results(NAME, diagnose(args[1]), f"{args[1]}_diagnosis.pkl")
     elif args[:1] == [MASKS_FLAG]:
         shot_masks()
-    elif args[:1] == [FOLLOWUP_FLAG]:
-        submit_followup()
     elif args[:1] == [REPREDICT_FLAG]:
-        submit_predictions(NAME, [*MODELS, *(m + SUFFIX for m in MODELS),
-                                  *(m + SUFFIX + f"_k{k}" for m in PAIR for k in SHOTS)])
+        submit_predictions(NAME, [m for m in MODELS if (output_dir(NAME) / f"{m}.pkl").exists()] + [
+            name for m in MODELS for seed in SEEDS for name in (seeded(m + SUFFIX, seed),
+                                                                *(f"{seeded(m + SUFFIX, seed)}_k{k}" for k in SHOTS))
+            if (output_dir(NAME) / f"{name}.pkl").exists()])
     elif args[:1] == [REPORT_ONLY_FLAG]:
         report()
     else:
-        submit_all()
+        submit_missing()
 
 
 if __name__ == "__main__":

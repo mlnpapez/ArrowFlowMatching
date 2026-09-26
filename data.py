@@ -410,7 +410,9 @@ class MechDataModule(pl.LightningDataModule):
             # the fine-tuning steps, so that the model keeps seeing its original
             # task; they enter the training cache key.
             tags = self.cfg.data.get("tags")
-            tag_key = (tuple(tags), "mechanisms") if tags else ()
+            # The seed chooses the held-out mechanisms and the replayed steps, so it
+            # enters the key of a tagged run.
+            tag_key = (tuple(tags), "mechanisms", self.cfg.seed) if tags else ()
             replay = self.cfg.data.get("replay", 0)
             replay_key = (("replay", replay),) if replay else ()
             if tags:

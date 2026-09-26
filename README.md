@@ -228,27 +228,27 @@ python -m scripts.experiment_i4 --report-only        # redraw from the stored re
 
 I1 to I5 and I7 use only models whose own process can be read as curly arrows: Arrow Flow Matching (its moves), ELECTRO (its electron path) and Discrete and Continuous FlowER (their chain of states).
 
-## The move-signature split (G8)
+## Generalisation: the move-signature split (G8) and data efficiency (G4)
 
-`scripts/experiment_g8.py` tests whether a model predicts steps whose combination of arrows never occurs in training. The move signature of a step is the multiset of its moves, each written as its type and the elements of its two atoms. A tenth of the signatures is held out in each decade of training frequency, and every training and validation step with a held-out signature is removed. A signature is held out only if each of its moves still occurs in a kept training signature, so the held-out steps are new combinations of known arrows.
+`scripts/experiment_g8.py` tests whether a model predicts steps whose combination of arrows never occurs in training. The move signature of a step is the multiset of its moves, each written as its type and the elements of its two atoms. A tenth of the signatures is held out in each decade of training frequency, and every training and validation step with a held-out signature is removed. A signature is held out only if each of its moves still occurs in a kept training signature, so the held-out steps are new combinations of known arrows. Each model retrained on the split is then fine-tuned on 1, 10 and 100 training steps of each held-out signature. `scripts/experiment_g4.py` trains the same models on 1% and 10% of the training split.
 
 ```bash
-python -m scripts.experiment_g8                  # split, five trainings, ten predictions, report
-python -m scripts.experiment_g8 --report-only    # redraw from what has finished (on a compute node)
+python -m scripts.experiment_g8                  # every missing stage of G8, for every model and seed
+python -m scripts.experiment_g4                  # every missing stage of G4, for every model and seed
+python -m scripts.experiment_g4 --report-only    # the paper's table and figure, and the G4 outputs (on a compute node)
+python -m scripts.experiment_g8 --report-only    # the G8 outputs (on a compute node)
 ```
 
-The split is a pair of masks, `outputs/experiment_g8/split.npz`, that `train.py` reads through `+data.split=`, so the trainings reuse the featurisation caches of the full split. Arrow Flow Matching and Discrete FlowER train with the data-parallel recipe of `configs/model/afm.yaml` and differ only in the head. Continuous FlowER, MechT5 and the Molecular Transformer train with their own settings for the same number of epochs. The runs go to `outputs/runs/<model>_nano_g8/`. Each retrained model and its full-data nano checkpoint predict a seen and a held-out part of the test split.
+Both commands submit only the stages whose outputs are missing, so they can be run again after a failure. The splits are pairs of masks, `outputs/experiment_g8/split.npz` and `outputs/experiment_g4/train_<share>.npz`, that `train.py` reads through `+data.split=`, so the trainings reuse the featurisation caches of the full split. The four models whose process reads as curly arrows (ELECTRO, Continuous FlowER, Discrete FlowER and Arrow Flow Matching) are trained with three seeds. Discrete FlowER and Arrow Flow Matching share the recipe of `configs/model/afm.yaml` and differ only in the head. The runs go to `outputs/runs/<model>_nano_g8[_s<seed>][_k<examples>]/` and `outputs/runs/<model>_nano_g4_<share>[_s<seed>]/`. Every prediction records top-1, validity and the three conservation checks on a seen and a held-out part of the test split.
 
 | output | contents |
 |---|---|
-| `outputs/experiment_g8/split_figure.pdf` | Signatures per frequency decade, moves per step, distance of the held-out signatures to training, reactant similarity to training |
-| `outputs/experiment_g8/split_table.pdf` | Counts of the split |
-| `outputs/experiment_g8/generalisation.pdf` | Top-1 on the seen and held-out parts, and held-out top-1 against the distance to training |
-| `outputs/experiment_g8/generalisation_table.pdf` | Top-1, retention and validity of the full-data and the retrained models |
+| `paper/figs/shift_table.tex`, `paper/figs/shift.pdf` | The paper's table and figure of the generalisation question, averaged over the seeds |
+| `paper/figs/g8_split.pdf`, `paper/figs/g8_split_table.tex` | Why the split is meaningful: signatures per frequency decade, moves per step, distance to training, reactant similarity, counts |
+| `paper/figs/g8_table.tex` | Top-1, retention, validity and conservation of the full-data and the retrained models |
+| `paper/figs/g8_fewshot.pdf` | Top-1 after fine-tuning on 1, 10 and 100 examples per held-out signature |
+| `paper/figs/g4_table.tex` | Top-1, validity and conservation against the share of the training split |
 | `outputs/experiment_g8/diagnosis_table.pdf` | What the flow models predict on held-out steps, and the likelihood Arrow Flow Matching gives the reference |
-| `outputs/experiment_g8/fewshot.pdf` | The pair fine-tuned on 1, 10 and 100 examples per held-out signature |
-
-`python -m scripts.experiment_g8 --followup` submits the diagnosis and the few-shot fine-tunings. `scripts/experiment_g4.py` trains the same pair on 1% and 10% of the training split with the optimiser of Arrow Flow Matching, and draws `outputs/experiment_g4/data_efficiency.pdf` and `data_efficiency_table.pdf`.
 
 ## Metrics
 

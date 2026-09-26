@@ -24,11 +24,13 @@ Run from the repository root::
 
     python -m scripts.experiment_finetune                          # fine-tune, dump and report every run
     python -m scripts.experiment_finetune polar_replay --after 1   # some runs, once job 1 has ended
-    python -m scripts.experiment_finetune --select afm polar        # keep the best rate of one run
+    python -m scripts.experiment_finetune curated_replay s1 s2      # those runs with seeds 1 and 2
+    python -m scripts.experiment_finetune --select afm_finetuned_polar  # keep the best rate of one run
     python -m scripts.experiment_finetune --report-only            # the table and the figure
 
 Outputs in ``outputs/experiment_finetune``: ``finetune_accuracy`` and ``finetune_tradeoff``.
 """
+import re
 import sys
 
 import numpy as np
@@ -36,9 +38,9 @@ import torch
 
 from scripts.utils import (
     AFTER_FLAG, ANALYSIS_CPU, ANALYSIS_GPU, ANALYSIS_MEM, ANALYSIS_SIZE, FINETUNE_LABELS, FINETUNE_MODELS,
-    FINETUNE_SETS, FINETUNE_STYLES, GPU, NATIVE_RUNS, PLACES_NOTE, REPLAY, REPORT_ONLY_FLAG, ROOT,
-    SIZES, bootstrap, colored, finetuned, group_rule, interval, load_dump, load_truth, output_dir,
-    places, random_part, save_figure, save_results, submit, table_label,
+    FINETUNE_SETS, FINETUNE_STYLES, FINETUNED, GPU, NATIVE_RUNS, PLACES_NOTE, REPLAY, REPORT_ONLY_FLAG, ROOT,
+    SIZES, base_model, bootstrap, colored, finetuned, group_rule, interval, load_dump, load_truth, output_dir,
+    places, random_part, save_figure, save_results, seeded, split_seed, submit, table_label,
 )
 
 NAME = "experiment_finetune"
@@ -62,18 +64,26 @@ PARTS = (("random part", random_part),) + tuple(
     ("curated", lambda step: step[2] in CURATED_TAGS),)
 
 
-def trial(model: str, variant: str, rate: float) -> str:
-    """The run directory of ``model`` fine-tuned on the step set ``variant`` at learning rate ``rate``."""
-    return f"{finetuned(f'{model}_{ANALYSIS_SIZE}', variant)}_lr{rate:g}"
+def run_dir(key: str) -> str:
+    """The run directory a fine-tuned, possibly seeded key is read from."""
+    model = base_model(key)
+    return f"{model}_{ANALYSIS_SIZE}{key[len(model):]}"
 
 
-def command(model: str, variant: str, rate: float) -> str:
-    """The command that fine-tunes ``model`` on the step set ``variant`` at learning rate ``rate``."""
-    run = f"{model}_{ANALYSIS_SIZE}"
-    return (f"python train.py model={model} model_name={trial(model, variant, rate)} "
-            f"{' '.join(SIZES[model][ANALYSIS_SIZE])} +finetune_from=outputs/runs/{run}/checkpoints/best.ckpt "
-            f"+data.tags={FINETUNE_SETS[variant][0]} +data.replay={FINETUNE_SETS[variant][1]} ++model.lr={rate:g} "
-            f"{' '.join(RECIPE)}\n")
+def trial(key: str, rate: float) -> str:
+    """The run directory of the fine-tuning ``key`` at learning rate ``rate``."""
+    return f"{run_dir(key)}_lr{rate:g}"
+
+
+def command(key: str, rate: float) -> str:
+    """The command of the fine-tuning ``key`` at learning rate ``rate``, its seed choosing the held-out and replayed steps."""
+    model = base_model(key)
+    unseeded, seed = split_seed(key)
+    tags, replay = FINETUNE_SETS[unseeded.removeprefix(f"{model}{FINETUNED}_")]
+    return (f"python train.py model={model} model_name={trial(key, rate)} seed={seed} "
+            f"{' '.join(SIZES[model][ANALYSIS_SIZE])} "
+            f"+finetune_from=outputs/runs/{model}_{ANALYSIS_SIZE}/checkpoints/best.ckpt "
+            f"+data.tags={tags} +data.replay={replay} ++model.lr={rate:g} {' '.join(RECIPE)}\n")
 
 
 def best_score(run: str) -> float:
@@ -84,14 +94,14 @@ def best_score(run: str) -> float:
                 if k.startswith("ModelCheckpoint"))
 
 
-def select(model: str, variant: str) -> None:
+def select(key: str) -> None:
     """Link the run of the best learning rate under the fine-tuned key the experiments read, and record it."""
-    scores = {rate: best_score(trial(model, variant, rate)) for rate in RATES}
+    scores = {rate: best_score(trial(key, rate)) for rate in RATES}
     rate = max(scores, key=scores.get)
-    link = ROOT / "outputs" / "runs" / finetuned(f"{model}_{ANALYSIS_SIZE}", variant)
+    link = ROOT / "outputs" / "runs" / run_dir(key)
     link.unlink(missing_ok=True)
-    link.symlink_to(trial(model, variant, rate))
-    save_results(NAME, {"scores": scores, "rate": rate}, f"{finetuned(model, variant)}.pkl")
+    link.symlink_to(trial(key, rate))
+    save_results(NAME, {"scores": scores, "rate": rate}, f"{key}.pkl")
 
 
 def report() -> None:
@@ -177,23 +187,22 @@ def main() -> None:
         report()
         return
     if SELECT_FLAG in args:
-        select(*args[args.index(SELECT_FLAG) + 1:][:2])
+        select(args[args.index(SELECT_FLAG) + 1])
         return
     after = args[args.index(AFTER_FLAG) + 1] if AFTER_FLAG in args else ""
     models = [m for m in args if m in FINETUNE_MODELS] or list(FINETUNE_MODELS)
     variants = [v for v in args if v in FINETUNE_SETS] or list(FINETUNE_SETS)
+    seeds = [int(a[1:]) for a in args if re.fullmatch(r"s\d+", a)] or [0]
     dumps = []
-    for model in models:
-        for variant in variants:
-            key = finetuned(model, variant)
-            trials = [submit(f"{NAME}_{key}_lr{rate:g}", ANALYSIS_GPU, ANALYSIS_MEM, command(model, variant, rate),
-                             gres=GPU, after=after, kind="afterany") for rate in RATES]
-            chosen = submit(f"{NAME}_{key}_select", ANALYSIS_CPU, ANALYSIS_MEM,
-                            f"python -m scripts.{NAME} {SELECT_FLAG} {model} {variant}\n", after=":".join(trials))
-            dumps.append(submit(f"experiment_dump_{key}", ANALYSIS_GPU, ANALYSIS_MEM,
-                                f"python -m scripts.experiment_dump --run {key}\n", gres=GPU, after=chosen))
-            print(f"Submitted the fine-tuning of {key} ({' '.join(trials)}), its selection ({chosen}) "
-                  f"and its dump ({dumps[-1]})")
+    for key in (seeded(finetuned(m, v), s) for m in models for v in variants for s in seeds):
+        trials = [submit(f"{NAME}_{key}_lr{rate:g}", ANALYSIS_GPU, ANALYSIS_MEM, command(key, rate), gres=GPU,
+                         after=after, kind="afterany") for rate in RATES]
+        chosen = submit(f"{NAME}_{key}_select", ANALYSIS_CPU, ANALYSIS_MEM,
+                        f"python -m scripts.{NAME} {SELECT_FLAG} {key}\n", after=":".join(trials))
+        dumps.append(submit(f"experiment_dump_{key}", ANALYSIS_GPU, ANALYSIS_MEM,
+                            f"python -m scripts.experiment_dump --run {key}\n", gres=GPU, after=chosen))
+        print(f"Submitted the fine-tuning of {key} ({' '.join(trials)}), its selection ({chosen}) "
+              f"and its dump ({dumps[-1]})")
     last = submit(f"{NAME}_report", ANALYSIS_CPU, ANALYSIS_MEM, f"python -m scripts.{NAME} {REPORT_ONLY_FLAG}\n",
                   after=":".join(dumps), kind="afterany")
     print(f"Submitted the report ({last})")

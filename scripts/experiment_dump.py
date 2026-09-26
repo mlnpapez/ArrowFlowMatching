@@ -47,11 +47,12 @@ from models.afm import _emit
 from models.base import Score
 from models.recon import rank_mapped, reconstruct
 from scripts.utils import (
-    AFTER_FLAG, ANALYSIS_CPU, ANALYSIS_GPU, ANALYSIS_MEM, ANALYSIS_SIZE, BUDGET, DISPLAY_NAMES, FINETUNE_MODELS,
-    FINETUNE_SETS, GPU, MAPPED_MODELS, PAPER_PROTOCOL, REPORT_ONLY_FLAG, ROOT, RUN_FLAG, TABLE_MODELS, TABLE_RULE,
+    AFTER_FLAG, ANALYSIS_CPU, ANALYSIS_GPU, ANALYSIS_MEM, ANALYSIS_SIZE, ARROW_SEEDS, BUDGET, DISPLAY_NAMES,
+    FINETUNE_MODELS, FINETUNE_SETS, GPU, MAPPED_MODELS, PAPER_PROTOCOL, REPORT_ONLY_FLAG, ROOT, RUN_FLAG, TABLE_MODELS,
+    TABLE_RULE,
     afm_trace, analysis_subset, autocast, base_model, batches, bootstrap, captioned, chain_uncertainty, colored,
     compile_pdf, document, electro_candidates, finetuned, load_dump, load_model, load_results, load_truth, places,
-    pmap, random_part, result_record, save_results, submit, top_chain, why_inexpressible,
+    pmap, random_part, result_record, save_results, seeded, submit, top_chain, why_inexpressible,
 )
 
 NAME = "experiment_dump"
@@ -273,7 +274,8 @@ def main() -> None:
         report(summary)
     else:
         after = args[args.index(AFTER_FLAG) + 1] if AFTER_FLAG in args else ""
-        known = (*TABLE_MODELS, *(finetuned(m, v) for m in FINETUNE_MODELS for v in FINETUNE_SETS))
+        runs = [k for m in FINETUNE_MODELS for k in [m] + [finetuned(m, v) for v in FINETUNE_SETS]]
+        known = (*TABLE_MODELS, *(seeded(k, s) for k in runs for s in ARROW_SEEDS))
         models = [m for m in args if m in known] or list(TABLE_MODELS)
         jobs = [
             submit(f"{NAME}_{m}", ANALYSIS_GPU, ANALYSIS_MEM, f"python -m scripts.{NAME} {RUN_FLAG} {m}\n", gres=GPU,

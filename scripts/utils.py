@@ -194,7 +194,8 @@ def submit(
     return sbatch(script)
 
 
-def submit_multi_gpu(job: str, command: str, devices: int, after: str = "", logs: str = LOGS) -> str:
+def submit_multi_gpu(job: str, command: str, devices: int, after: str = "", logs: str = LOGS,
+                     links: int = MULTI_LINKS) -> str:
     """Submit a data-parallel training chain and return the id of its last link.
 
     One process per GPU is launched by ``srun``, without CPU binding, which a job
@@ -213,6 +214,8 @@ def submit_multi_gpu(job: str, command: str, devices: int, after: str = "", logs
         Job id the first link waits on, or empty for none.
     logs : str
         Log directory relative to the repository root.
+    links : int
+        Jobs of the chain; one suffices for a run that fits a single walltime.
 
     Returns
     -------
@@ -220,10 +223,10 @@ def submit_multi_gpu(job: str, command: str, devices: int, after: str = "", logs
         The job id of the last link.
     """
     gres = f"#SBATCH --gres=gpu:{devices}\n#SBATCH --ntasks-per-node={devices}"
-    for link in range(MULTI_LINKS):
+    for link in range(links):
         after = submit(job, TRAIN_MULTI, str(devices * int(MEM)), f"srun --cpu-bind=none {command}\n", gres=gres,
                        after=after, kind="afterany", logs=logs)
-        print(f"Submitted {job} on {devices} GPUs, link {link + 1}/{MULTI_LINKS}, as job {after}")
+        print(f"Submitted {job} on {devices} GPUs, link {link + 1}/{links}, as job {after}")
     return after
 
 
@@ -912,6 +915,10 @@ FINETUNE_LABELS = {"polar": "fine-tuned on polar steps", "polar_replay": "fine-t
 #: How figures draw each fine-tuning run: its colour and its mark, open for a replay run.
 FINETUNE_STYLES = {"polar": ("elec", "square*"), "polar_replay": ("elec", "square"), "curated": ("okc", "*"),
                    "curated_replay": ("okc", "o")}
+#: The seeds the interpretability table is averaged over: each repeats the
+#: fine-tuning, the decoding and the sampling of mechanisms, from the one trained
+#: checkpoint of every model.
+ARROW_SEEDS = (0, 1, 2)
 #: The models fine-tuned: the four whose own process can be read as arrows.
 FINETUNE_MODELS = ("electro", "flower", "flower_discrete", "afm")
 
@@ -922,8 +929,25 @@ def finetuned(model: str, variant: str) -> str:
 
 
 def base_model(name: str) -> str:
-    """The model key a possibly fine-tuned key starts from."""
-    return name.split(FINETUNED)[0]
+    """The model key a possibly fine-tuned or seeded key starts from."""
+    return split_seed(name)[0].split(FINETUNED)[0]
+
+
+#: Suffix of a key repeated with another seed, followed by the seed.  A seeded
+#: fine-tuned key names a fine-tuning run of that seed, decoded with it; a seeded
+#: key of a model as trained decodes its one checkpoint with that seed.
+SEEDED = "_s"
+
+
+def seeded(key: str, seed: int) -> str:
+    """The key of ``key`` repeated with ``seed``; seed 0 is the key itself."""
+    return f"{key}{SEEDED}{seed}" if seed else key
+
+
+def split_seed(key: str) -> tuple[str, int]:
+    """A key without its seed, and the seed."""
+    unseeded, seed = re.fullmatch(rf"(.*?)(?:{SEEDED}(\d+))?", key).groups()
+    return unseeded, int(seed or 0)
 
 
 #: Every native source followed by its fine-tuned runs, the key of each run and
@@ -951,7 +975,8 @@ def load_model(model: str, size: str = ANALYSIS_SIZE, trained: bool = True, over
     ----------
     model : str
         Model key of :data:`SIZES`, or such a key with a run suffix appended, such
-        as :data:`FINETUNED` for its fine-tuned run.
+        as :data:`FINETUNED` for its fine-tuned run, and possibly a seed
+        (:func:`seeded`), which also seeds the sampler.
     size : str
         Width on the ladder.
     trained : bool
@@ -966,8 +991,10 @@ def load_model(model: str, size: str = ANALYSIS_SIZE, trained: bool = True, over
         ``(network, collate, cfg)``: the network in eval mode, the evaluation
         collate of its config, and the composed config.
     """
+    unseeded, seed = split_seed(model)
     base = max((m for m in SIZES if model.startswith(m)), key=len)
-    run = f"{base}_{size}{model[len(base):]}"
+    # A seeded fine-tuned key has a run of its own; a seeded model as trained reuses its one checkpoint.
+    run = f"{base}_{size}{(model if FINETUNED in model else unseeded)[len(base):]}"
     with initialize(config_path="../configs", version_base=None):
         cfg = compose(
             config_name="default_eval",
@@ -979,6 +1006,7 @@ def load_model(model: str, size: str = ANALYSIS_SIZE, trained: bool = True, over
                             map_location="cpu", weights_only=False)
     network.on_load_checkpoint(checkpoint)
     network.load_state_dict(checkpoint["state_dict"] if trained else network.state_dict())
+    torch.manual_seed(seed)
     collate = hydra.utils.instantiate(cfg.model.collate_fn, eval_mode=True)
     return network.eval().to(DEVICE), collate, cfg
 
@@ -1160,17 +1188,25 @@ def native_arrows(name: str, records: list[dict], steps: list, index: list[int])
     return [next(native) if u else None for u in usable]
 
 
-def native_sources(truth: dict, index: list[int]) -> tuple[dict, dict]:
-    """Every native source of arrows on the given steps, and whether its model's top-1 is right.
+def native_sources(truth: dict, index: list[int], names: list[str]) -> tuple[dict, dict]:
+    """Native sources of arrows on the given steps, and whether each model's top-1 is right.
+
+    Parameters
+    ----------
+    truth : dict
+        The analysis subset and its answers.
+    index : list of int
+        Steps to read.
+    names : list of str
+        Keys of :data:`NATIVE_RUNS`, possibly seeded.
 
     Returns
     -------
     arrows, correct : dict
-        Per key of :data:`NATIVE_RUNS`, one arrow multiset (or None) and one
-        boolean per step.
+        Per key, one arrow multiset (or None) and one boolean per step.
     """
     arrows, correct = {}, {}
-    for name in NATIVE_RUNS:
+    for name in names:
         records = load_dump(name)
         arrows[name] = native_arrows(name, records, truth["steps"], index)
         correct[name] = [bool(records[i]["ranked"]) and records[i]["ranked"][0] == truth["product"][i] for i in index]
