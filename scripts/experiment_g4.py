@@ -37,11 +37,11 @@ import sys
 import numpy as np
 
 from scripts.experiment_g8 import (
-    AFM_CONFIG, LONG_ANY, MASKS_FLAG, MODELS, PAIR, PAPER_FIGS, PARTS, REPREDICT_FLAG, SEEDS, SHOTS, SUFFIX, available,
+    AFM_CONFIG, LONG_ANY, MASKS_FLAG, MODELS, PAIR, PARTS, REPREDICT_FLAG, SEEDS, SHOTS, SUFFIX, available,
     averaged, done, predict, predict_job, recipe, seeded, submit_predictions, write_table,
 )
 from scripts.utils import (
-    ANALYSIS_CPU, ANALYSIS_MEM, DISPLAY_NAMES, GPU, MEM, PLACES_NOTE, PLOT, REPORT_ONLY_FLAG, ROOT, RUN_FLAG, SIZES,
+    ANALYSIS_CPU, ANALYSIS_MEM, DISPLAY_NAMES, GPU, MEM, PAPER_FIGS, PLACES_NOTE, PLOT, REPORT_ONLY_FLAG, ROOT, RUN_FLAG, SIZES,
     color, load_results, mark, output_dir, ranked_cells, save_body, save_figure, save_results, submit,
 )
 

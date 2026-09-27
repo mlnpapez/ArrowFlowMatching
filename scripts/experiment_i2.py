@@ -21,7 +21,7 @@ import torch
 from chem import canonical_match_smiles
 from scripts.experiment_dump import afm_candidates
 from scripts.utils import (
-    ANALYSIS_GPU, GPU, ROOT, SOURCE_TAGS, STACKED_LABELS, Scene, afm_trace, autocast, batches, bootstrap,
+    ANALYSIS_GPU, GPU, PAPER_FIGS, ROOT, SOURCE_TAGS, STACKED_LABELS, Scene, afm_trace, autocast, batches, bootstrap,
     electro_candidates, experiment, load_model, load_truth, prefix_states, save_body, save_drawing, save_figure,
     stacked, stacked_rows, step_matrices, trajectory_tikz,
 )
@@ -156,7 +156,7 @@ def report(results: dict) -> None:
         rf"{100 * start_in_centre[0]:.1f}\% unedited."
     )
     save_figure(ROOT / "outputs" / NAME / "counterfactual_outcomes", body, caption, "15cm")
-    save_body(ROOT / "outputs" / NAME / "counterfactual_outcomes_body", body)
+    save_body(PAPER_FIGS / "counterfactual_outcomes", body)
     draw_example(results, kinds_afm)
 
 

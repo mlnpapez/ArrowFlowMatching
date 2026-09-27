@@ -54,7 +54,7 @@ from data import read_steps
 from models.afm import SYMMETRIC, decompose
 from models.recon import rank_mapped
 from scripts.utils import (
-    ANALYSIS_CPU, ANALYSIS_MEM, BUDGET, DATA_ROOT, DISPLAY_NAMES, GPU, MEM, PAPER_PROTOCOL, PLACES_NOTE, PLOT,
+    ANALYSIS_CPU, ANALYSIS_MEM, BUDGET, DATA_ROOT, DISPLAY_NAMES, GPU, MEM, PAPER_FIGS, PAPER_PROTOCOL, PLACES_NOTE, PLOT,
     REPORT_ONLY_FLAG, ROOT, RUN_FLAG, SIZES, autocast, batches, color, load_model,
     load_results, mark, output_dir, pmap, ranked_cells, result_record, save_body, save_figure, save_results,
     step_matrices, submit, submit_multi_gpu,
@@ -110,8 +110,6 @@ FAST_ANY = ("amdgpufast,h200fast", "4:00:00")
 LONG_ANY = ("amdgpu,h200", "23:00:00")
 AFM_CONFIG = OmegaConf.load(ROOT / "configs" / "model" / "afm.yaml")
 SPLIT_PATH = output_dir(NAME) / "split.npz"
-#: Where the paper's tables and figures of the generalisation question go.
-PAPER_FIGS = ROOT / "paper" / "figs"
 #: Morgan fingerprints of the reactants, as in the similarity experiments.
 _FINGERPRINTS = rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=2048)
 

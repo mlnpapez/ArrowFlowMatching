@@ -91,6 +91,8 @@ ANALYSIS_GPU = ("amdgpufast", "4:00:00")
 ANALYSIS_CPU = ("amdfast", "4:00:00")
 
 ROOT = Path(__file__).resolve().parent.parent
+#: Where the paper's generated tables and figures go, each a bare body the paper inputs.
+PAPER_FIGS = ROOT / "paper" / "figs"
 #: Cores per GPU job, which is also the DataLoader's worker count.
 CPUS = 16
 #: Cores for a CPU job that does not load data.
@@ -638,10 +640,9 @@ def save_figure(path: Path, body: str, caption: str, width: str = "12cm") -> Non
 
 
 def save_body(path: Path, body: str) -> None:
-    """Compile a figure body alone to ``path.pdf``, for the paper to set with its own caption."""
-    doc = document()
-    doc.append(NoEscape(body))
-    compile_pdf(doc, path)
+    """Write a figure body alone to ``path.tex``, for the paper to input under its own caption."""
+    path.with_name(path.name + ".tex").write_text(body + "%\n")
+    print(f"Saved {path}.tex")
 
 
 #: Axis options that print each segment of a horizontal stacked bar inside its right end.

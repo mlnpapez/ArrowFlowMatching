@@ -20,7 +20,7 @@ for the paper).
 import numpy as np
 
 from scripts.utils import (
-    ANALYSIS_CPU, ROOT, Scene, bootstrap, changed_atoms, chemist_form, color, experiment, load_dump, load_truth,
+    ANALYSIS_CPU, PAPER_FIGS, ROOT, Scene, bootstrap, changed_atoms, chemist_form, color, experiment, load_dump, load_truth,
     pmap, prefix_states, random_part, save_body, save_drawing, save_figure, step_matrices, trajectory_tikz,
 )
 
@@ -137,7 +137,7 @@ def report(results: dict) -> None:
         r"touch the centre, the value of uncertainty spread evenly."
     )
     save_figure(ROOT / "outputs" / NAME / "move_entropy", body, caption, "17cm")
-    save_body(ROOT / "outputs" / NAME / "move_entropy_body", body)
+    save_body(PAPER_FIGS / "move_entropy", body)
 
     example = results["example"]
     reactant, product, _ = results["example_step"]
