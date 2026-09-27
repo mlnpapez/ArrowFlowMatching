@@ -30,7 +30,7 @@ Run from the repository root::
     python -m scripts.experiment_g4 --report-only      # the figures and the tables
 
 Outputs in ``outputs/experiment_g4``: ``data_efficiency`` and ``data_efficiency_table``;
-in ``paper/figs``: ``shift.pdf`` and ``shift_table.tex``.
+in ``paper/figs``: ``shift.tex`` and ``shift_table.tex``.
 """
 import sys
 
