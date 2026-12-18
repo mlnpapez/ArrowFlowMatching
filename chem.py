@@ -90,7 +90,7 @@ def _traverse_mapped(
     Because the molecule is Kekulized, every bond order is an integer, so the
     off-diagonal of the BE matrix *is* the bond-order adjacency — graph models
     read both their ``bond_order`` input and the reactant BE matrix from this one
-    traversal instead of featurising the molecule twice.  ``atom_scalars`` is
+    traversal.  ``atom_scalars`` is
     ``None`` when ``want_scalars`` is False (matrix-only callers skip the six
     per-atom RDKit property lookups).
 
@@ -223,22 +223,6 @@ def atom_types_from_mol(mol: Chem.Mol) -> np.ndarray:
         Integer array of length ``N`` with :data:`ATOM_TO_IDX` indices.
     """
     return _traverse_mapped(mol, want_scalars=False)[0]
-
-
-def atom_types_from_smiles(smiles: str) -> np.ndarray:
-    """Return per-atom element indices ordered by ``molAtomMapNumber``.
-
-    Parameters
-    ----------
-    smiles : str
-        Atom-mapped SMILES.
-
-    Returns
-    -------
-    np.ndarray
-        Integer array of length ``N`` with :data:`ATOM_TO_IDX` indices.
-    """
-    return atom_types_from_mol(mol_from_mapped_smiles(smiles))
 
 
 def _formal_charge(atom: Chem.Atom, lone_pair_electrons: float) -> int:
@@ -436,11 +420,9 @@ def electron_path(changes: Changes) -> list[int] | None:
     endpoints = [a for a, nbrs in adjacency.items() if len(nbrs) == 1]
     if len(endpoints) != 2:
         return None
-    # An electron path alternates broken/formed bonds but may *start* with either:
-    # a lone-pair-sourced chain forms a bond first.  Try both endpoints as the start
-    # and accept whichever yields a consistent alternation, so add-first chains are
-    # not wrongly rejected (the ordering is inverted by ``path_bond_changes`` using
-    # the reactant BE to fix the first edge's sign).
+    # An electron path alternates broken and formed bonds, and a chain sourced from
+    # a lone pair forms a bond first, so both endpoints are tried as the start and
+    # the one whose alternation is consistent is kept.
     for start in sorted(endpoints):
         path = [start]
         visited_edges: set[frozenset[int]] = set()
@@ -537,41 +519,6 @@ def electro_orient_path(reactant_be: np.ndarray, product_be: np.ndarray) -> list
         if np.allclose(apply_changes(reactant_be, electro_path_to_changes(path, reactant_be)), product_be):
             return path
     return None
-
-
-def path_to_changes(path: list[int]) -> Changes:
-    """Invert electron_path: build full Changes from an atom path.
-
-    The bond deltas are in the same electron units as :func:`extract_changes`
-    and :func:`apply_changes` (i.e. ``+/-2`` per alternating remove/add edge, not
-    ``+/-1`` bond-order steps).  Breaking or forming a bond relocates that bond's
-    pair of electrons, so the per-atom change in bonding electrons is compensated
-    by an equal and opposite lone-pair change; for an alternating chain only the
-    two path endpoints carry a net change.  Emitting these endpoint lone pairs is
-    what makes the reconstructed product BE matrix (and hence the formal charges)
-    correct — without them every non-trivial decoded path is invalid.
-
-    Parameters
-    ----------
-    path : list of int
-        Ordered atom indices; bonds alternate remove/add.
-
-    Returns
-    -------
-    Changes
-        Bond and lone-pair changes implied by the alternating path.
-    """
-    bonds: list[tuple[int, int, int]] = []
-    bond_sum: dict[int, int] = {}
-    sign = -2
-    for a, b in zip(path[:-1], path[1:]):
-        i, j = (a, b) if a < b else (b, a)
-        bonds.append((i, j, sign))
-        bond_sum[i] = bond_sum.get(i, 0) + sign
-        bond_sum[j] = bond_sum.get(j, 0) + sign
-        sign = -sign
-    lone = [(i, -s) for i, s in bond_sum.items() if s != 0]
-    return Changes(bonds=bonds, lone=lone)
 
 
 #: A typed electron-pair arrow ``(src_i, src_j, dst_i, dst_j)``.  Each of the two
@@ -861,39 +808,6 @@ def apply_arrow(be: np.ndarray, arrow: Arrow) -> np.ndarray:
     return out
 
 
-def path_bond_changes(path: list[int], reactant_be: np.ndarray) -> list[tuple[int, int, int]]:
-    """Bond-order changes along an electron path, signs read from the reactant BE.
-
-    The first edge is a bond removal (delta ``-2``) if that bond already exists in
-    the reactant, otherwise a bond formation (``+2``); subsequent edges strictly
-    alternate.  Reading the first sign from the reactant makes both remove-first and
-    lone-pair-sourced (form-first) chains decode correctly.  Unlike
-    :func:`path_to_changes` this returns *only* the bond changes -- the lone-pair
-    localization (which a bare atom path cannot encode) is predicted separately by
-    the model, making the reconstruction lossless for the chains it represents.
-
-    Parameters
-    ----------
-    path : list of int
-        Ordered atom indices of the electron path.
-    reactant_be : np.ndarray
-        Reactant BE matrix, used to sign the first edge.
-
-    Returns
-    -------
-    list of (int, int, int)
-        ``(i, j, delta)`` bond-order changes with ``i < j`` in electron units.
-    """
-    i0, j0 = (path[0], path[1]) if path[0] < path[1] else (path[1], path[0])
-    sign = -2 if reactant_be[i0, j0] > 0 else 2
-    bonds: list[tuple[int, int, int]] = []
-    for a, b in zip(path[:-1], path[1:]):
-        i, j = (a, b) if a < b else (b, a)
-        bonds.append((i, j, sign))
-        sign = -sign
-    return bonds
-
-
 def encode_moves(changes: Changes) -> str:
     """Serialize Changes as an exactly invertible electron-movement string.
 
@@ -1111,46 +1025,11 @@ def _safe_build(reactant_mol: Chem.Mol, rounded: np.ndarray) -> str | None:
         return None
 
 
-def product_smiles_from_be(reactant_mol: Chem.Mol, matrix: np.ndarray) -> str:
-    """Reconstruct a canonical map-free product SMILES from a BE matrix in one pass.
-
-    Builds, sanitizes, removes hydrogens, strips atom maps, and canonicalizes
-    directly on the editable molecule, avoiding the two intermediate SMILES
-    round-trips of ``product_from_be_matrix`` followed by
-    ``canonical_match_smiles`` (which roughly triples the RDKit work per
-    candidate).
-
-    Parameters
-    ----------
-    reactant_mol : Chem.Mol
-        Template molecule supplying the atom set.
-    matrix : np.ndarray
-        Continuous BE matrix predicted by a model.
-
-    Returns
-    -------
-    str
-        Canonical non-isomeric product SMILES, or ``""`` if invalid.
-    """
-    if not np.isfinite(matrix).all():
-        return ""
-    rounded = round_be_matrix(matrix)
-    try:
-        mol = mol_from_be_matrix(reactant_mol, rounded)
-        Chem.SanitizeMol(mol)
-        mol = Chem.RemoveHs(mol)
-    except (KeyError, ValueError, RuntimeError):
-        return ""
-    for atom in mol.GetAtoms():
-        atom.SetAtomMapNum(0)
-    return Chem.MolToSmiles(mol, isomericSmiles=False)
-
-
 def product_mapped_smiles_from_be(reactant_mol: Chem.Mol, matrix: np.ndarray) -> str:
     """Reconstruct an atom-mapped product SMILES from a BE matrix, or ``""``.
 
     FlowER's recursive pathway generation re-feeds mapped products as reactants,
-    so it needs the atom-mapped form rather than the canonical map-free one.
+    so it needs the atom-mapped form.
 
     Parameters
     ----------
@@ -1348,8 +1227,8 @@ def graph_mol(smiles: str, explicit_h: bool = False) -> Chem.Mol:
 def graph_distance(bond_order: np.ndarray, max_dist: int = 8) -> np.ndarray:
     """Bucketed pairwise graph distances for Reactron's path features.
 
-    Uses SciPy's C-level all-pairs unweighted BFS instead of a per-source Python
-    BFS (the data-loading bottleneck of the Reactron collate).  Exact hop counts
+    Uses SciPy's C-level all-pairs unweighted BFS, which lifts the data-loading
+    bottleneck of the Reactron collate.  Exact hop counts
     up to ``max_dist`` are kept; connected pairs beyond it share the
     ``max_dist + 1`` bucket and disconnected (different-molecule) pairs take the
     ``max_dist + 2`` sentinel — identical buckets to the former Python BFS.

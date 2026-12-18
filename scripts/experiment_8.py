@@ -14,9 +14,9 @@ chooses the branch, and the moves that follow from the choice, such as the
 departure of a leaving group after an attack, should be nearly certain.
 
 The entropies are read from the top-1 trajectories of the dump.  For Discrete
-FlowER, which shares the network and changes entries instead of moving arrows, the
-analogue is the summed entropy of its per-entry heads at every Euler step: its
-uncertainty cannot be pinned on one arrow.
+FlowER, which shares the network and changes matrix entries, the analogue is the
+summed entropy of its per-entry heads at every Euler step, and its uncertainty
+cannot be pinned on one arrow.
 
 Outputs in ``outputs/experiment_8``: ``move_entropy`` (entropy against the
 position in the trajectory) and ``uncertain_arrow`` (one branching step drawn

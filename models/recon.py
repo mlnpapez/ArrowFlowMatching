@@ -170,8 +170,8 @@ def select_hypotheses(
     continuations and keeps the ``width`` best overall, so hypotheses compete for
     slots and the surviving set is the highest-scoring frontier.  Sampling draws
     one continuation per hypothesis from that hypothesis' own distribution, so the
-    chains never interact and the returned set is an unbiased draw from the model
-    rather than its mode.
+    chains never interact and the returned set is an unbiased draw from the
+    model.
 
     Parameters
     ----------
@@ -185,7 +185,7 @@ def select_hypotheses(
     width : int
         Beam width.  Ignored when sampling, which keeps one chain per hypothesis.
     sampling : bool
-        Whether to sample instead of searching.
+        Whether to draw the candidates by sampling, or to search for them.
 
     Returns
     -------

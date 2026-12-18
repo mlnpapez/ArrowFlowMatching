@@ -75,10 +75,10 @@ def main(cfg: DictConfig) -> None:
     metrics["ranking"] = cfg.model.ranking
     metrics["num_params"] = sum(p.numel() for p in model.parameters())
 
-    # The rollout pathway metric needs the model back in the loop, so it runs after
-    # the single-pass test epoch rather than inside it.  It is wrapped in the same
-    # bf16 autocast the Trainer applies to the test epoch above, so step accuracy
-    # and pathway accuracy are measured at one precision instead of two.
+    # The roll-out pathway metric needs the model back in the loop, so it runs
+    # after the single-pass test epoch.  It is wrapped in the same bf16 autocast
+    # the Trainer applies to the test epoch above, so step accuracy and pathway
+    # accuracy are measured at one precision.
     #
     # That also keeps the rollout off the fp32 cuBLAS path, which is broken on this
     # cluster: torch 2.10.0+cu128 / CUDA 12.8 / driver 575.51.03 on the A100-40GB
@@ -98,7 +98,7 @@ def main(cfg: DictConfig) -> None:
     out_dir = Path(cfg.outputs_dir) / "runs" / cfg.model_name
     out_dir.mkdir(parents=True, exist_ok=True)
     # One file per (decoder, ranking rule), so every protocol of the same run
-    # coexists instead of overwriting the previous one.
+    # coexists.
     out_path = out_dir / f"metrics_{cfg.model.decode}_{cfg.model.ranking}.json"
     with open(out_path, "w") as f:
         json.dump(metrics, f, indent=2)

@@ -10,8 +10,8 @@ regressed to their average.
 This model replaces the straight line with its discrete counterpart, a Markov
 bridge (Campbell et al., arXiv:2402.04997; Gat et al., arXiv:2407.15595), taking
 the reactant itself as the source in the manner of RetroBridge
-(arXiv:2308.16212) and RetroSynFlow (arXiv:2506.04439) rather than a mask or a
-uniform prior.  Every entry of the bond-electron matrix is a categorical
+(arXiv:2308.16212) and RetroSynFlow (arXiv:2506.04439).  Every entry of the
+bond-electron matrix is a categorical
 variable -- bond orders off the diagonal, lone-pair electron counts on it -- and
 
     p_t(x_e | B_r, B_p) = (1 - t) * delta(x_e, B_r[e]) + t * delta(x_e, B_p[e]),
@@ -53,9 +53,10 @@ NUM_BOND_VALUES = 4
 #: Lone-pair electron alphabet of a diagonal entry: 0 .. 14 electrons (the widest
 #: range the dataset uses; the off-diagonal alphabet above is likewise exact).
 NUM_LONE_VALUES = 15
-#: Joint (reactant, current) code of an off-diagonal entry -- what the pairwise
-#: input of the network is: not just where the bridge stands, but where it
-#: started, so the encoder can see which entries it has already flipped.
+#: Joint (reactant, current) code of an off-diagonal entry, which is what the
+#: pairwise input of the network carries.  It gives the encoder both where the
+#: bridge stands and where it started, so it can see which entries it has
+#: already flipped.
 NUM_BOND_CODES = NUM_BOND_VALUES * NUM_BOND_VALUES
 #: The same joint code for a diagonal entry.
 NUM_LONE_CODES = NUM_LONE_VALUES * NUM_LONE_VALUES
@@ -69,7 +70,7 @@ NUM_LONE_CODES = NUM_LONE_VALUES * NUM_LONE_VALUES
 #: accumulate, and until it does the model predicts the majority class (no bond)
 #: everywhere.  Seeding the per-index priors with a one-hot on the current value
 #: hands the model that identity for free (the classifier-bias-from-class-priors
-#: trick, applied per entry value rather than globally), leaving training to
+#: trick, applied per entry value), leaving training to
 #: learn only where the endpoint *departs* from the current state -- which is the
 #: mechanism.  It is an initialisation, not a constraint: the priors are ordinary
 #: parameters and are free to move.
@@ -93,8 +94,8 @@ class DiscreteFlowEREncoder(nn.Module):
 
     The diagonal is not carried in that tensor at all.  A diagonal entry is a
     lone-pair count, which is a property of *one atom*, so its code joins the
-    atom embedding — ``N`` values instead of ``N**2``, and the pairwise alphabet
-    stays at 16 instead of the 225 a shared table would need.
+    atom embedding, which costs ``N`` values and keeps the pairwise alphabet at
+    16.  A shared table over both would need 225 classes over ``N**2`` entries.
 
     **Output.**  A categorical distribution per entry: a low-rank bilinear form
     per bond class off the diagonal, a linear head per lone-pair class on it,
@@ -116,14 +117,14 @@ class DiscreteFlowEREncoder(nn.Module):
 
     Notes
     -----
-    Two widths are derived from ``dim`` rather than exposed as knobs, so the size
-    sweep scales the model with ``dim`` alone: the pairwise tensor takes
+    Two widths are derived from ``dim``, so the size sweep scales the model with
+    ``dim`` alone: the pairwise tensor takes
     ``dim // 2`` channels (the remaining ``dim // 2`` carry the timestep term of
     the relative bias, exactly as in FlowER) and each bond class gets a
     ``dim // 8``-dimensional bilinear form.
 
-    Both pairwise maps are ``Linear`` layers over an explicit one-hot rather than
-    the ``Embedding`` lookup they are mathematically equal to.  An embedding's
+    Both pairwise maps are ``Linear`` layers over an explicit one-hot, which is
+    mathematically the ``Embedding`` lookup.  An embedding's
     backward scatters one gradient per atom *pair* into a table of a few dozen
     rows, so millions of atomic adds serialise onto the same few addresses —
     measured at 78% of the step time, and enough on its own to make this model
@@ -348,9 +349,9 @@ class DiscreteFlowER(MappedCandidates, BaseMechModel):
         lone_ce = F.cross_entropy(lone_logits, lone_target, reduction="none")
         # The bond logits and targets are symmetric, so the masked sum counts each
         # unordered pair twice; halving it recovers the upper-triangle sum.  The
-        # per-entry sum is averaged over steps rather than over entries, so a
-        # mechanism inside a large molecule carries the same weight as the same
-        # mechanism inside a small one (an entrywise mean would divide it by the
+        # per-entry sum is averaged over steps, so a mechanism inside a large
+        # molecule carries the same weight as the same mechanism inside a small
+        # one (an entrywise mean would divide it by the
         # O(N^2) entries the bridge leaves untouched).
         total = 0.5 * (bond_ce * off_mask).sum() + (lone_ce * node_mask).sum()
         return total / b

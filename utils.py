@@ -238,10 +238,9 @@ def branch_targets(evals: list["StepEval"]) -> dict[str, frozenset]:
     (:func:`step_ceiling`).
 
     Grouping the recorded products by reactant is what lets the same predictions
-    be scored the other way: a step counts as correct when the model returns *a*
-    product the split records for that reactant, rather than the particular one
-    this row happens to record.  That is the branch-aware reading, and it is the
-    only one under which a perfect model scores 1.
+    be scored the other way, where a step counts as correct when the model returns
+    *a* product the split records for that reactant.  That is the branch-aware
+    reading, and it is the only one under which a perfect model scores 1.
 
     Parameters
     ----------
@@ -266,7 +265,7 @@ def step_ceiling(evals: list["StepEval"]) -> float:
     several recorded products it can score only the most frequent one.  Summing
     that best case over the split gives the exact ceiling of the default metric --
     0.8840 on the test split, against which a measured 0.868 is 98% of what is
-    achievable rather than 87% of what is reported.
+    achievable.
 
     Parameters
     ----------
@@ -338,9 +337,8 @@ _FAILED = (False, False, False, False)
 def _flags(reactant: tuple, product: tuple | None) -> tuple[bool, bool, bool, bool]:
     """Score one prediction as ``(validity, electron, heavy_atom, proton)`` flags.
 
-    Following FlowER's protocol an unparseable prediction fails every metric
-    rather than being dropped, which is what keeps the four flags on a common
-    denominator.
+    Following FlowER's protocol an unparseable prediction fails every metric, which
+    is what keeps the four flags on a common denominator.
 
     Parameters
     ----------
@@ -383,13 +381,6 @@ def _pool(groups: list[list[tuple]]) -> dict[str, list[float]]:
     }
 
 
-#: The four pillars the overall score balances.  They are deliberately grouped
-#: rather than averaged flat: the three conservation checks move together (a model
-#: that drops an atom usually drops its electrons too), so scoring them
-#: individually would weight conservation three times as heavily as accuracy.
-COMPOSITE_PILLARS = ("step", "pathway", "validity", "conservation")
-
-
 def composite_score(metrics: dict, suffix: str = "") -> float:
     """Rank a model across every metric at once, as one number in ``[0, 1]``.
 
@@ -414,8 +405,8 @@ def composite_score(metrics: dict, suffix: str = "") -> float:
     suffix : str
         Which reading of the two accuracy pillars to score: ``""`` for the
         recorded product, ``"_branch"`` for any product the split records for the
-        step's reactant.  Validity and conservation are properties of a molecule
-        rather than of the ground truth, so they are the same under both.
+        step's reactant.  Validity and conservation are properties of a molecule, so
+        they are the same under both.
 
     Returns
     -------
@@ -484,9 +475,8 @@ def compute_metrics(evals: list[StepEval], max_k: int = 10) -> dict:
         ],
     }
     # A pathway is correct at k iff its worst (largest-rank) step is within k.
-    # Reuse the per-step ranks computed above instead of re-scanning ``ranked``
-    # ``max_k`` times per pathway, and group on the recovered pathway identity
-    # rather than on the dataset's reused ``seq_idx`` tag.
+    # Reuse the per-step ranks computed above, and group on the recovered pathway
+    # identity, which the dataset's reused ``seq_idx`` tag does not give.
     curves: dict[str, list[float]] = {}
     for suffix, per_step in ranks.items():
         curves[f"step_accuracy{suffix}"] = _curve(per_step, max_k)
@@ -497,8 +487,8 @@ def compute_metrics(evals: list[StepEval], max_k: int = 10) -> dict:
 
     # Parse each molecule's composition at most once across the whole split
     # (reactants and products recur heavily within a pathway), and reuse the
-    # reactant composition across all of a step's predictions instead of
-    # re-parsing it per prediction.  An empty SMILES marks a candidate the model
+    # reactant composition across all of a step's predictions, parsing it once per
+    # step.  An empty SMILES marks a candidate the model
     # failed to produce at all, which scores as unparseable.
     comp_cache: dict[str, tuple | None] = {}
 
@@ -545,8 +535,8 @@ def compute_metrics(evals: list[StepEval], max_k: int = 10) -> dict:
 # ``k = 1`` -- a deterministic decoder answers one input with one top-1 product --
 # so every branching pathway is wrong at ``k = 1`` however good the model is,
 # capping the teacher-forced number at 0.6035 by the dataset's own structure
-# (:func:`forced_pathway_ceiling`, which recomputes it from the split rather than
-# quoting it).  That is most of why it reads so much lower than the 88.8% FlowER
+# (:func:`forced_pathway_ceiling`, which recomputes it from the split).  That is
+# most of why it reads so much lower than the 88.8% FlowER
 # reports.  The same branching caps Top-1 step accuracy at 0.8840
 # (:func:`step_ceiling`), which is the number a step-accuracy figure has to be
 # read against; it barely touches the rollout, whose ceiling is 1.0000, because a
@@ -561,9 +551,9 @@ def compute_metrics(evals: list[StepEval], max_k: int = 10) -> dict:
 # The other way out is to stop reading a set-valued ground truth as if it were
 # single-valued.  Every metric here is therefore also computed against the set of
 # products the split records for a step's reactant (:func:`branch_targets`), under
-# the ``_branch`` key suffix.  Those numbers answer a different question -- did the
-# model produce a continuation the data endorses, rather than the one this row
-# happens to hold -- and they are the only ones a perfect model scores 1 on.
+# the ``_branch`` key suffix.  Those numbers answer a different question, whether
+# the model produced a continuation the data endorses, and they are the only ones a
+# perfect model scores 1 on.
 #
 # Rolling out feeds a predicted product back in as the next reactant, so the
 # prediction has to carry the atom map every reactant consumer indexes through.
@@ -633,7 +623,7 @@ def build_pathways(steps: list[tuple[str, str, str]], limit: int, seed: int) -> 
     limit : int
         Maximum number of pathways to keep.  The rollout costs roughly one full
         single-pass evaluation per ``WIDTH`` states expanded, so it is measured on
-        a random subsample rather than on all 31517 test pathways.
+        a random subsample of the 31517 test pathways.
     seed : int
         Seed for the subsample, so every model is scored on the same pathways.
 
@@ -644,8 +634,8 @@ def build_pathways(steps: list[tuple[str, str, str]], limit: int, seed: int) -> 
 
     Notes
     -----
-    States are linked on the raw dataset strings rather than on canonical SMILES.
-    The mechanism files are generated programmatically, so a step's product is
+    States are linked on the raw dataset strings.  The mechanism files are
+    generated programmatically, so a step's product is
     written byte-identically to the next step's reactant, and linking on the raw
     string reproduces the canonical linkage exactly while avoiding an RDKit parse
     of all ~440000 endpoints in every evaluation job.  Only the states that
@@ -736,9 +726,9 @@ def pathway_ceiling(pathways: list[Pathway]) -> float:
 class _Node:
     """A live rollout state: where the search is, and what it cost to get there.
 
-    ``canonical`` is carried rather than recomputed: the search compares every
-    expansion against its parent to detect a step that changes nothing, and
-    re-canonicalising the parent once per child would dominate the rollout.
+    ``canonical`` is carried along the search.  Every expansion is compared against
+    its parent to detect a step that changes nothing, and re-canonicalising the
+    parent once per child would dominate the roll-out.
     ``composition`` is the state's composition, against which its children are
     checked, and ``clean`` says that every step from the initial state to this one
     kept the composition of its parent.

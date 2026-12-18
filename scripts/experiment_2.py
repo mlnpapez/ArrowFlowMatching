@@ -47,7 +47,7 @@ from scripts.utils import (
     family, model_overrides, run_name, submit_multi_gpu,
 )
 
-#: Flag that prints the parameter count of every rung instead of submitting.
+#: Flag that prints the parameter count of every rung and submits no job.
 PARAM_SCAN_FLAG = "--param-scan"
 RUNS_DIR = Path("outputs/runs")
 #: Where the figures of this experiment go.
@@ -78,9 +78,9 @@ CHAIN_LINKS = 1
 #: candidates are made" from "how they are ordered".  Beam is never scored by
 #: frequency: it searches *for* the highest-scoring candidates, so ranking the
 #: result by how often they arrived would measure nothing the search did not
-#: already do.  It is scored by ``marginal`` as well as by ``score``, which
-#: re-orders the very same beam by the summed length-penalised probability of
-#: every trajectory that reached each product instead of by the best single one.
+#: already do.  It is scored under both of its ranking rules, ``score``, which ranks
+#: a product by the best single trajectory that reached it, and ``marginal``, which
+#: ranks it by the summed length-penalised probability of all of them.
 PROTOCOLS = (
     ("beam", "score"),
     ("sample", "score"),
@@ -132,9 +132,9 @@ def _jobs(args: list[str]) -> list[tuple[str, str]]:
 def _decode_jobs(jobs: list[tuple[str, str]], eval_only: bool) -> list[tuple[str, str, str, str]]:
     """Expand ``(model, size)`` jobs with the decoder each one has to be scored under.
 
-    A standalone eval gets one job per decoder rather than both in sequence: an
-    eval is a full test-split sweep plus a rollout, so the slowest model would run
-    past the partition's wall-clock cap if it had to do both.  A training job runs
+    A standalone eval gets one job per decoder.  An eval is a full test-split sweep
+    plus a roll-out, so the slowest model would run past the partition's wall-clock
+    cap if one job had to carry two of them.  A training job runs
     the training and then evaluates once under the model's configured decoder.
 
     Parameters
@@ -175,7 +175,7 @@ def _decode_jobs(jobs: list[tuple[str, str]], eval_only: bool) -> list[tuple[str
 # plotted, so it can be redrawn continuously as jobs complete.
 #
 # A scaling plot needs one measurement per model per size, so it fixes a single
-# regime rather than multiplying every panel by three.  The regime is named in the
+# regime.  The regime is named in the
 # figure title and in the output filename, because a curve means nothing without
 # knowing how its candidates were generated and ordered.  A regime may name the
 # ground truth it is scored against by ending in ``_branch``: the same run, read
@@ -219,7 +219,7 @@ def _scaling_label(model: str) -> str:
 
 #: (metrics key, is-top-k-list, panel title, y-axis label, extra axis opts).  The
 #: validity/conservation metrics are fractions capped at 1, so their panels pin
-#: ymax just above 1 instead of letting a lone point auto-scale to 1.2.  Metric
+#: ymax just above 1.  Metric
 #: names match the model comparison below exactly (full "Step Accuracy"/"Pathway
 #: Accuracy"; the heavy-atom metric is labelled "Atom" throughout).  The scaling
 #: panels use the ``macro`` aggregation, which weights every step equally
@@ -232,8 +232,8 @@ PANELS = [
     ("electron_macro_meank", False, "e) Electron Conservation", "Electron", "ymax=1.02"),
     ("heavy_atom_macro_meank", False, "f) Atom Conservation", "Atom", "ymax=1.02"),
     ("proton_macro_meank", False, "g) Proton Conservation", "Proton", "ymax=1.02"),
-    # The overall score is derived, not stored, so it is fetched through
-    # utils.composite_score rather than by key; see _value.
+    # The overall score is derived, so :func:`_value` fetches it through
+    # ``utils.composite_score``.
     ("composite", False, "h) Overall Score", "Composite", "ymax=1.02"),
 ]
 
@@ -368,8 +368,8 @@ def scaling_figure(series: Dict[str, dict], regime: str, output_file: Path) -> N
             if panel_idx == SCALING_LEGEND_PANEL:
                 pic.append(NoEscape(full_legend(_scaling_label)))
             # Drawn first, so no model's markers are hidden under it, and spanning
-            # the plotted parameter range rather than a fixed domain, since the
-            # x axis is logarithmic and auto-scaled to the runs that finished.
+            # the plotted parameter range, since the x axis is logarithmic and
+            # auto-scaled to the runs that finished.
             ceiling = _scaling_ceiling(series, key, suffix)
             if ceiling is not None:
                 span = [m["num_params"] / 1e6 for runs in series.values() for m in runs]
@@ -420,8 +420,8 @@ def scaling_figure(series: Dict[str, dict], regime: str, output_file: Path) -> N
 #
 # Every accuracy panel carries a dashed ceiling line: the best a deterministic
 # decoder can score under that column's ground truth.  Two models carry an empty
-# slot, each for a structural reason rather than a missing run: FlowER has no beam
-# and no score column, Discrete FlowER no beam column.  Only the macro aggregation
+# slot for a structural reason.  Continuous FlowER has no beam and no score column,
+# and Discrete FlowER no beam column.  Only the macro aggregation
 # is plotted; micro is still stored in ``metrics_*.json``.
 
 #: The ``(decoder, ranking, ground truth, label)`` protocols, one column of panels
@@ -430,9 +430,9 @@ def scaling_figure(series: Dict[str, dict], regime: str, output_file: Path) -> N
 #: would measure nothing the search did not already do.
 #:
 #: The last two columns are the two independent ways the first one is improved on,
-#: kept separate rather than combined so that neither hides the other: column four
-#: changes only the ordering of the very same beam, column five changes only what
-#: the ordering is scored against.
+#: kept separate so that neither hides the other.  Column four changes only the
+#: ordering of the very same beam, and column five changes only what the ordering
+#: is scored against.
 COMPARISON_PROTOCOLS = [
     ("beam", "score", "", "Beam"),
     ("sample", "score", "", "Sampling, by score"),
@@ -450,9 +450,9 @@ COLUMN_NOTES = [
      r"the single highest-scoring trajectory that reached it. This is the "
      r"protocol the other beam columns are read against."),
     ("Sampling, by score",
-     r"Candidates drawn independently from the model rather than searched for, "
-     r"then ranked exactly as above. Against the first column this isolates what "
-     r"the search itself is worth."),
+     r"Candidates drawn independently from the model, then ranked exactly as "
+     r"above. Against the first column this isolates what the search itself is "
+     r"worth."),
     ("Sampling, by frequency",
      r"The same draws as the previous column, ranked instead by how many of them "
      r"landed on each product. The model's own scores are discarded, which is the "
@@ -541,10 +541,10 @@ def comparison_metrics(runs_dir: Path, size: str) -> Dict[str, Dict[str, dict]]:
     Returns
     -------
     Dict[str, Dict[str, dict]]
-        ``{column: {model: metrics}}``, keyed by column rather than by run file,
-        since two columns are drawn from the same run under different ground
-        truths.  A model absent under a decoder simply has no entry, which is how
-        FlowER's missing beam column is represented.
+        ``{column: {model: metrics}}``, keyed by column, since two columns are
+        drawn from the same run under different ground truths.  A model absent
+        under a decoder has no entry, which is how Continuous FlowER's missing
+        beam column is represented.
     """
     out: Dict[str, Dict[str, dict]] = {}
     for decode, ranking, suffix, _ in COMPARISON_PROTOCOLS:
@@ -638,10 +638,8 @@ def add_curve_panel(
         pic.append(NoEscape(full_legend(legend)))
     # Drawn before the model curves so it never covers one, and kept out of the
     # legend, which is declared by hand from the model list.  The segment spans
-    # only the neighbourhood of ``k = 1`` because that is the whole of what it
-    # bounds: a Top-2 number is free to exceed the Top-1 ceiling, and does, so a
-    # rule drawn the full width of the axis would read as a cap on the curve
-    # rather than on its first point.
+    # only the neighbourhood of ``k = 1``, which is the whole of what it bounds,
+    # since a Top-2 number is free to exceed the Top-1 ceiling and does.
     ceiling = _comparison_ceiling(metrics, key, suffix)
     if ceiling is not None:
         pic.append(NoEscape(
@@ -690,8 +688,8 @@ def _panel_label(index: int) -> str:
 
 
 #: Width the column key is typeset into.  Five 6.5 cm panels separated by 52 pt
-#: span about 38 cm; the key is set a little narrower so it reads as a block
-#: belonging to the figure rather than as a rule across its full width.
+#: span about 38 cm, and the key is set a little narrower so it reads as a block
+#: belonging to the figure.
 _NOTE_WIDTH = "36cm"
 
 
@@ -702,7 +700,7 @@ def _column_key() -> str:
     differences are the model's and which are the protocol's, and the panel
     titles have room for a name only.  The key spells out, per column, the one
     thing it changes against the first, so every column can be read as a
-    controlled comparison rather than as another bar to eyeball.
+    controlled comparison.
 
     Returns
     -------
@@ -719,7 +717,7 @@ def _column_key() -> str:
         r"right answer --- never the model or its weights. "
         r"\textbf{Dashed segment at $k = 1$:} the highest Top-1 a deterministic "
         r"decoder can reach in that panel, so the leftmost point of every curve is "
-        r"read against it rather than against 1. A decoder is a function of its "
+        r"read against it. A decoder is a function of its "
         r"input, so where the data records several products for one reactant it "
         r"can satisfy only one of them; the recorded-product columns are therefore "
         r"capped below 1 (0.8840 for step accuracy, 0.6035 for the teacher-forced "
@@ -765,9 +763,8 @@ def add_bar_panel(
         The legend label of each model, on the one panel that carries the
         shared legend, and None elsewhere.
     """
-    # The bar width follows the full model list, not the models present in this
-    # panel, so a model missing under one decoder leaves a visible gap rather than
-    # silently widening its neighbours.
+    # The bar width follows the full model list, so a model missing under one
+    # decoder leaves a visible gap and its neighbours keep their width.
     bar_width = 0.6 / len(MODELS)
     pic.append(NoEscape(
         # ``ybar``'s default 2pt inter-bar gap widens a group of nine bars to nearly

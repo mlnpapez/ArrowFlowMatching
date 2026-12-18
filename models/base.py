@@ -16,7 +16,6 @@ from typing import NamedTuple
 
 import lightning.pytorch as pl
 import torch
-from torch import nn
 
 from chem import remap_smiles
 from utils import StepEval, compute_metrics
@@ -194,10 +193,10 @@ def noam_lambda(step: int, warmup: int) -> float:
 def warmup_cosine(step: int, warmup: int, total: int, min_ratio: float) -> float:
     """Linear-warmup then cosine-decay learning-rate multiplier.
 
-    Unlike :func:`noam_lambda` (whose inverse-sqrt decay collapses the rate to a
-    small fraction of its peak within a few warmup-lengths and keeps falling),
-    this schedule holds the rate near its peak through the warmup, then decays
-    smoothly to ``min_ratio`` of the peak exactly at the final step.  The slower
+    This schedule holds the rate near its peak through the warmup, then decays
+    smoothly to ``min_ratio`` of the peak exactly at the final step.  The
+    inverse-sqrt decay of :func:`noam_lambda` collapses the rate to a small
+    fraction of its peak within a few warmup lengths and keeps falling.  The slower
     mid-training decay is what accelerates convergence for the from-scratch
     transformers, and the fixed floor curbs the late-training divergence seen on
     ELECTRO.
@@ -325,9 +324,8 @@ class BaseMechModel(pl.LightningModule, abc.ABC):
         candidate enters weighted 1.0 and duplicates sum, so candidates are ordered
         by how often the model produced them -- the rule FlowER uses, and the only
         one available to a model that scores no candidate individually.  Under
-        ``"marginal"`` duplicates are summed in probability rather than maximised
-        over, after each trajectory's log-probability is length-penalised: see
-        :data:`_MERGE`.
+        ``"marginal"`` duplicates are summed in probability, after each
+        trajectory's log-probability is length-penalised; see :data:`_MERGE`.
 
         Ranking is deliberately independent of :attr:`decode`.  Tying the two
         would confound *how candidates are generated* with *how they are ordered*,

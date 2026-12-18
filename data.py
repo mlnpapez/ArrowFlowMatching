@@ -141,9 +141,9 @@ def _build_cache(
     RDKit parse cost — previously paid in the DataLoader workers on every batch
     of every epoch — from the training hot loop.
 
-    The records are stored **not** as a Python list of millions of dicts but as a
-    single contiguous ``uint8`` byte blob plus an ``int64`` offsets index (one
-    pickled record per ``offsets[i]:offsets[i+1]`` slice).  A list of ~1.9M dicts
+    The records are stored as a single contiguous ``uint8`` byte blob plus an
+    ``int64`` offsets index, one pickled record per ``offsets[i]:offsets[i+1]``
+    slice.  A list of ~1.9M dicts
     forks into the DataLoader workers as ~30 GB of live Python objects, and
     CPython's per-object refcount writes copy-on-write-duplicate their pages
     across all 16 workers until the host OOMs.  Two NumPy arrays carry no
@@ -190,7 +190,7 @@ def _cached_lengths(steps: list[tuple[str, str, str]], cache_path: str) -> np.nd
 
     The reactant tokenisation is deterministic per split/slicing, so the
     ``BucketBatchSampler``'s length array is computed once and reloaded on every
-    subsequent run instead of re-tokenising ~2M reactants at every startup.
+    subsequent run, which spares re-tokenising ~2M reactants at every startup.
 
     Parameters
     ----------

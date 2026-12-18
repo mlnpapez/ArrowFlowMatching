@@ -77,8 +77,8 @@ def main(cfg: DictConfig) -> None:
         # on_load_checkpoint; trainer.fit resumes optimizer state too.
         ckpt_path = cfg.load_from
     elif last_ckpt.exists():
-        # Auto-resume: an interrupted run (crash, OOM, preemption, walltime) is
-        # continued from its last checkpoint instead of restarting from scratch.
+        # Auto-resume: an interrupted run (crash, OOM, preemption, walltime)
+        # continues from its last checkpoint.
         # trainer.fit restores weights, optimizer, LR schedule, and epoch, and
         # on_load_checkpoint restores the model's extra state (vocab / HF
         # backbone) -- so build_vocab is not re-run.  Delete last.ckpt to force a

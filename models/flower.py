@@ -119,8 +119,8 @@ class RelAttentionLayer(nn.Module):
         two terms.  The radial term depends on the atom pair, so it is contracted
         against ``rbf_pad`` — only the heads spanned by the radial block.  The
         timestep term is identical for every key, so it reduces to a per-(head,
-        query) offset broadcast across keys, computed in O(B·N·dim) instead of
-        being materialised into the O(B·N²·dim) grid.  Their sum is exactly the
+        query) offset broadcast across keys, computed in O(B·N·dim) over the
+        O(B·N²·dim) grid it is never materialised into.  Their sum is exactly the
         bias the concatenated relative tensor would have produced.
 
         Parameters
@@ -156,7 +156,7 @@ class RelAttentionLayer(nn.Module):
         bd = F.pad(bd_rbf, (0, 0, 0, 0, 0, h - rbf_heads)) + bd_time.unsqueeze(-1)
         # The content term (q+u)·kᵀ is left to scaled_dot_product_attention with
         # scale=1 (q is already scaled), which fuses softmax and the value matmul
-        # into one memory-efficient kernel instead of materialising the scores.
+        # into one memory-efficient kernel that keeps the scores off memory.
         bias = bd.masked_fill(pad_mask.unsqueeze(1), float("-inf"))
         context = F.scaled_dot_product_attention(q + u, k, v, attn_mask=bias, scale=1.0)
         context = context.transpose(1, 2).contiguous().view(b, n, d)
@@ -233,8 +233,8 @@ class FlowEREncoder(nn.Module):
         # than broadcast ``time`` into the O(B·N²·dim) grid and re-read it in every
         # layer, keep ``rbf`` as the only pairwise tensor (zero-padded to a whole
         # number of heads) and hand the layers a per-head ``time`` vector laid into
-        # the dims after the radial block — algebraically identical, but each layer
-        # reads only the ~4×-narrower ``rbf_pad`` instead of the full relative grid.
+        # the dims after the radial block — algebraically identical, and each layer
+        # reads only the ~4×-narrower ``rbf_pad``.
         time = self.time_embed(timestep_embedding(timestep, self.time_dim))
         rbf = self.rbf_proj(self.rbf(matrix, matrix_mask))
         rbf_dim = rbf.shape[-1]
@@ -393,7 +393,7 @@ class FlowER(MappedCandidates, BaseMechModel):
         dt = 1.0 / self.ode_steps
 
         # Vectorise the independent noise samples into the batch dimension so the
-        # ODE runs over many samples at once instead of looping num_samples times.
+        # ODE runs over many samples at once in one pass.
         # The group size adapts to the padded atom count so small molecules pack
         # all samples into one pass (best GPU utilisation) while large-N batches —
         # whose N*N attention already fills memory — fall back toward one sample

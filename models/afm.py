@@ -12,15 +12,15 @@ puts mass on states carrying the wrong number of electrons.  Measured, that mode
 conserves electrons on 95.5% of its candidates and produces a parseable molecule
 on 97.4% of them.
 
-This model removes both failure modes by construction rather than by reward or
-repair.  A bond--electron matrix is read as an occupation-number configuration of
+This model removes both failure modes by construction.  A bond--electron matrix is
+read as an occupation-number configuration of
 a lattice gas: the sites are the matrix positions -- one lone-pair site per atom
 on the diagonal, one bond site per atom pair off it -- and the particles are
 Lewis electron pairs.  A step is a sequence of *hops* of one particle between two
 sites sharing an atom, which is what a chemist draws as a curly arrow, and each
 hop is the difference of two unit occupations, so it leaves the particle number,
-hence the valence-electron count, unchanged as an algebraic identity rather than
-as a learned regularity.  Validity is enforced the same way: the terminating move
+hence the valence-electron count, unchanged as an algebraic identity.  Validity is
+enforced the same way: the terminating move
 is *masked off* unless the current matrix is one the reconstruction accepts, so a
 candidate can only leave the chain from a state that is already a molecule.
 
@@ -99,7 +99,7 @@ NUM_MOVES = 4
 #: Increments of the three entries a move touches -- ``x[i,i]``, ``x[j,j]`` and
 #: ``x[i,j] == x[j,i]`` -- one entry per move type.  Every move of every type
 #: changes exactly these three entries, which is what lets the admissibility
-#: test, the state update and the loss each be written once instead of four times.
+#: test, the state update and the loss each be written once for all four types.
 DII = (-2, 0, 1, -1)
 DJJ = (0, 2, 1, -1)
 DIJ = (1, -1, -1, 1)
@@ -143,7 +143,7 @@ ALPHABETS = {"arrows": ARROWS, "increments": INCREMENTS}
 MAX_BOND = NUM_BOND_VALUES - 1
 #: Widest lone-pair electron count representable, fixed by the entry alphabet the
 #: encoder shares with ``flower_discrete``; the dataset reaches exactly 14, so the
-#: alphabet is tight rather than generous.
+#: alphabet is tight.
 MAX_DIAG = NUM_LONE_VALUES - 1
 #: Widest bonding-pair count the validity table covers.  The dataset's own maximum
 #: is 9, on chromium; the margin costs only table rows, and a state beyond the
@@ -337,9 +337,9 @@ def admissible(
 ) -> bool:
     """Would the move keep the three entries it touches inside their ranges?
 
-    This is the same predicate :func:`move_mask` applies on the device, written
-    for one move rather than for all of them at once, so the states the bridge
-    walks through and the states the sampler may reach are decided by one rule.
+    This is the same predicate :func:`move_mask` applies on the device, written for
+    one move at a time, so the states the bridge walks through and the states the
+    sampler may reach are decided by one rule.
     A move that leaves ``x[i, j]`` unchanged passes its bond test, which is how a
     move on the diagonal escapes a bond test on a lone-pair entry.
 
@@ -349,7 +349,7 @@ def admissible(
         The running ``(N, N)`` matrix.
     diag, beta : np.ndarray
         Its per-atom lone-pair electron and bonding-pair counts, kept alongside so
-        the test costs O(1) rather than a pass over the matrix.
+        the test costs O(1).
     kind, i, j : int
         The move.
     alphabet : Alphabet
@@ -760,7 +760,7 @@ def stop_mask(state: torch.Tensor, atom_ids: torch.Tensor, table: torch.Tensor) 
     beta = state.sum(-1) - diag
     # The table covers counts up to its own extents, and a count beyond them is
     # inadmissible by definition; clamping keeps the lookup in bounds so that an
-    # out-of-range atom makes the state unstoppable rather than an indexing fault.
+    # out-of-range atom makes the state unstoppable.
     inside = (diag <= MAX_DIAG) & (beta <= MAX_BETA)
     admissible = table[atom_ids, diag.clamp(max=MAX_DIAG), beta.clamp(max=MAX_BETA)]
     return (admissible & inside).all(dim=1)
@@ -860,13 +860,13 @@ class ArrowFlowMatchingEncoder(nn.Module):
 
     Notes
     -----
-    Two widths are derived from ``dim`` rather than exposed as knobs, so a size
-    sweep scales the model with ``dim`` alone: the pairwise tensor takes
+    Two widths are derived from ``dim``, so a size sweep scales the model with
+    ``dim`` alone: the pairwise tensor takes
     ``dim // 2`` channels (the other half carries the step term of the relative
     bias, as in FlowER) and each move type gets a ``dim // 8``-dimensional
     bilinear form -- twice the entrywise model's, because this head has to single
-    out one atom *pair* out of $N^2$ rather than assign four classes to each of
-    them independently, and a rank-$d/8$ form is a poor approximation of an
+    out one atom *pair* out of $N^2$, and a rank-$d/8$ form is a poor approximation
+    of an
     $N\times N$ logit matrix at $N$ in the hundreds.
     """
 
@@ -991,7 +991,7 @@ def _beam_step(log_probs, score, done, width):
 
     A finished hypothesis is carried forward by giving it exactly one
     continuation -- itself, at its own score -- so it competes for a slot on equal
-    terms with the extensions of the live ones rather than being pinned into one.
+    terms with the extensions of the live ones.
 
     Returns
     -------
@@ -1101,9 +1101,8 @@ class ArrowFlowMatching(MappedCandidates, BaseMechModel):
         uniformly over the ``M + 1`` points of that path, the first ``K`` moves are
         applied, and the network scores what comes next -- the ``K``-th move, or
         the stop class when the path is already complete.  Drawing a prefix of a
-        pre-computed order, rather than choosing greedily among the admissible
-        moves at each point, is what keeps every training state one the sampler
-        can actually reach.
+        pre-computed order is what keeps every training state one the sampler can
+        actually reach.
 
         The target is admissible by construction, so it always carries finite mass
         under the mask.
@@ -1177,11 +1176,6 @@ class ArrowFlowMatching(MappedCandidates, BaseMechModel):
             torch.where(k <= counts, self.next_log_prob(batch, counts.clamp(max=k)).float(), 0.0)
             for k in range(int(counts.max()) + 1)
         ], dim=1)
-
-    @torch.no_grad()
-    def reference_log_prob(self, batch: dict) -> torch.Tensor:
-        """``(B,)`` exact log-probability of each step's reference trajectory, stop included."""
-        return self.reference_log_probs(batch).sum(1)
 
     @torch.no_grad()
     def _rollout(self, atom_ids, lengths, source, width, first, forced, frozen):
@@ -1265,7 +1259,7 @@ class ArrowFlowMatching(MappedCandidates, BaseMechModel):
 
         A candidate's score is the exact log-probability of its trajectory, which
         is what lets this model rank by score as well as by frequency, and search
-        with a beam rather than only sample.
+        with a beam as well as sample.
 
         Parameters
         ----------

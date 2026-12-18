@@ -115,14 +115,13 @@ RUNS_DIR = Path(OUTPUTS) / "runs"
 OUTPUT_FILE = Path(OUTPUTS) / "table"
 
 #: Decimal places every entry is printed and ranked at.  Ranking on the printed
-#: value rather than on the full float is what makes ties in the table ties in the
-#: colouring too.
+#: value is what makes ties in the table ties in the colouring too.
 PRECISION = 4
 
 #: The metric each column reports, as a function of one run's metrics dict.  The
 #: accuracies are read off the Top-k curve, validity and conservation at the
 #: macro/meank protocol -- every step weighted equally, every candidate in the
-#: budget scored -- and the overall score is derived rather than stored.
+#: budget scored -- and the overall score is derived from them.
 COLUMNS = (
     ("top-1", lambda m: m["step_accuracy"][0]),
     ("top-3", lambda m: m["step_accuracy"][2]),
@@ -290,7 +289,7 @@ def submit_study(args: list[str]) -> None:
         )
         # The five evaluation seeds share one job: each is a single pass over the
         # test split at the smallest width, and chaining them costs one queue wait
-        # instead of five.
+        # for all five.
         ckpt = f"{OUTPUTS}/runs/{run}/checkpoints/best.ckpt"
         passes = "".join(
             f"python eval.py {overrides} model_name={run}_e{e} seed={e} "
@@ -311,9 +310,9 @@ def submit_study(args: list[str]) -> None:
         print(f"Submitted {run}: train {train or '-'} on {queue[0]}, "
               f"eval {evaluate} {' '.join(filtered)} on {EVAL[0]}")
 
-    # ``afterany``: the table is drawn from whatever finished, and reports how many
-    # repetitions each of its entries rests on, rather than being cancelled
-    # outright because one run of one model failed.
+    # ``afterany`` draws the table from whatever finished and reports how many
+    # repetitions each of its entries rests on, so one failed run of one model
+    # still leaves a table.
     plot = submit(
         "table_plot", PLOT, PLOT_MEM, f"python -m scripts.experiment_1 {REPORT_ONLY_FLAG}\n",
         after=":".join(eval_ids), kind="afterany", cpus=FEW_CPUS,

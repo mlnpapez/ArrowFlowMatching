@@ -80,7 +80,7 @@ class MolecularTransformer(BaseMechModel):
     def _source_ids(self, reactants: list[str]) -> torch.Tensor:
         """Encode reactant SMILES into a padded ``(B, L)`` source tensor.
 
-        A reactant that tokenises to nothing falls back to BOS rather than PAD.  A
+        A reactant that tokenises to nothing falls back to BOS.  A
         row of pure padding is masked at every position, so the decoder's
         cross-attention attends over an all-masked memory and yields NaN, which
         surfaces much later as a device-side assert inside ``multinomial``.  No
@@ -125,8 +125,8 @@ class MolecularTransformer(BaseMechModel):
             mem = memory[start : start + _EVAL_CHUNK]
             pm = pad_mask[start : start + _EVAL_CHUNK]
             # Products share the reactant's atoms, so a product is never more than
-            # ~1.4x the source token length; capping generation there instead of at
-            # the global max_len avoids decoding far past any realisable product.
+            # ~1.4x the source token length, and capping generation there keeps the
+            # decoder from running far past any realisable product.
             gen_len = min(self.max_len, int(1.5 * int((~pm).sum(-1).max())) + 16)
             beams = cached_beam_search(
                 self.decoder, mem, pm, len(vocab), beam,

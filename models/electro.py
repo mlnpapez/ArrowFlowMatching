@@ -435,7 +435,7 @@ class Electro(MappedCandidates, BaseMechModel):
 
         # Per-molecule search on CPU-side bookkeeping; graph scoring on GPU.  The
         # reconstruction of every molecule's candidates is handed to the shared
-        # process pool in one call rather than one call per molecule.
+        # process pool in one call for the whole batch.
         decoded = [
             self._decode_paths(paths, rbe, beam)
             for paths, rbe in zip(self.search_paths(batch, beam, node_mask), reactant_be)

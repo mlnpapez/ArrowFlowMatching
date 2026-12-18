@@ -65,9 +65,8 @@ class MPNN(nn.Module):
 
     def forward(self, atom_index, atom_scalars, bond_order, node_mask):
         """Return contextualized ``(B, N, dim)`` atom embeddings."""
-        # Messages are weighted by the (non-binary) bond order rather than a binary
-        # adjacency, so the encoder sees the current orders it must predict changes
-        # to; binarising would discard that, and the diagonal is already zero.  Edge
+        # Messages are weighted by the bond order, so the encoder sees the current
+        # orders it must predict changes to, and the diagonal is already zero.  Edge
         # features beyond the scalar order are not embedded -- a deliberate
         # simplification, not Reactron's edge-conditioned message (its Eq. 1).
         h = self.atom_emb(atom_index) + self.scalar(atom_scalars)
@@ -368,14 +367,13 @@ class Reactron(MappedCandidates, BaseMechModel):
 
         Every cell of the upper-triangular bond block and of the lone-pair vector is
         sampled from its own categorical, so a draw is an unbiased sample from the
-        model's factorised posterior rather than its mode.  Each draw carries weight
-        1.0: duplicates are merged by summing, which ranks candidates by how often
-        the model drew them.
+        model's factorised posterior.  Each draw carries weight 1.0, and duplicates
+        are merged by summing, which ranks candidates by how often the model drew
+        them.
 
-        Unlike :meth:`_topk_changes` this applies no electron-conservation filter.
-        Sampling reports what the distribution actually contains, and screening the
-        draws would measure the filter instead of the model -- the conservation
-        metrics exist precisely to expose that difference.
+        No electron-conservation filter is applied here, so sampling reports what
+        the distribution contains and the conservation metrics measure the model.
+        :meth:`_topk_changes` applies the filter.
 
         Parameters
         ----------
@@ -538,9 +536,9 @@ class ReactronFaithful(MappedCandidates, BaseMechModel):
     """Faithful Reactron (Chen et al., 2025): single-arrow ``k**2 + 1`` prediction.
 
     A reimplementation of Reactron following the paper's actual mechanism --
-    *sequentially predicting the electron movements of the arrow-pushing diagram* --
-    rather than a dense BE-matrix delta.  Each elementary step is decomposed into an
-    ordered sequence of typed electron-pair **arrows** flowing from an electron-rich
+    *sequentially predicting the electron movements of the arrow-pushing diagram*.
+    Each elementary step is decomposed into an ordered sequence of typed
+    electron-pair **arrows** flowing from an electron-rich
     source (a lone pair or a bond) to an electron-poor sink (an atom or a bond) --
     :func:`chem.electron_arrows`; the model predicts one arrow at a time and rolls
     them out, re-encoding the intermediate graph after each, until it predicts the

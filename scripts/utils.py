@@ -133,9 +133,9 @@ export PYTORCH_ALLOC_CONF=expandable_segments:True
 def directives(*lines: str) -> str:
     """Join a job's optional ``#SBATCH`` lines into the ``extra`` slot of :data:`HEADER`.
 
-    Empty entries are dropped rather than written out as blank lines.  SLURM reads
-    directives only up to the first line that is not a comment, so a blank line
-    standing in for an absent directive would silence every directive after it.
+    Empty entries are dropped.  SLURM reads directives only up to the first line
+    that is not a comment, so a blank line standing in for an absent directive
+    would silence every directive after it.
 
     Parameters
     ----------
@@ -212,8 +212,8 @@ def submit_multi_gpu(job: str, command: str, devices: int, after: str = "", logs
     """Submit a data-parallel training chain and return the id of its last link.
 
     One process per GPU is launched by ``srun``, without CPU binding, which a job
-    submitted from inside another job step would otherwise inherit and fail to
-    satisfy.  Every link resumes from ``last.ckpt``.
+    submitted from inside another job step inherits and then fails to satisfy.
+    Every link resumes from ``last.ckpt``.
 
     Parameters
     ----------
@@ -376,8 +376,8 @@ ANALYSIS_SIZE = "nano"
 #: Categorical palette: ColorBrewer Dark2 (8 hues, published order) plus two.
 #:
 #: The ninth is a light blue, which is the hue Dark2 leaves open -- its `#7570b3`
-#: is a purple-blue, not a true one.  It was picked by search rather than by eye:
-#: every *dark* blue tried (`#1f78b4`, `#386cb0`, ...) collides with that
+#: is a purple-blue.  It was picked by search over the hue circle: every *dark*
+#: blue tried (`#1f78b4`, `#386cb0`, ...) collides with that
 #: purple-blue at dE 6-9, whereas `#74b7ef` is the deepest blue that still clears
 #: the dE 15 floor against all eight (19.3 normal vision, 15.8 under colour-vision
 #: deficiency), and its lightness sits inside Dark2's own L 0.578-0.775 envelope.
@@ -466,7 +466,7 @@ NATIVE_SOURCES = {
 #: read as curly arrows, which is the grouping the table rules off.
 #: ``reactron_faithful`` is in the sweep but not in the table -- it is the
 #: published Reactron at its published width, kept as a reference point for the
-#: retuned ``reactron`` rather than as a competitor at the equal budget.
+#: retuned ``reactron``.
 TABLE_MODELS = (
     "molecular_transformer", "graph2smiles", "mecht5", "mechllama", "reactron",
     "electro", "flower", "flower_discrete", "afm",
@@ -480,8 +480,7 @@ TABLE_RULE = TABLE_MODELS.index("electro")
 MAPPED_MODELS = tuple(m for m in TABLE_MODELS if m not in ("molecular_transformer", "graph2smiles"))
 
 #: Why a model is missing from a protocol column or a regime figure, shown in the
-#: legend so an empty slot reads as a property of the model rather than as a run
-#: that failed.
+#: legend so an empty slot reads as a property of the model.
 GAPS = {
     "flower": "no beam, no score",
     "flower_discrete": "no beam",
@@ -1301,8 +1300,8 @@ def delta_units(reactant_be: np.ndarray, product_be: np.ndarray, classes: np.nda
     """The net change of a step as a multiset of signed unit changes over symmetry classes.
 
     Every entry that changes by ``d`` contributes ``|d|`` copies of its two atom
-    classes and the sign of ``d``.  Unlike an arrow set, this multiset involves no
-    choice of factorisation, so agreement on it is free of any drawing convention.
+    classes and the sign of ``d``.  This multiset involves no choice of
+    factorisation, so agreement on it is free of any drawing convention.
     """
     changes = extract_changes(reactant_be, product_be)
     units = Counter()
@@ -1851,13 +1850,6 @@ def apply_arrows(reactant_be: np.ndarray, arrows: Counter) -> np.ndarray:
         for _ in range(count):
             apply_move(out, *move)
     return out
-
-
-def f1(predicted: Counter, reference: Counter) -> float:
-    """Harmonic mean of multiset precision and recall; one when both are empty."""
-    overlap = sum((predicted & reference).values())
-    total = sum(predicted.values()) + sum(reference.values())
-    return 1.0 if total == 0 else 2.0 * overlap / total
 
 
 def symmetry_classes(reactant: str) -> np.ndarray:

@@ -22,9 +22,8 @@ Every collate is split into two phases:
   changes, :class:`data.FeaturizedDataset` computes it **once** and caches it to
   disk, so the 30-epoch training loop pays the RDKit cost a single time instead
   of re-parsing every molecule every epoch.  The records store BE matrices in
-  the ``O(N)`` sparse form (:func:`chem.be_to_sparse`) rather than the dense
-  ``O(N²)`` matrices, keeping the cache small enough to fit on disk and in host
-  RAM.
+  the ``O(N)`` sparse form (:func:`chem.be_to_sparse`), which keeps the cache
+  small enough to fit on disk and in host RAM.
 * :meth:`_Collate.collate` runs the cheap per-batch work (densify, pad, stack
   into tensors).  This is all the DataLoader workers do once the cache is warm —
   no RDKit, so the workers no longer leak the arena memory that previously forced
@@ -385,8 +384,7 @@ class CollateReactron(_MolEvalMixin, _Collate):
 class CollateReactronFaithful(_MolEvalMixin, _Collate):
     """Featurize a faithful-Reactron batch: graph tensors + typed-arrow sequence.
 
-    Unlike :class:`CollateReactron` (dense BE-delta targets for the baseline), this
-    emits the step's ordered typed electron-pair arrows
+    This collate emits the step's ordered typed electron-pair arrows
     (:func:`chem.electron_arrows`, ``(src_i, src_j, dst_i, dst_j)`` with atom
     vertices ``(a, a)`` and bond vertices ``(u, v)``) so the model can be trained
     on the paper's single-arrow, ``k**2 + 1`` prediction over pooled atom *and*
@@ -515,8 +513,8 @@ class CollateMechLM(_Collate):
 
     def featurize(self, step: tuple[str, str, str]) -> dict:
         reactant, product, _ = step
-        # Parse the reactant BE once; a terminating step (r == p) reuses it as the
-        # product BE instead of re-parsing the same SMILES.
+        # Parse the reactant BE once, and let a terminating step (r == p) reuse it
+        # as the product BE.
         rbe = be_matrix_from_smiles(reactant)
         pbe = rbe if reactant == product else be_matrix_from_smiles(product)
         record = self._record(step)
@@ -526,9 +524,9 @@ class CollateMechLM(_Collate):
     def collate(self, records: list[dict]) -> dict:
         out = self._strings(records)
         out["move_strings"] = [r["move_string"] for r in records]
-        # Tokenise the reactant SMILES here (in the DataLoader workers) rather than
-        # in the model's training_loss on the main process: the regex tokenizer ran
-        # synchronously before every forward, stalling the GPU.  Running it in the
+        # Tokenise the reactant SMILES here, in the DataLoader workers, since the
+        # regex tokenizer run on the main process before every forward stalled the
+        # GPU.  Running it in the
         # collate overlaps it with GPU compute via the workers' prefetch.  The split
         # is vocabulary-free, so the model only does cheap stoi lookups.
         out["reactant_tokens"] = [tokenize_smiles(r["reactant"]) for r in records]
@@ -799,8 +797,8 @@ def cached_beam_search(
     Reuses cached self/cross attention keys and values, turning the per-step
     cost from O(L) (full-prefix recompute) into O(1).  Inputs whose every beam
     has emitted EOS are removed from the working batch each step, so a single
-    straggler runs alone instead of forcing the whole batch to ``max_len`` —
-    keeping the GPU busy only on sequences that are still generating.
+    straggler runs alone and the GPU stays busy only on sequences that are still
+    generating.
 
     Parameters
     ----------
@@ -815,9 +813,9 @@ def cached_beam_search(
     beam_size, bos_id, eos_id, pad_id, max_len : int
         Standard beam-search parameters.
     sampling : bool
-        Draw each sequence independently from the model's next-token distribution
-        instead of searching for the best ones.  The two decoders share everything
-        but the per-position selection: search pools the ``beam * vocab``
+        Draw each sequence independently from the model's next-token distribution.
+        The two decoders share everything but the per-position selection: search
+        pools the ``beam * vocab``
         continuations and keeps the ``beam`` best, so the rows compete for slots
         and carry a common history, whereas sampling advances every row by one
         multinomial draw of its own, so the rows are independent chains.
@@ -924,7 +922,7 @@ class MechVocab:
 
     Reactants are split with the Schwaller SMILES tokenizer
     (:func:`chem.tokenize_smiles`), so a whole mapped atom such as ``[C:39]`` is a
-    single token instead of seven characters; this shortens reactant sequences
+    single token.  This shortens reactant sequences
     ~3.3× (measured), which cuts the per-step encode cost and — for the eager-
     attention T5 whose memory grows with ``L²`` — collapses the attention
     footprint enough to drop gradient checkpointing.  Move strings are whitespace-
@@ -1047,8 +1045,8 @@ class MechLM(MappedCandidates, BaseMechModel):
         targets = [self.vocab.encode_moves(ms) for ms in batch["move_strings"]]
         limit = self.max_seq_len
         if self.is_decoder_only:
-            # Truncate the reactant *source*, never the target: a reactant longer
-            # than ``max_seq_len`` would otherwise push the whole target out of the
+            # Truncate the reactant *source* and keep the whole target.  A reactant
+            # longer than ``max_seq_len`` pushes the target out of the
             # right-truncated window, leaving an all-``-100`` label row whose
             # cross-entropy is NaN. The bucket sampler groups the longest reactants
             # into the same batch, so such rows fill entire batches and the NaN
@@ -1118,8 +1116,8 @@ class MechLM(MappedCandidates, BaseMechModel):
                 num_return_sequences=num_samples,
                 max_new_tokens=self.max_new_tokens,
                 # Stop each beam group once ``num_beams`` finished hypotheses
-                # exist instead of always running to ``max_new_tokens``: move
-                # strings terminate early (EOS), so the default heuristic
+                # exist.  Move strings terminate early (EOS), so the default
+                # heuristic
                 # (``early_stopping=False``) wastes most of the decode budget
                 # padding already-complete beams.
                 early_stopping=True,
@@ -1202,8 +1200,8 @@ class MechLM(MappedCandidates, BaseMechModel):
             attention_mask = (input_ids != self.vocab.pad_id).long()
             return input_ids, attention_mask, width
         # Mirror training truncation of the encoder source (src[: limit - 1] +
-        # eos): the full reactant would otherwise drive an oversized O(L²) eager
-        # encoder pass on tokens the model never saw at train time.
+        # eos), which keeps the O(L²) eager encoder pass on the tokens the model
+        # saw at train time.
         sources = [src[: limit - 1] for src in sources]
         width_src = max(len(src) for src in sources)
         input_ids = torch.tensor(

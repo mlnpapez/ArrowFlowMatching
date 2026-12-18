@@ -4,8 +4,8 @@ T5Attention.forward is replaced with an SDPA implementation at import time:
 the four eager lines (Q×K^T, += bias, softmax, dropout, ×V) are fused into a
 single ``scaled_dot_product_attention`` call.  T5 omits the 1/√d_kv scaling
 (the relative-position bias subsumes it), so ``scale=1.0`` is passed explicitly.
-SDPA's memory-efficient kernel keeps attention memory O(L) instead of O(L²),
-eliminating the need for gradient checkpointing.
+SDPA's memory-efficient kernel keeps attention memory at O(L), which is what
+makes gradient checkpointing unnecessary.
 
 https://arxiv.org/pdf/2512.05722
 https://github.com/schwallergroup/ChRIMP
@@ -34,7 +34,7 @@ def _t5_sdpa_forward(
     output_attentions=False,
     cache_position=None,
 ):
-    """T5Attention forward using SDPA instead of explicit softmax attention."""
+    """T5Attention forward using SDPA."""
     batch_size, seq_length = hidden_states.shape[:2]
     is_cross_attention = key_value_states is not None
 
