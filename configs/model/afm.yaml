@@ -1,6 +1,10 @@
 _target_: models.afm.ArrowFlowMatching
 collate_fn:
   _target_: models.afm.CollateAFM
+  # Order the moves of every training step afresh in each batch (experiment_order).
+  random_order: false
+  # The alphabet the paths of a batch are written in, the model's own.
+  alphabet: ${..alphabet}
 
 defaults:
   - /model/common@_here_
@@ -19,6 +23,9 @@ enc_heads: 16
 enc_filter_size: 2048
 dropout: 0.0
 max_moves: 40
+# The elementary events of a chain, a key of models.afm.ALPHABETS: the paper's
+# moves, or the unit changes of one entry of the ablation (experiment_alphabet).
+alphabet: arrows
 
 # Optimizer settings of flower_discrete.yaml, adapted to data-parallel training on
 # four GPUs: the effective batch is 4 x 192 = 768, eight times the 96 of the

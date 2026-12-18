@@ -41,13 +41,13 @@ import numpy as np
 import torch
 
 from chem import apply_changes, electro_path_to_changes
-from models.afm import COLLIGATION, HOMOLYSIS, NUM_MOVES, _order, scatter_moves
+from models.afm import COLLIGATION, HOMOLYSIS, NUM_MOVES, _order, _real, scatter_moves
 from scripts.utils import (
-    ANALYSIS_GPU, ARROW_SEEDS, BB, CHEMIST_GROUPS, CO, DEVICE, FINETUNE_STYLES, GPU, HO, NATIVE_RUNS, NATIVE_SOURCES,
-    PAPER_PROTOCOL, PLACES_NOTE, ROOT, Scene, afm_trace, autocast, base_model, batches, bootstrap, chemist_form, expand,
-    experiment, f1,    finetuned, group_rule, load_dump, load_model, load_results, load_truth, native_sources, paired_difference,
+    AFM, ANALYSIS_GPU, ARROW_SEEDS, BB, CHEMIST_GROUPS, CO, DEVICE, FINETUNE_STYLES, GPU, HO, NATIVE_RUNS, NATIVE_SOURCES,
+    PAPER_PROTOCOL, PLACES_NOTE, ROOT, Scene, afm_trace, autocast, batches, bootstrap, chemist_form, expand,
+    experiment, f1, family, finetuned, group_rule, load_dump, load_model, load_results, load_truth, native_sources, paired_difference,
     path_arrows, prefix_states, ranked_cells, save_drawing, save_figure, seeded, stacked_rows, step_matrices,
-    symmetry_classes, table_label, trajectory_tikz, up_to_symmetry,
+    symmetry_classes, table_label, trajectory_tikz, up_to_symmetry, VARIANT,
 )
 
 NAME = "experiment_i1"
@@ -56,7 +56,7 @@ SAMPLES = 100
 #: The models that score arrows.
 ROUTE_MODELS = ("afm", "electro")
 #: Their runs, as trained and fine-tuned.
-ROUTE_RUNS = [key for key in NATIVE_RUNS if base_model(key) in ROUTE_MODELS]
+ROUTE_RUNS = [key for key in NATIVE_RUNS if family(key) in ROUTE_MODELS]
 #: The fine-tuning the summary table reports beside each model as trained.
 TABLE_VARIANT = "curated_replay"
 #: The runs of the summary table, each model as trained and fine-tuned, averaged over :data:`ARROW_SEEDS`.
@@ -64,7 +64,7 @@ TABLE_RUNS = [key for model in NATIVE_SOURCES for key in (model, finetuned(model
 #: Positions of the chemist's route the probability figure draws.
 ROUTE_POSITIONS = 3
 #: The row every paired difference is taken against.
-PAIRED_AGAINST = "afm"
+PAIRED_AGAINST = AFM
 
 
 def exact(predicted, drawn, classes) -> float:
@@ -108,7 +108,8 @@ def head_probabilities(network, batch: dict, taken: torch.Tensor) -> tuple[np.nd
     state = source.clone()
     positions = torch.arange(moves.shape[1], device=DEVICE)
     scatter_moves(state, moves[..., 0], moves[..., 1], moves[..., 2], positions[None, :] < taken[:, None])
-    log_probs = network._score(batch["atom_ids"], batch["lengths"], state, source, taken.float())
+    log_probs = network._score(batch["atom_ids"], batch["lengths"], _real(batch["lengths"], n), state, source,
+                               taken.float())
     probs = log_probs.float().exp().cpu().numpy()
     return probs[:, :-1].reshape(b, NUM_MOVES, n, n), probs[:, -1]
 
@@ -180,8 +181,14 @@ def rank(record: dict, drawn: Counter, classes: np.ndarray) -> float:
 
 def scored(keys: list[str], steps: list, drawn: list[Counter], classes: list[np.ndarray]) -> dict:
     """The route scores of every run in ``keys``, each by the reader of its model."""
-    return {key: afm_routes(key, steps, drawn, classes) if base_model(key) == "afm"
+    return {key: afm_routes(key, steps, drawn, classes) if family(key) == "afm"
             else electro_routes(key, steps, classes) for key in keys}
+
+
+def top1_moves(dump: list[dict], index: list[int]) -> list[list]:
+    """The moves of the top-1 trajectory of Arrow Flow Matching on each step of ``index``, none after a fallback."""
+    return [[] if not dump[i]["ranked"] or dump[i]["trace"][0]["fallback"] else dump[i]["trace"][0]["moves"]
+            for i in index]
 
 
 def compute() -> dict:
@@ -191,7 +198,7 @@ def compute() -> dict:
     steps = truth["steps"]
     index = [i for i, (r, p, _) in enumerate(steps) if (r, p) in chemist]
     arrows, correct = native_sources(truth, index, list(NATIVE_RUNS))
-    afm = load_dump("afm")
+    afm = load_dump(AFM)
     chosen, drawn = [steps[i] for i in index], [chemist[steps[i][:2]] for i in index]
     classes = [symmetry_classes(steps[i][0]) for i in index]
     seeds = {}
@@ -199,11 +206,10 @@ def compute() -> dict:
         keys = [seeded(key, seed) for key in TABLE_RUNS]
         seed_arrows, seed_correct = native_sources(truth, index, keys)
         seeds[seed] = {"arrows": seed_arrows, "correct": seed_correct,
-                       "routes": scored([k for k in keys if base_model(k) in ROUTE_MODELS], chosen, drawn, classes)}
+                       "routes": scored([k for k in keys if family(k) in ROUTE_MODELS], chosen, drawn, classes)}
     return {"steps": chosen, "drawn": drawn, "arrows": arrows, "correct": correct, "classes": classes,
             "routes": scored(ROUTE_RUNS, chosen, drawn, classes), "seeds": seeds,
-            "afm_moves": [[] if not afm[i]["ranked"] or afm[i]["trace"][0]["fallback"] else afm[i]["trace"][0]["moves"]
-                          for i in index]}
+            "afm_moves": top1_moves(afm, index)}
 
 
 def report(results: dict) -> None:
@@ -239,7 +245,7 @@ def report(results: dict) -> None:
         r"\emph{Chemist's arrows}: the share on which these arrows equal the chemist's, over all steps and over "
         r"the steps whose predicted product is correct. Values in \%." + PLACES_NOTE
     )
-    save_figure(ROOT / "outputs" / NAME / "arrow_account", table, caption, "16cm")
+    save_figure(ROOT / "outputs" / (NAME + VARIANT) / "arrow_account", table, caption, "16cm")
 
     paired = []
     for group, members in groups:
@@ -265,7 +271,7 @@ def report(results: dict) -> None:
         r"on the same steps, over all steps and over the steps where both predicted products are wrong, with 95\% "
         r"paired-bootstrap intervals." + PLACES_NOTE
     )
-    save_figure(ROOT / "outputs" / NAME / "arrow_f1", table, caption, "14cm")
+    save_figure(ROOT / "outputs" / (NAME + VARIANT) / "arrow_f1", table, caption, "14cm")
     route_report(results, groups)
     summary_table(results, groups)
     draw_examples(results)
@@ -312,7 +318,7 @@ def summary_table(results: dict, groups: list) -> None:
         r"best-scored one, or is drawn at all. \emph{Fine-tuned}: on the polar and radical curated steps with "
         r"replay. Values in \%." + PLACES_NOTE
     )
-    save_figure(ROOT / "outputs" / NAME / "arrow_seeds", table, caption, "20cm")
+    save_figure(ROOT / "outputs" / (NAME + VARIANT) / "arrow_seeds", table, caption, "20cm")
 
 def route_report(results: dict, groups: list) -> None:
     """The rank of the chemist's route among sampled mechanisms, and the probabilities along it."""
@@ -345,19 +351,19 @@ def route_report(results: dict, groups: list) -> None:
         r"part. Values in \%. The first three places of the first column of each group are coloured as in the "
         r"paper's table."
     )
-    save_figure(ROOT / "outputs" / NAME / "route_rank", table, caption, "16cm")
+    save_figure(ROOT / "outputs" / (NAME + VARIANT) / "route_rank", table, caption, "16cm")
     route_probability(results, groups)
 
 
 def route_probability(results: dict, groups: list) -> None:
     """Probability of each decision along the chemist's route, and of stopping before it ends."""
     routes = results["routes"]
-    runs = [key for key in routes if base_model(key) == "afm"]
-    styles = {"afm": ("ink", "*")} | {finetuned("afm", v): style for v, style in FINETUNE_STYLES.items()}
+    runs = [key for key in routes if family(key) == "afm"]
+    styles = {AFM: ("ink", "*")} | {finetuned(AFM, v): style for v, style in FINETUNE_STYLES.items()}
     panels = ""
     for g, (group, members) in enumerate(groups):
-        kept = [k for k in members if routes["afm"][k]["ordered"]]
-        longest = min(ROUTE_POSITIONS, max(routes["afm"][k]["moves"] for k in kept))
+        kept = [k for k in members if routes[AFM][k]["ordered"]]
+        longest = min(ROUTE_POSITIONS, max(routes[AFM][k]["moves"] for k in kept))
         for quantity, (label, values) in enumerate((
                 ("probability of the chemist's decision", lambda r, p: r["decision"][p] if p < len(r["decision"]) else None),
                 ("probability of stopping early", lambda r, p: r["stop"][p] if p < len(r["stop"]) else None))):
@@ -386,7 +392,7 @@ def route_probability(results: dict, groups: list) -> None:
         r"decision of a route being its stop. Bottom: the mean probability of stopping after each move of a "
         r"route that has not ended, a premature stop. One line per run, as trained and fine-tuned."
     )
-    save_figure(ROOT / "outputs" / NAME / "route_probability", body, caption, "15cm")
+    save_figure(ROOT / "outputs" / (NAME + VARIANT) / "route_probability", body, caption, "15cm")
 
 
 def examples(results: dict) -> list[int]:
@@ -396,7 +402,7 @@ def examples(results: dict) -> list[int]:
     curator draws with a bond shift; the radical step is a hydrogen abstraction,
     one homolysis and one colligation.
     """
-    drawn, correct, steps, moves = results["drawn"], results["correct"]["afm"], results["steps"], results["afm_moves"]
+    drawn, correct, steps, moves = results["drawn"], results["correct"][AFM], results["steps"], results["afm_moves"]
 
     def atoms(k: int) -> int:
         ids, rbe, _ = step_matrices(*steps[k][:2])
@@ -439,7 +445,7 @@ def draw_examples(results: dict) -> None:
         r"other oxygen radical, the model's two moves. Changed atoms and bonds are orange, a breaking bond is "
         r"dotted, and grey stubs are bonds to atoms not drawn."
     )
-    save_drawing(ROOT / "outputs" / NAME / "chemist_trajectories", stacked_rows(rows), caption)
+    save_drawing(ROOT / "outputs" / (NAME + VARIANT) / "chemist_trajectories", stacked_rows(rows), caption)
 
 
 if __name__ == "__main__":

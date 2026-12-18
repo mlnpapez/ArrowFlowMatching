@@ -53,7 +53,7 @@ from chem import (
 from data import FeaturizedDataset, _cache_path, load_steps, read_steps
 from models.afm import (
     BOND_TO_LONE, COLLIGATION, DECODERS, HOMOLYSIS, LONE_TO_BOND, NUM_MOVES, CollateAFM,
-    _beam_step, apply_move, decompose, in_sector, odd_moves, pair_moves, scatter_moves,
+    _beam_step, _real, apply_move, decompose, in_sector, local_table, odd_moves, pair_moves, scatter_moves,
 )
 from models.flower import _SAMPLE_BUDGET
 from models.recon import reconstruct
@@ -89,10 +89,14 @@ PLOT = ("amdfast", "1:00:00")
 #: An analysis experiment: minutes of GPU or hours of CPU on a test subset.
 ANALYSIS_GPU = ("amdgpufast", "4:00:00")
 ANALYSIS_CPU = ("amdfast", "4:00:00")
+#: Jobs whose wall-clock times are compared with each other, all on one GPU type, the H200.
+TIMED = ("h200fast", "4:00:00")
+#: The pathway searches, whose times are compared with each other, all on the V100.
+SEARCH = ("gpu", "12:00:00")
 
 ROOT = Path(__file__).resolve().parent.parent
 #: Where the paper's generated tables and figures go, each a bare body the paper inputs.
-PAPER_FIGS = ROOT / "paper" / "figs"
+PAPER_FIGS = ROOT.parent / "paper" / "figs"
 #: Cores per GPU job, which is also the DataLoader's worker count.
 CPUS = 16
 #: Cores for a CPU job that does not load data.
@@ -196,8 +200,14 @@ def submit(
     return sbatch(script)
 
 
+def queued() -> set[str]:
+    """Names of this user's jobs that are pending or running."""
+    result = subprocess.run(["squeue", "--me", "-h", "-o", "%j"], capture_output=True, text=True)
+    return set(result.stdout.split())
+
+
 def submit_multi_gpu(job: str, command: str, devices: int, after: str = "", logs: str = LOGS,
-                     links: int = MULTI_LINKS) -> str:
+                     links: int = MULTI_LINKS, queue: tuple[str, str] = TRAIN_MULTI) -> str:
     """Submit a data-parallel training chain and return the id of its last link.
 
     One process per GPU is launched by ``srun``, without CPU binding, which a job
@@ -218,6 +228,8 @@ def submit_multi_gpu(job: str, command: str, devices: int, after: str = "", logs
         Log directory relative to the repository root.
     links : int
         Jobs of the chain; one suffices for a run that fits a single walltime.
+    queue : tuple of str
+        ``(partition, walltime)`` of every link.
 
     Returns
     -------
@@ -226,7 +238,7 @@ def submit_multi_gpu(job: str, command: str, devices: int, after: str = "", logs
     """
     gres = f"#SBATCH --gres=gpu:{devices}\n#SBATCH --ntasks-per-node={devices}"
     for link in range(links):
-        after = submit(job, TRAIN_MULTI, str(devices * int(MEM)), f"srun --cpu-bind=none {command}\n", gres=gres,
+        after = submit(job, queue, str(devices * int(MEM)), f"srun --cpu-bind=none {command}\n", gres=gres,
                        after=after, kind="afterany", logs=logs)
         print(f"Submitted {job} on {devices} GPUs, link {link + 1}/{links}, as job {after}")
     return after
@@ -417,6 +429,26 @@ DISPLAY_NAMES = {
     "afm": "Arrow Flow Matching",
 }
 
+#: Suffix of a key of Arrow Flow Matching, and of its run directory, for a run trained along a fresh random
+#: admissible order of the moves of every step in every batch (:class:`models.afm.CollateAFM`).
+ORDER = "_order"
+#: The flag that points an analysis experiment at the random-order run of Arrow Flow Matching.
+ORDER_FLAG = "--order"
+#: Suffix of a key of Arrow Flow Matching, and of its run directory, for a run whose chain takes the unit changes
+#: of one matrix entry (:data:`models.afm.INCREMENTS`), the ablation of ``experiment_alphabet``.  A move is three
+#: such events, so the roll-out budget is three times the 40 moves of ``configs/model/afm.yaml``.
+INCREMENT = "_increments"
+INCREMENT_OVERRIDES = ("model.alphabet=increments", "model.max_moves=120")
+#: Suffix of the output folder of an analysis experiment, :data:`ORDER` under :data:`ORDER_FLAG`.
+VARIANT = ORDER * (ORDER_FLAG in sys.argv)
+#: The key of Arrow Flow Matching an analysis experiment reads.
+AFM = "afm" + VARIANT
+#: Suffix of a key whose model keeps only the candidates that pass the checks of the paper's metrics, drawing up
+#: to :data:`FILTER_DRAWS` chains per step until ten pass, the filter-and-resample baseline of the FlowER models.
+FILTER = "_filtered"
+FILTERED_MODELS = ("flower", "flower_discrete")
+FILTER_DRAWS = 30
+
 #: The models whose own process can be read as curly arrows, and how each is read:
 #: Arrow Flow Matching's move sequence, ELECTRO's electron path, and the chain of
 #: states of each FlowER model.  Their fine-tuned runs (``experiment_finetune``)
@@ -425,7 +457,7 @@ NATIVE_SOURCES = {
     "electro": "ELECTRO",
     "flower": "Continuous FlowER",
     "flower_discrete": "Discrete FlowER",
-    "afm": "Arrow Flow Matching",
+    AFM: "Arrow Flow Matching",
 }
 
 #: The models of the paper's headline table, in its row order: five baselines
@@ -743,6 +775,8 @@ def experiment(
     them in ``outputs/<name>/`` and draws its figures and tables.  Under
     ``--report-only`` it only redraws them from the stored results.  ``--after
     JOBID`` makes the submitted job wait until that job has succeeded.
+    ``--order`` reads the random-order run of Arrow Flow Matching and keeps the
+    results in ``outputs/<name>_order/``.
 
     Parameters
     ----------
@@ -763,17 +797,18 @@ def experiment(
     """
     flag = sys.argv[1] if len(sys.argv) > 1 else ""
     after = sys.argv[sys.argv.index(AFTER_FLAG) + 1] if AFTER_FLAG in sys.argv else after
+    out = name + VARIANT
     if flag == REPORT_ONLY_FLAG:
-        report(load_results(name))
+        report(load_results(out))
         return
     if flag == RUN_FLAG:
         results = compute()
-        save_results(name, results)
+        save_results(out, results)
         report(results)
         return
-    job = submit(name, queue, ANALYSIS_MEM, f"python -m scripts.{name} {RUN_FLAG}\n", gres=gres, after=after,
-                 cpus=cpus)
-    print(f"Submitted {name} as job {job} on {queue[0]}, log in {LOGS}/")
+    job = submit(out, queue, ANALYSIS_MEM, f"python -m scripts.{name} {RUN_FLAG} {ORDER_FLAG * bool(VARIANT)}\n",
+                 gres=gres, after=after, cpus=cpus)
+    print(f"Submitted {out} as job {job} on {queue[0]}, log in {LOGS}/")
 
 
 def pmap(fn: Callable, items: list, chunksize: int = 64) -> list:
@@ -935,8 +970,8 @@ def base_model(name: str) -> str:
 
 
 #: Suffix of a key repeated with another seed, followed by the seed.  A seeded
-#: fine-tuned key names a fine-tuning run of that seed, decoded with it; a seeded
-#: key of a model as trained decodes its one checkpoint with that seed.
+#: fine-tuned key, or a key of a run trained with that seed, names that run, decoded
+#: with it; any other seeded key decodes its one checkpoint with that seed.
 SEEDED = "_s"
 
 
@@ -969,6 +1004,52 @@ def group_rule(keys: list[str], k: int) -> str:
     return r" \midrule" if k + 1 < len(keys) and keys[k + 1] in NATIVE_SOURCES else ""
 
 
+def family(key: str) -> str:
+    """The model of :data:`SIZES` a key of a run, possibly suffixed, starts with."""
+    return max((m for m in SIZES if key.startswith(m)), key=len)
+
+
+def variant(key: str) -> str:
+    """The variant of a key's model, empty for the model as trained and decoded in the paper."""
+    return " + filter + resample" * key.endswith(FILTER) + " random orders" * (ORDER in key) + " increments" * (INCREMENT in key)
+
+
+def row_label(key: str) -> str:
+    """The label of a key in a table: its model, or an indented variant of the model in the row above it."""
+    return rf"\quad{variant(key)}" if variant(key) else DISPLAY_NAMES[family(key)]
+
+
+def legend_name(key: str) -> str:
+    """The name of a key in a legend, its model followed by its variant."""
+    return DISPLAY_NAMES[family(key)] + variant(key).replace(" random", ", random")
+
+
+#: The line pattern of each variant of a model in a plot, solid for the model itself.
+VARIANT_LINES = {FILTER: "dashed", ORDER: "densely dotted"}
+
+
+def line(key: str) -> str:
+    """The pgfplots style of a key's line: its model's colour and marker, the pattern of its variant."""
+    pattern = next((v for k, v in VARIANT_LINES.items() if k in key), "solid")
+    return f"color={color(family(key))}, mark={mark(family(key))}, {pattern}"
+
+
+
+
+def run_name(key: str, size: str = ANALYSIS_SIZE) -> str:
+    """The run directory of a key: its model, the width, and the rest of the key."""
+    base = family(key)
+    return f"{base}_{size}{key[len(base):]}"
+
+
+def model_overrides(key: str, size: str = ANALYSIS_SIZE) -> str:
+    """The Hydra overrides that build the network of a key: its model, its width and, for a key of :data:`ORDER` or
+    :data:`INCREMENT`, its bridge or its alphabet."""
+    base = family(key)
+    return " ".join((f"model={base}", *SIZES[base][size], *("model.collate_fn.random_order=true",) * (ORDER in key),
+                     *INCREMENT_OVERRIDES * (INCREMENT in key)))
+
+
 def load_model(model: str, size: str = ANALYSIS_SIZE, trained: bool = True, overrides: tuple[str, ...] = ()):
     """Build a model at its sweep width and load its best checkpoint onto the GPU.
 
@@ -990,12 +1071,18 @@ def load_model(model: str, size: str = ANALYSIS_SIZE, trained: bool = True, over
     -------
     tuple
         ``(network, collate, cfg)``: the network in eval mode, the evaluation
-        collate of its config, and the composed config.
+        collate of its config, and the composed config.  A key ending in
+        :data:`FILTER` loads its model with the filter of :data:`FILTER_DRAWS` chains.
     """
+    overrides = (*overrides, *(f"model.filter_draws={FILTER_DRAWS}",) * model.endswith(FILTER),
+                 *INCREMENT_OVERRIDES * (INCREMENT in model))
+    model = model.removesuffix(FILTER)
     unseeded, seed = split_seed(model)
-    base = max((m for m in SIZES if model.startswith(m)), key=len)
-    # A seeded fine-tuned key has a run of its own; a seeded model as trained reuses its one checkpoint.
-    run = f"{base}_{size}{(model if FINETUNED in model else unseeded)[len(base):]}"
+    base = family(model)
+    # A seeded key has a run of its own where one was trained, such as a fine-tuned run or a run of the
+    # move-signature split; a seeded model as trained on all data reuses its one checkpoint.
+    own = run_name(model, size)
+    run = own if FINETUNED in model or (ROOT / "outputs" / "runs" / own).exists() else f"{base}_{size}{unseeded[len(base):]}"
     with initialize(config_path="../configs", version_base=None):
         cfg = compose(
             config_name="default_eval",
@@ -1178,7 +1265,7 @@ def native_arrows(name: str, records: list[dict], steps: list, index: list[int])
     index : list of int
         Steps to read.
     """
-    model = base_model(name)
+    model = family(name)
     if model == "afm":
         return [chemist_form(records[i]["trace"][0]["moves"]) if records[i]["ranked"]
                 and not records[i]["trace"][0]["fallback"] else None for i in index]
@@ -1366,7 +1453,7 @@ def _trace_chunk(model, atom_ids, lengths, source, centre, width, forced):
     step = torch.zeros(rows, device=source.device)
     records = []
     for position in range(model.max_moves):
-        log_probs = model._score(atom_ids, lengths_r, state, source, step, atom_emb=atom_emb)
+        log_probs = model._score(atom_ids, lengths_r, _real(lengths_r, n), state, source, step, atom_emb=atom_emb)
         if forced and position == 0:
             pick = log_probs[:, :-1].topk(forced + 1, dim=1).indices[:, forced]
             keep = torch.full_like(log_probs, -math.inf)
@@ -2173,3 +2260,89 @@ def save_drawing(path: Path, picture: str, caption: str) -> None:
     """Compile a captioned drawing to ``path.pdf`` and write its TikZ to ``path.tikz`` for the paper."""
     path.with_suffix(".tikz").write_text(picture + "\n")
     save_figure(path, picture, caption)
+
+
+# ---------------------------------------------------------------------------
+# Tables of the rebuttal
+# ---------------------------------------------------------------------------
+
+def markdown(header: list[str], rows: list[list[str]]) -> str:
+    """A Markdown table with one header row, every cell given as text."""
+    lines = ["| " + " | ".join(header) + " |", "|" + "---|" * len(header)]
+    return "\n".join(lines + ["| " + " | ".join(row) + " |" for row in rows]) + "\n"
+
+
+def save_markdown(name: str, filename: str, text: str) -> None:
+    """Write the Markdown tables of experiment ``name`` into its output folder."""
+    (output_dir(name) / filename).write_text(text)
+
+
+def candidate_flags(task: tuple[str, list[str]]) -> list[tuple[bool, bool, bool, bool]]:
+    """Validity and electron, heavy-atom and proton conservation of a step's candidates.
+
+    The flags are those of the paper's metrics (:func:`utils.compute_metrics`), each
+    candidate checked against the step's reactant, and an empty candidate fails all four.
+
+    Parameters
+    ----------
+    task : tuple
+        ``(reactant, candidates)``: the reactant SMILES and the candidate SMILES,
+        atom-mapped or not.
+    """
+    reactant, candidates = task
+    source = composition(reactant)
+    return [_flags(source, composition(c) if c else None) for c in candidates]
+
+
+#: The largest shell of hydrogen and of the second period, in electrons.
+SHELL = {"H": 2, "B": 8, "C": 8, "N": 8, "O": 8, "F": 8}
+
+
+#: The module each model calls once per state it evaluates, the encoder of the flow and graph models and the output
+#: layer of the decoder of the sequence models, which runs once per generated token.
+STEP_MODULES = {"molecular_transformer": "decoder.out", "graph2smiles": "decoder.out", "mecht5": "model.lm_head",
+                "mechllama": "model.lm_head"}
+
+
+def count_rows(network, model: str) -> list[int]:
+    """A counter of the states a model evaluates and of its calls.
+
+    A forward pre-hook on the module of :data:`STEP_MODULES` that the model calls
+    once per state, the encoder by default, adds the rows of every call, so the
+    count is the number of network evaluations whatever the sampler.  The calls
+    are the rounds the sampler runs one after another.
+
+    Parameters
+    ----------
+    network : torch.nn.Module
+        The loaded model.
+    model : str
+        Its key, whose family selects the module.
+
+    Returns
+    -------
+    list of int
+        ``[rows, calls]``, updated in place by the hook.
+    """
+    counter = [0, 0]
+
+    def hook(module, args):
+        counter[0] += args[0].shape[0]
+        counter[1] += 1
+
+    network.get_submodule(STEP_MODULES.get(family(model), "encoder")).register_forward_pre_hook(hook)
+    return counter
+
+
+def lewis_table() -> np.ndarray:
+    """The table of local states restricted to those whose shell the Lewis rules allow.
+
+    A local state of ``d`` lone-pair electrons and ``b`` bonding pairs fills a shell
+    of ``d + 2b`` electrons, which :data:`SHELL` caps for hydrogen and the second
+    period.
+    """
+    table = local_table().copy()
+    shell = np.arange(table.shape[1])[:, None] + 2 * np.arange(table.shape[2])[None, :]
+    for z, symbol in enumerate(ELEM_LIST):
+        table[z] &= shell <= SHELL.get(symbol, shell.max())
+    return table

@@ -418,10 +418,16 @@ class DiscreteFlowER(MappedCandidates, BaseMechModel):
         paths : list of list of torch.Tensor
             Per step and chain, the ``(flow_steps + 1, N, N)`` int8 states on the
             device: the state each Euler update was scored at, then the endpoint.
+
+        An optional ``(B, N)`` ``frozen`` mask of the batch keeps every entry of a
+        marked atom at its reactant value through every update, so that a chemist
+        can rule out part of a molecule.
         """
         source, node_mask, pair_mask, off_mask = self._integer_matrices(batch)
         lengths = batch["lengths"]
         b, n, _ = source.shape
+        frozen = batch.get("frozen", torch.zeros(b, n, dtype=torch.bool)).to(source.device)
+        fixed = frozen[:, :, None] | frozen[:, None, :]
         sizes = [int(lengths[s].item()) for s in range(b)]
         h = 1.0 / self.flow_steps
 
@@ -439,6 +445,7 @@ class DiscreteFlowER(MappedCandidates, BaseMechModel):
             src_r = source.repeat_interleave(cur, dim=0)
             off_r = off_mask.repeat_interleave(cur, dim=0)
             node_r = node_mask.repeat_interleave(cur, dim=0)
+            fixed_r = fixed.repeat_interleave(cur, dim=0)
             atom_emb = self.encoder.embed_atoms(atom_ids)
             x = src_r
             states = [x.to(torch.int8)]
@@ -451,13 +458,13 @@ class DiscreteFlowER(MappedCandidates, BaseMechModel):
                 flip = _symmetrize(
                     torch.rand(b * cur, n, n, device=x.device) < h / (1.0 - i * h)
                 )
-                x = torch.where(flip, endpoint, x)
+                x = torch.where(flip & ~fixed_r, endpoint, x)
                 states.append(x.to(torch.int8))
             t = torch.full((b * cur,), 1.0 - h, device=x.device)
             bond_logits, lone_logits = self.encoder(
                 atom_ids, lengths_r, x, src_r, t, atom_emb=atom_emb
             )
-            x = self._endpoint(bond_logits, lone_logits)
+            x = torch.where(fixed_r, src_r, self._endpoint(bond_logits, lone_logits))
             states.append(x.to(torch.int8))
             stacked = torch.stack(states, 1)
             score = 0.5 * (

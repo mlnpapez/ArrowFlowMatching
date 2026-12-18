@@ -21,6 +21,7 @@ import numpy as np
 
 from chem import canonical_match_smiles
 from models.base import Score, StepResult, make_step_result, rank_candidates
+from utils import _flags, composition
 
 _POOL: ProcessPoolExecutor | None = None
 
@@ -242,10 +243,27 @@ class MappedCandidates:
         """
         raise NotImplementedError
 
+    def candidates(self, batch: dict, num_samples: int) -> list[list[tuple[str, Score]]]:
+        """The candidates both prediction entry points rank.
+
+        With ``filter_draws`` set, the model draws that many chains per step and
+        keeps the first ``num_samples`` that pass the checks of the paper's
+        metrics, which a sampler drawing chains one at a time until
+        ``num_samples`` pass would also return.
+        """
+        draws = self.hparams.filter_draws
+        if not draws:
+            return self.mapped_candidates(batch, num_samples)
+        groups = self.mapped_candidates(batch, draws)
+        return [
+            [c for c, ok in zip(group, passes(reactant, group)) if ok][:num_samples]
+            for reactant, group in zip(batch["reactants"], groups)
+        ]
+
     def predict(self, batch: dict, num_samples: int) -> list[StepResult]:
         """Ranked map-free product predictions, one result per step."""
         return rank_samples(
-            self.mapped_candidates(batch, num_samples),
+            self.candidates(batch, num_samples),
             self.aggregate,
             self.hparams.rank_length_penalty,
             budget=num_samples,
@@ -254,10 +272,21 @@ class MappedCandidates:
     def predict_mapped(self, batch: dict, num_samples: int) -> list[list[tuple[str, float]]]:
         """Ranked atom-mapped product predictions, for recursive pathway rollout."""
         return rank_mapped(
-            self.mapped_candidates(batch, num_samples),
+            self.candidates(batch, num_samples),
             self.aggregate,
             self.hparams.rank_length_penalty,
         )
+
+
+def passes(reactant: str, group: list[tuple[str, Score]]) -> list[bool]:
+    """Whether each candidate of a step is valid and keeps the reactant's electron, heavy-atom and proton counts.
+
+    The checks are those of the paper's metrics (:func:`utils.compute_metrics`),
+    and an empty candidate fails them.  Each distinct candidate is parsed once.
+    """
+    source = composition(reactant)
+    parsed = {m: composition(m) for m in {m for m, _ in group if m}}
+    return [all(_flags(source, parsed.get(m))) for m, _ in group]
 
 
 def rank_mapped(

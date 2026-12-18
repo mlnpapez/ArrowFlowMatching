@@ -37,7 +37,7 @@ from utils import composite_score
 from scripts.utils import (
     AFTER_FLAG, EVAL, EVAL_ONLY_FLAG, GAPS, GPU, MAX_EPOCHS, MEM, MODEL_COLORS, MODEL_MARKS, MODEL_PATTERNS, MODELS,
     MULTI_GPU, REPORT_ONLY_FLAG, SIZE_NAMES, SIZES, TRAIN_A100, TRAIN_H200, full_legend, output_dir, submit,
-    submit_multi_gpu,
+    family, model_overrides, run_name, submit_multi_gpu,
 )
 
 #: Flag that prints the parameter count of every rung instead of submitting.
@@ -118,7 +118,7 @@ def _jobs(args: list[str]) -> list[tuple[str, str]]:
             model, size = arg.split(":", 1)
             jobs.append((model, size))
         else:
-            jobs.extend((arg, s) for s in SIZES[arg])
+            jobs.extend((arg, s) for s in SIZES[family(arg)])
     return jobs
 
 
@@ -911,28 +911,25 @@ def submit_sweep(args: list[str]) -> None:
     names = [a for a in args if a not in (EVAL_ONLY_FLAG, AFTER_FLAG, after)]
     trained: dict[tuple[str, str], str] = {}
     for model, size, decode, ranking in _decode_jobs(_jobs(names), eval_only):
-        overrides = SIZES[model][size]
-        name = f"{model}_{size}"
-        multi = model in MULTI_GPU and not eval_only
+        ov = model_overrides(model, size)
+        name = run_name(model, size)
+        multi = family(model) in MULTI_GPU and not eval_only
         if multi and (model, size) not in trained:
             trained[(model, size)] = submit_multi_gpu(
-                f"{name}_train", f"python train.py model={model} model_name={name} {' '.join(overrides)}",
-                MULTI_GPU[model],
+                f"{name}_train", f"python train.py {ov} model_name={name}", MULTI_GPU[family(model)],
             )
         # An eval pass is a single test-split sweep, so it needs neither the training
         # chain nor its multi-day reservation on a long queue.
         queue = EVAL if eval_only or multi else train_queue(model, size)
         n_links = CHAIN_LINKS if queue == TRAIN_H200 else 1
-        ov = " ".join(overrides)
         train = "" if eval_only or multi else (
             f"echo '=== Training {name} ==='\n"
-            f"python train.py model={model} model_name={name} +model.max_epochs={MAX_EPOCHS} {ov}\n"
+            f"python train.py {ov} model_name={name} +model.max_epochs={MAX_EPOCHS}\n"
         )
         body = (
             f"{train}"
             f"echo '=== Evaluating {name} ({decode}/{ranking}) ==='\n"
-            f"python eval.py model={model} model_name={name} model.decode={decode} "
-            f"model.ranking={ranking} {ov}\n"
+            f"python eval.py {ov} model_name={name} model.decode={decode} model.ranking={ranking}\n"
             f"echo '=== Done {name} ({decode}/{ranking}) ==='\n"
         )
         prev_id = trained.get((model, size), after)

@@ -37,10 +37,10 @@ import numpy as np
 import torch
 
 from scripts.utils import (
-    AFTER_FLAG, ANALYSIS_CPU, ANALYSIS_GPU, ANALYSIS_MEM, ANALYSIS_SIZE, FINETUNE_LABELS, FINETUNE_MODELS,
+    AFTER_FLAG, ANALYSIS_CPU, ANALYSIS_GPU, ANALYSIS_MEM, FINETUNE_LABELS, FINETUNE_MODELS,
     FINETUNE_SETS, FINETUNE_STYLES, FINETUNED, GPU, NATIVE_RUNS, PLACES_NOTE, REPLAY, REPORT_ONLY_FLAG, ROOT,
-    SIZES, base_model, bootstrap, colored, finetuned, group_rule, interval, load_dump, load_truth, output_dir,
-    places, random_part, save_figure, save_results, seeded, split_seed, submit, table_label,
+    base_model, bootstrap, colored, finetuned, group_rule, interval, load_dump, load_truth, output_dir,
+    model_overrides, places, random_part, run_name, save_figure, save_results, seeded, split_seed, submit, table_label,
 )
 
 NAME = "experiment_finetune"
@@ -64,15 +64,9 @@ PARTS = (("random part", random_part),) + tuple(
     ("curated", lambda step: step[2] in CURATED_TAGS),)
 
 
-def run_dir(key: str) -> str:
-    """The run directory a fine-tuned, possibly seeded key is read from."""
-    model = base_model(key)
-    return f"{model}_{ANALYSIS_SIZE}{key[len(model):]}"
-
-
 def trial(key: str, rate: float) -> str:
     """The run directory of the fine-tuning ``key`` at learning rate ``rate``."""
-    return f"{run_dir(key)}_lr{rate:g}"
+    return f"{run_name(key)}_lr{rate:g}"
 
 
 def command(key: str, rate: float) -> str:
@@ -80,9 +74,8 @@ def command(key: str, rate: float) -> str:
     model = base_model(key)
     unseeded, seed = split_seed(key)
     tags, replay = FINETUNE_SETS[unseeded.removeprefix(f"{model}{FINETUNED}_")]
-    return (f"python train.py model={model} model_name={trial(key, rate)} seed={seed} "
-            f"{' '.join(SIZES[model][ANALYSIS_SIZE])} "
-            f"+finetune_from=outputs/runs/{model}_{ANALYSIS_SIZE}/checkpoints/best.ckpt "
+    return (f"python train.py {model_overrides(model)} model_name={trial(key, rate)} seed={seed} "
+            f"+finetune_from=outputs/runs/{run_name(model)}/checkpoints/best.ckpt "
             f"+data.tags={tags} +data.replay={replay} ++model.lr={rate:g} {' '.join(RECIPE)}\n")
 
 
@@ -98,7 +91,7 @@ def select(key: str) -> None:
     """Link the run of the best learning rate under the fine-tuned key the experiments read, and record it."""
     scores = {rate: best_score(trial(key, rate)) for rate in RATES}
     rate = max(scores, key=scores.get)
-    link = ROOT / "outputs" / "runs" / run_dir(key)
+    link = ROOT / "outputs" / "runs" / run_name(key)
     link.unlink(missing_ok=True)
     link.symlink_to(trial(key, rate))
     save_results(NAME, {"scores": scores, "rate": rate}, f"{key}.pkl")
@@ -190,7 +183,7 @@ def main() -> None:
         select(args[args.index(SELECT_FLAG) + 1])
         return
     after = args[args.index(AFTER_FLAG) + 1] if AFTER_FLAG in args else ""
-    models = [m for m in args if m in FINETUNE_MODELS] or list(FINETUNE_MODELS)
+    models = [m for m in args if m.startswith(FINETUNE_MODELS)] or list(FINETUNE_MODELS)
     variants = [v for v in args if v in FINETUNE_SETS] or list(FINETUNE_SETS)
     seeds = [int(a[1:]) for a in args if re.fullmatch(r"s\d+", a)] or [0]
     dumps = []

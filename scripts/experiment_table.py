@@ -41,9 +41,9 @@ from pylatex import NoEscape
 
 from utils import composite_score
 from scripts.utils import (
-    DISPLAY_NAMES, EVAL, EVAL_ONLY_FLAG, FEW_CPUS, GPU, MAX_EPOCHS, MEM, PLOT, PREP,
-    REPORT_ONLY_FLAG, SIZES, TABLE_MODELS, TABLE_RULE, colored, compile_pdf, document,
-    places, prep_caches, submit,
+    EVAL, EVAL_ONLY_FLAG, FEW_CPUS, FILTER, FILTER_DRAWS, FILTERED_MODELS, GPU, MAX_EPOCHS, MEM, PLOT, PREP,
+    REPORT_ONLY_FLAG, TABLE_MODELS, TABLE_RULE, colored, compile_pdf, document,
+    model_overrides, places, prep_caches, row_label, submit,
 )
 from scripts.experiment_sizes import train_queue
 
@@ -65,9 +65,11 @@ EVAL_SEEDS = tuple(range(5))
 #: per-candidate score to rank by.
 DECODE, RANKING = "sample", "frequency"
 
+#: The rows of the table, each filtered model followed by its filtered row.
+ROWS = tuple(row for m in TABLE_MODELS for row in (m, f"{m}{FILTER}")[:1 + (m in FILTERED_MODELS)])
+
 #: Everything this study writes, kept apart from the size sweep's ``outputs/runs``.
 OUTPUTS = "outputs/experiment_table"
-LOGS = f"{OUTPUTS}/logs"
 
 #: Host memory of the cache-prep job, which holds a whole split's records.  The
 #: featurisation caches are shared by every run, so they are built once, up
@@ -138,12 +140,12 @@ def load_runs(runs_dir: Path) -> dict[str, list[dict]]:
     Parameters
     ----------
     runs_dir : Path
-        Directory holding one subdirectory per ``{model}_{size}_s{t}_e{e}`` run.
+        Directory holding one subdirectory per ``{row}_{size}_s{t}_e{e}`` run.
 
     Returns
     -------
     dict
-        ``{model: [metrics, ...]}``, models with no finished repetition omitted.
+        ``{row: [metrics, ...]}`` over :data:`ROWS`, rows with no finished repetition omitted.
     """
     found = {
         model: [
@@ -152,7 +154,7 @@ def load_runs(runs_dir: Path) -> dict[str, list[dict]]:
                 runs_dir.glob(f"{model}_{SIZE}_s*_e*/metrics_{DECODE}_{RANKING}.json")
             )
         ]
-        for model in TABLE_MODELS
+        for model in ROWS
     }
     return {model: runs for model, runs in found.items() if runs}
 
@@ -179,9 +181,9 @@ def build_rows(runs: dict[str, list[dict]]) -> list[str]:
     Returns
     -------
     list of str
-        One row per model, in :data:`scripts.utils.TABLE_MODELS` order.
+        One row per entry of :data:`ROWS` with runs, in that order.
     """
-    models = [m for m in TABLE_MODELS if m in runs]
+    models = [m for m in ROWS if m in runs]
     values = {
         header: [[read(r) for r in runs[m]] for m in models] for header, read in COLUMNS
     }
@@ -194,7 +196,7 @@ def build_rows(runs: dict[str, list[dict]]) -> list[str]:
                  spread(values[header][i]), ranks[header][i])
             for header, _ in COLUMNS
         ]
-        name = DISPLAY_NAMES[model]
+        name = row_label(model)
         emphasised = rf"\textbf{{{name}}}" if model == "afm" else name
         rows.append(
             f"{emphasised} & {len(runs[model])} & {params:.2f}\\,M & " + " & ".join(entries) + r" \\"
@@ -264,44 +266,50 @@ def submit_study(args: list[str]) -> None:
     # An empty job id stands for "nothing to wait on", which is what lets an
     # evaluation-only submission reuse the chain below unchanged.
     prep = "" if eval_only else submit(
-        "table_prep", PREP, PREP_MEM, f"python -m scripts.experiment_table {PREP_FLAG}\n", logs=LOGS,
+        "table_prep", PREP, PREP_MEM, f"python -m scripts.experiment_table {PREP_FLAG}\n",
     )
     print(f"Cache prep: job {prep or '-'}")
 
     eval_ids = []
     for model, seed in runs([a for a in args if a != EVAL_ONLY_FLAG]):
-        overrides = " ".join(SIZES[model][SIZE])
+        overrides = model_overrides(model, SIZE)
         queue = train_queue(model, SIZE)
         run = f"{model}_{SIZE}_s{seed}"
         train = "" if eval_only else submit(
             f"{run}_train", queue, MEM,
-            f"python train.py model={model} model_name={run} seed={seed} "
-            f"outputs_dir={OUTPUTS} +model.max_epochs={MAX_EPOCHS} {overrides}\n",
-            gres=GPU, after=prep, logs=LOGS,
+            f"python train.py {overrides} model_name={run} seed={seed} "
+            f"outputs_dir={OUTPUTS} +model.max_epochs={MAX_EPOCHS}\n",
+            gres=GPU, after=prep,
         )
         # The five evaluation seeds share one job: each is a single pass over the
         # test split at the smallest width, and chaining them costs one queue wait
         # instead of five.
         ckpt = f"{OUTPUTS}/runs/{run}/checkpoints/best.ckpt"
         passes = "".join(
-            f"python eval.py model={model} model_name={run}_e{e} seed={e} "
-            f"ckpt_path={ckpt} outputs_dir={OUTPUTS} model.decode={DECODE} "
-            f"model.ranking={RANKING} {overrides}\n"
+            f"python eval.py {overrides} model_name={run}_e{e} seed={e} "
+            f"ckpt_path={ckpt} outputs_dir={OUTPUTS} model.decode={DECODE} model.ranking={RANKING}\n"
             for e in EVAL_SEEDS
         )
         evaluate = submit(
-            f"{run}_eval", EVAL, MEM, passes, gres=GPU, after=train, logs=LOGS,
+            f"{run}_eval", EVAL, MEM, passes, gres=GPU, after=train,
         )
         eval_ids.append(evaluate)
+        # The filtered row scores the same checkpoint under the same seeds, in a job
+        # of its own, as every pass draws three times the chains.
+        filtered = [submit(
+            f"{run}{FILTER}_eval", EVAL, MEM, passes.replace(f"model_name={run}_", f"model_name={model}{FILTER}_{SIZE}_s{seed}_")
+            .replace("\n", f" model.filter_draws={FILTER_DRAWS}\n"), gres=GPU, after=train,
+        )] if model in FILTERED_MODELS else []
+        eval_ids.extend(filtered)
         print(f"Submitted {run}: train {train or '-'} on {queue[0]}, "
-              f"eval {evaluate} on {EVAL[0]}")
+              f"eval {evaluate} {' '.join(filtered)} on {EVAL[0]}")
 
     # ``afterany``: the table is drawn from whatever finished, and reports how many
     # repetitions each of its entries rests on, rather than being cancelled
     # outright because one run of one model failed.
     plot = submit(
         "table_plot", PLOT, PLOT_MEM, f"python -m scripts.experiment_table {REPORT_ONLY_FLAG}\n",
-        after=":".join(eval_ids), kind="afterany", cpus=FEW_CPUS, logs=LOGS,
+        after=":".join(eval_ids), kind="afterany", cpus=FEW_CPUS,
     )
     print(f"Submitted table plot as job {plot} after {len(eval_ids)} evaluation jobs")
 

@@ -39,6 +39,10 @@ ranking: score
 # same number of factors.  ELECTRO overrides it to 0.0 because it normalises its
 # own scores already, with an exponent tuned to its own path lengths.
 rank_length_penalty: 0.6
+# Chains drawn per step when only the candidates that are valid and keep the
+# reactant's electron, heavy-atom and proton counts are kept, the first
+# num_eval_samples of them; 0 keeps every candidate.
+filter_draws: 0
 monitor: val_loss
 patience: 25
 # Linear-warmup + cosine-decay-to-floor schedule. Replaces the Noam inverse-sqrt

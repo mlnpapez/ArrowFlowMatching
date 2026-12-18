@@ -21,9 +21,9 @@ import torch
 from chem import canonical_match_smiles
 from scripts.experiment_dump import afm_candidates
 from scripts.utils import (
-    ANALYSIS_GPU, GPU, PAPER_FIGS, ROOT, SOURCE_TAGS, STACKED_LABELS, Scene, afm_trace, autocast, batches, bootstrap,
+    AFM, ANALYSIS_GPU, GPU, PAPER_FIGS, SOURCE_TAGS, VARIANT, STACKED_LABELS, Scene, afm_trace, autocast, batches, bootstrap,
     electro_candidates, experiment, load_model, load_truth, prefix_states, save_body, save_drawing, save_figure,
-    stacked, stacked_rows, step_matrices, trajectory_tikz,
+    output_dir, stacked, stacked_rows, step_matrices, trajectory_tikz,
 )
 
 NAME = "experiment_i2"
@@ -49,7 +49,7 @@ def compute() -> dict:
     pool = [i for i, (s, ref) in enumerate(zip(truth["steps"], truth["reference"])) if s[2] not in SOURCE_TAGS and ref]
     chosen = random.Random(0).sample(pool, STEPS)
     steps = [truth["steps"][i] for i in chosen]
-    network, collate, _ = load_model("afm")
+    network, collate, _ = load_model(AFM)
     # Many short greedy roll-outs of varying size: the uncompiled encoder avoids a
     # recompilation per shape and runs the same on a GPU or on the cores of a CPU node.
     network.encoder = network.encoder._orig_mod
@@ -155,7 +155,7 @@ def report(results: dict) -> None:
         rf"{100 * start_in_centre[1]:.1f}\% and {100 * start_in_centre[2]:.1f}\% of the edited steps, against "
         rf"{100 * start_in_centre[0]:.1f}\% unedited."
     )
-    save_figure(ROOT / "outputs" / NAME / "counterfactual_outcomes", body, caption, "15cm")
+    save_figure(output_dir(NAME + VARIANT) / "counterfactual_outcomes", body, caption, "15cm")
     save_body(PAPER_FIGS / "counterfactual_outcomes", body)
     draw_example(results, kinds_afm)
 
@@ -182,7 +182,7 @@ def draw_example(results: dict, kinds: dict) -> None:
         r"admissible move, the model completes the edited mechanism to the other recorded product. Changed "
         r"atoms and bonds are orange, a breaking bond is dotted."
     )
-    save_drawing(ROOT / "outputs" / NAME / "counterfactual_examples", stacked_rows(rows), caption)
+    save_drawing(output_dir(NAME + VARIANT) / "counterfactual_examples", stacked_rows(rows), caption)
 
 
 if __name__ == "__main__":

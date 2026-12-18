@@ -264,6 +264,10 @@ class BaseMechModel(pl.LightningModule, abc.ABC):
     rank_length_penalty : float
         ``alpha`` of :func:`_penalised`, the length correction the ``"marginal"``
         rule applies before summing.  Read by that rule only.
+    filter_draws : int
+        Chains a model of :class:`models.recon.MappedCandidates` draws per step
+        when it keeps only the candidates that pass the checks of the paper's
+        metrics, and ``0`` for no filter.
     monitor : str
         Metric to monitor for early stopping and checkpointing.
     patience : int
@@ -295,6 +299,7 @@ class BaseMechModel(pl.LightningModule, abc.ABC):
         decode: str = "beam",
         ranking: str = "score",
         rank_length_penalty: float = 0.6,
+        filter_draws: int = 0,
         monitor: str = "val_loss",
         patience: int = 10,
         schedule: str = "cosine",

@@ -47,12 +47,12 @@ from models.afm import _emit
 from models.base import Score
 from models.recon import rank_mapped, reconstruct
 from scripts.utils import (
-    AFTER_FLAG, ANALYSIS_CPU, ANALYSIS_GPU, ANALYSIS_MEM, ANALYSIS_SIZE, ARROW_SEEDS, BUDGET, DISPLAY_NAMES,
-    FINETUNE_MODELS, FINETUNE_SETS, GPU, MAPPED_MODELS, PAPER_PROTOCOL, REPORT_ONLY_FLAG, ROOT, RUN_FLAG, TABLE_MODELS,
+    AFTER_FLAG, ANALYSIS_CPU, ANALYSIS_GPU, ANALYSIS_MEM, ANALYSIS_SIZE, BUDGET, DISPLAY_NAMES,
+    FILTER, GPU, MAPPED_MODELS, PAPER_PROTOCOL, REPORT_ONLY_FLAG, ROOT, RUN_FLAG, TABLE_MODELS,
     TABLE_RULE,
-    afm_trace, analysis_subset, autocast, base_model, batches, bootstrap, captioned, chain_uncertainty, colored,
-    compile_pdf, document, electro_candidates, finetuned, load_dump, load_model, load_results, load_truth, places,
-    pmap, random_part, result_record, save_results, seeded, submit, top_chain, why_inexpressible,
+    afm_trace, analysis_subset, autocast, batches, bootstrap, captioned, chain_uncertainty, colored,
+    compile_pdf, document, electro_candidates, family, load_dump, load_model, load_results, load_truth, places,
+    pmap, random_part, result_record, save_results, submit, top_chain, why_inexpressible,
 )
 
 NAME = "experiment_dump"
@@ -106,7 +106,8 @@ def dump(name: str) -> list[dict]:
     ----------
     name : str
         Model key, or the key of a fine-tuned run (:func:`scripts.utils.finetuned`),
-        which is dumped exactly like the model it was fine-tuned from.
+        which is dumped exactly like the model it was fine-tuned from, either possibly
+        ending in :data:`scripts.utils.FILTER` for a filtered FlowER model.
 
     Returns
     -------
@@ -114,14 +115,18 @@ def dump(name: str) -> list[dict]:
         One record per step of the subset, in subset order.
     """
     network, collate, cfg = load_model(name, overrides=PAPER_PROTOCOL)
-    model = base_model(name)
+    model = family(name)
+    # A filtered FlowER model keeps the chains its filter passes, whose states the analyses of the chains do not read.
+    chained = not name.endswith(FILTER)
     steps = analysis_subset()
     chemist = load_results("experiment_chemist_arrows")["test"]
     size = cfg.model.get("eval_batch_size", cfg.eval_batch_size)
     records: list[dict] = [{} for _ in steps]
     with autocast():
         for group, batch in batches(steps, collate, size):
-            if model == "afm":
+            if not chained:
+                candidates = network.candidates(batch, BUDGET)
+            elif model == "afm":
                 traces = afm_trace(network, batch, BUDGET)
                 candidates = afm_candidates(batch, traces)
             elif model == "electro":
@@ -152,7 +157,7 @@ def dump(name: str) -> list[dict]:
             if model == "electro":
                 for k, i in enumerate(group):
                     records[i]["paths"] = best_of(paths[k], candidates[k], records[i]["ranked"])
-            if model in ("flower", "flower_discrete"):
+            if model in ("flower", "flower_discrete") and chained:
                 tops = [top_chain(candidates[k], records[i]["ranked"][0]) if records[i]["ranked"] else 0
                         for k, i in enumerate(group)]
                 chosen = torch.stack([chains[k][c] for k, c in enumerate(tops)])
@@ -160,7 +165,7 @@ def dump(name: str) -> list[dict]:
                 for k, i in enumerate(group):
                     kept = steps[i][:2] in chemist
                     records[i]["states"] = chosen[k, :, : sizes[k], : sizes[k]].float().cpu().numpy() if kept else None
-            if model == "flower_discrete":
+            if model == "flower_discrete" and chained:
                 entropy, share = chain_uncertainty(network, batch, chosen)
                 for k, i in enumerate(group):
                     records[i]["entropy"], records[i]["centre_entropy"] = entropy[k], share[k]
@@ -274,9 +279,7 @@ def main() -> None:
         report(summary)
     else:
         after = args[args.index(AFTER_FLAG) + 1] if AFTER_FLAG in args else ""
-        runs = [k for m in FINETUNE_MODELS for k in [m] + [finetuned(m, v) for v in FINETUNE_SETS]]
-        known = (*TABLE_MODELS, *(seeded(k, s) for k in runs for s in ARROW_SEEDS))
-        models = [m for m in args if m in known] or list(TABLE_MODELS)
+        models = [m for m in args if m.startswith(TABLE_MODELS)] or list(TABLE_MODELS)
         jobs = [
             submit(f"{NAME}_{m}", ANALYSIS_GPU, ANALYSIS_MEM, f"python -m scripts.{NAME} {RUN_FLAG} {m}\n", gres=GPU,
                    after=after)

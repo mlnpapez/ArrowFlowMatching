@@ -54,10 +54,10 @@ from data import read_steps
 from models.afm import SYMMETRIC, decompose
 from models.recon import rank_mapped
 from scripts.utils import (
-    ANALYSIS_CPU, ANALYSIS_MEM, BUDGET, DATA_ROOT, DISPLAY_NAMES, GPU, MEM, PAPER_FIGS, PAPER_PROTOCOL, PLACES_NOTE, PLOT,
-    REPORT_ONLY_FLAG, ROOT, RUN_FLAG, SIZES, autocast, batches, color, load_model,
-    load_results, mark, output_dir, pmap, ranked_cells, result_record, save_body, save_figure, save_results,
-    step_matrices, submit, submit_multi_gpu,
+    ANALYSIS_CPU, ANALYSIS_MEM, BUDGET, DATA_ROOT, DISPLAY_NAMES, FILTER, FILTERED_MODELS, GPU, MEM, ORDER, PAPER_FIGS,
+    PAPER_PROTOCOL, PLACES_NOTE, PLOT, REPORT_ONLY_FLAG, ROOT, RUN_FLAG, autocast, batches, color, family, load_model,
+    model_overrides, run_name, load_results, mark, output_dir, pmap, ranked_cells, result_record, row_label, save_body,
+    save_figure, save_results, step_matrices, submit, submit_multi_gpu,
 )
 
 NAME = "experiment_g8"
@@ -68,6 +68,13 @@ SPLITS = ("train", "val", "test")
 MODELS = ("electro", "flower", "flower_discrete", "afm")
 #: Training seeds of every retrained run.  The full-data checkpoints have one.
 SEEDS = (0, 1, 2)
+#: The rows of the tables: each model, each FlowER model followed by its filtered row, and Arrow Flow Matching
+#: followed by its run trained along random orders.
+ROWS = (*(r for m in MODELS for r in (m, m + FILTER)[:1 + (m in FILTERED_MODELS)]), "afm" + ORDER)
+#: The training seed of the tables, the one seed every model is retrained with.
+TABLE_SEEDS = (0,)
+#: The examples per held-out signature of the paper's table, the only budget the filtered rows are predicted for.
+TABLE_SHOT = 10
 #: Suffix of a model key and of its run directory for the run trained on the split.
 SUFFIX = "_g8"
 #: Share of the eligible signatures held out in each decade of training frequency.
@@ -270,6 +277,18 @@ def seeded(name: str, seed: int) -> str:
     return name + (f"_s{seed}" if seed else "")
 
 
+def keyed(row: str, suffix: str = "", seed: int = 0, tail: str = "") -> str:
+    """The key of a row of :data:`ROWS` under a condition: its model with ``suffix``, the seed, ``tail`` and the filter."""
+    model = row.removesuffix(FILTER)
+    return seeded(model + suffix, seed) + tail + row[len(model):]
+
+
+def revised(row: str, cells: list[str]) -> str:
+    """A table row from its cells, set in blue when it is a row of the revision, filtered or along random orders."""
+    blue = r"\color{blue}" * (row.endswith(FILTER) or ORDER in row)
+    return " & ".join(blue + c for c in cells) + r" \\"
+
+
 def done(run: str) -> bool:
     """Whether a training run has left its best checkpoint."""
     return (ROOT / "outputs" / "runs" / run / "checkpoints" / "best.ckpt").exists()
@@ -282,15 +301,14 @@ def recipe(model: str, epochs: int) -> tuple[str, ...]:
     other model its own settings, both for ``epochs`` epochs without early
     stopping, the lowest validation loss choosing the checkpoint.
     """
-    shared = tuple(f"++model.{k}={AFM_CONFIG[k]}" for k in RECIPE if k != "max_epochs") * (model in PAIR)
+    shared = tuple(f"++model.{k}={AFM_CONFIG[k]}" for k in RECIPE if k != "max_epochs") * (family(model) in PAIR)
     return (*shared, f"++model.max_epochs={epochs}", f"++model.patience={epochs}")
 
 
 def train_job(job: str, model: str, run: str, overrides: str, seed: int, after: str) -> str:
     """Submit one training, data-parallel for the controlled pair and on one GPU otherwise."""
-    command = (f"python train.py model={model} model_name={run} {' '.join(SIZES[model]['nano'])} seed={seed} "
-               f"{overrides}")
-    return (submit_multi_gpu(job, command, AFM_CONFIG.devices, after, links=1) if model in PAIR else
+    command = f"python train.py {model_overrides(model)} model_name={run} seed={seed} {overrides}"
+    return (submit_multi_gpu(job, command, AFM_CONFIG.devices, after, links=1) if family(model) in PAIR else
             submit(job, LONG_ANY, MEM, command + "\n", gres=GPU, after=after))
 
 
@@ -349,7 +367,7 @@ def shot_masks() -> None:
 
 def finetune_overrides(model: str, k: int, seed: int) -> str:
     """Fine-tune a split model on ``k`` examples per held-out signature with :data:`FEWSHOT`."""
-    return (f"+finetune_from=outputs/runs/{seeded(f'{model}_nano{SUFFIX}', seed)}/checkpoints/best.ckpt "
+    return (f"+finetune_from=outputs/runs/{run_name(seeded(model + SUFFIX, seed))}/checkpoints/best.ckpt "
             f"+data.split={shots_path(k).relative_to(ROOT)} {' '.join(FEWSHOT)}")
 
 
@@ -382,8 +400,21 @@ def diagnose(name: str) -> list[dict]:
     return records
 
 
-def submit_missing() -> None:
-    """Submit every stage of G8 whose output is not on disk, for every model and seed, and the report.
+def selection(args: list[str]) -> tuple[list[str], list[int]]:
+    """The models and training seeds a submission is restricted to, every one of each when none is named.
+
+    Parameters
+    ----------
+    args : list of str
+        Model keys, each optionally followed by ``:seed``, such as ``afm_order:0``.
+    """
+    models = list(dict.fromkeys(a.partition(":")[0] for a in args))
+    seeds = sorted({int(a.partition(":")[2]) for a in args if ":" in a})
+    return models or list(MODELS), seeds or list(SEEDS)
+
+
+def submit_missing(models: list[str], seeds: list[int]) -> None:
+    """Submit every stage of G8 whose output is not on disk, for the given models and seeds, and the report.
 
     The stages are the split, the full-data predictions, the diagnosis, the
     training on the split, its prediction, the few-shot masks, and each few-shot
@@ -394,23 +425,29 @@ def submit_missing() -> None:
                                             f"python -m scripts.{NAME} {SPLIT_FLAG}\n", cpus=96)
     masks = "" if shots_path(SHOTS[-1]).exists() else submit(
         f"{NAME}_masks", ANALYSIS_CPU, ANALYSIS_MEM, f"python -m scripts.{NAME} {MASKS_FLAG}\n", after=split)
-    jobs = [predict_job(NAME, m, split) for m in MODELS if not have(m)]
-    jobs += [submit(f"{NAME}_diagnose_{name}", FAST_ANY, ANALYSIS_MEM, f"python -m scripts.{NAME} {DIAGNOSE_FLAG} {name}\n",
-                    gres=GPU, after=split)
-             for name in (*(m + SUFFIX for m in FLOW), "afm") if not have(f"{name}_diagnosis")]
-    for model in MODELS:
-        for seed in SEEDS:
-            key, run = seeded(model + SUFFIX, seed), seeded(f"{model}_nano{SUFFIX}", seed)
-            trained = "" if done(run) else train_job(
+    jobs = [predict_job(NAME, m, split) for m in models if not have(m)]
+    jobs += [predict_job(NAME, m + FILTER, split) for m in models if m in FILTERED_MODELS and not have(m + FILTER)]
+    trainings = {}
+    for model in models:
+        for seed in seeds:
+            key = seeded(model + SUFFIX, seed)
+            run = run_name(key)
+            trained = trainings[key] = "" if done(run) else train_job(
                 f"{NAME}_{key}_train", model, run, f"{' '.join(recipe(model, AFM_CONFIG.max_epochs))} "
                 f"+data.split={SPLIT_PATH.relative_to(ROOT)}", seed, split)
             jobs += [predict_job(NAME, key, trained) for _ in range(not have(key))]
+            jobs += [predict_job(NAME, name, trained) for name in (key + FILTER, f"{key}_k{TABLE_SHOT}{FILTER}")
+                     if model in FILTERED_MODELS and not have(name)]
             for k in SHOTS:
                 tuned = "" if done(f"{run}_k{k}") else submit(
                     f"{NAME}_{key}_k{k}_train", FAST_ANY, MEM,
-                    f"python train.py model={model} model_name={run}_k{k} {' '.join(SIZES[model]['nano'])} seed={seed} "
+                    f"python train.py {model_overrides(model)} model_name={run}_k{k} seed={seed} "
                     f"{finetune_overrides(model, k, seed)}\n", gres=GPU, after=":".join(filter(None, (trained, masks))))
                 jobs += [predict_job(NAME, f"{key}_k{k}", tuned) for _ in range(not have(f"{key}_k{k}"))]
+    diagnosed = (*(m + SUFFIX for m in models if family(m) in FLOW), *(m for m in models if family(m) == "afm"))
+    jobs += [submit(f"{NAME}_diagnose_{name}", FAST_ANY, ANALYSIS_MEM, f"python -m scripts.{NAME} {DIAGNOSE_FLAG} {name}\n",
+                    gres=GPU, after=":".join(filter(None, (split, trainings.get(name, "")))))
+             for name in diagnosed if not have(f"{name}_diagnosis")]
     report = submit(f"{NAME}_report", PLOT, ANALYSIS_MEM, f"python -m scripts.{NAME} {REPORT_ONLY_FLAG}\n",
                     after=":".join(jobs), kind="afterany")
     print(f"Submitted {len(jobs)} predictions and diagnoses with their trainings, and the report ({report})")
@@ -630,8 +667,8 @@ def averaged(split: dict, names: list[str], experiment: str = NAME) -> dict:
 
 def result_report(split: dict) -> None:
     """The generalisation table of every model with a full-data and a retrained run, averaged over the seeds."""
-    names = lambda m: [seeded(m + SUFFIX, seed) for seed in SEEDS]
-    models = [m for m in MODELS if available([m]) and available(names(m))]
+    names = lambda m: [keyed(m, SUFFIX, seed) for seed in TABLE_SEEDS]
+    models = [m for m in ROWS if available([m]) and available(names(m))]
     runs = {m: (averaged(split, [m]), averaged(split, names(m))) for m in models}
     point = lambda v: (v, v, v)
     cells = [
@@ -646,7 +683,7 @@ def result_report(split: dict) -> None:
         r"\multicolumn{8}{c}{trained on the move-signature split} \\ \cmidrule(lr){2-5}\cmidrule(l){6-13} "
         r"model & seen & held-out & ret. & any & seen & held-out & ret. & any & valid. & elec. & atom & prot. \\ "
         r"\midrule "
-        + " ".join(f"{DISPLAY_NAMES[m]} & " + " & ".join(r) + r" \\" for m, r in zip(models, rows))
+        + " ".join(revised(m, [row_label(m), *r]) for m, r in zip(models, rows))
         + r" \bottomrule\end{tabular}"
     )
     caption = (
@@ -816,7 +853,7 @@ def main() -> None:
     elif args[:1] == [REPORT_ONLY_FLAG]:
         report()
     else:
-        submit_missing()
+        submit_missing(*selection(args))
 
 
 if __name__ == "__main__":

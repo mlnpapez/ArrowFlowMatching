@@ -739,6 +739,9 @@ class _Node:
     ``canonical`` is carried rather than recomputed: the search compares every
     expansion against its parent to detect a step that changes nothing, and
     re-canonicalising the parent once per child would dominate the rollout.
+    ``composition`` is the state's composition, against which its children are
+    checked, and ``clean`` says that every step from the initial state to this one
+    kept the composition of its parent.
     """
 
     pathway: int
@@ -746,6 +749,8 @@ class _Node:
     canonical: str
     worst: int
     score: float
+    composition: tuple
+    clean: bool
 
 
 def _expand(model, collate, nodes: list[_Node], width: int) -> list[list[tuple[str, float]]]:
@@ -812,9 +817,29 @@ def rollout_accuracy(model, collate, pathways: list[Pathway], max_k: int = 10) -
         ``k = 1 … max_k`` under the pathway's own termini and under every terminus
         the split records for its start.  Both come out of one search, since the
         exact targets are a subset of the branch-aware ones and a branch reaching
-        either is on the same trajectory.
+        either is on the same trajectory.  ``pathway_accuracy_clean`` counts only
+        the branches whose every step keeps the composition of its parent, read off
+        the same search.  ``rollout_expansions`` and ``rollout_flawed_expansions``
+        count, per pathway, the states the search expanded and those among them
+        that broke the composition of their parent; ``rollout_cost_top1`` is the
+        number of expansions after which the pathway was first solved at rank one,
+        and -1 for a pathway never solved so.  ``rollout_candidates`` and
+        ``rollout_flawed_candidates`` count every candidate the model returned and
+        those that broke the composition of the state they were predicted from.
     """
     best = {"": [max_k] * len(pathways), "_branch": [max_k] * len(pathways)}
+    clean = [max_k] * len(pathways)
+    expansions = [0] * len(pathways)
+    flawed_expansions = [0] * len(pathways)
+    cost = [-1] * len(pathways)
+    counts = Counter()
+    compositions: dict[str, tuple | None] = {}
+
+    def _composition(canonical: str) -> tuple | None:
+        if canonical not in compositions:
+            compositions[canonical] = composition(canonical)
+        return compositions[canonical]
+
     live = [
         _Node(
             pathway=i,
@@ -822,43 +847,58 @@ def rollout_accuracy(model, collate, pathways: list[Pathway], max_k: int = 10) -
             canonical=canonical_match_smiles(p.reactant),
             worst=0,
             score=0.0,
+            composition=composition(p.reactant),
+            clean=True,
         )
         for i, p in enumerate(pathways)
     ]
     for _ in range(MAX_DEPTH):
         if not live:
             break
+        for node in live:
+            expansions[node.pathway] += 1
+            flawed_expansions[node.pathway] += not node.clean
         predictions = _expand(model, collate, live, WIDTH)
         grown: dict[int, list[_Node]] = {}
         for node, candidates in zip(live, predictions):
             for rank, (mapped, score) in enumerate(candidates[:max_k]):
+                canonical = canonical_match_smiles(mapped)
+                child = _composition(canonical)
+                kept = all(_flags(node.composition, child))
+                counts["candidates"] += 1
+                counts["flawed"] += not kept
                 worst = max(node.worst, rank)
+                pathway = pathways[node.pathway]
+                if canonical in pathway.branch_targets:
+                    best["_branch"][node.pathway] = min(best["_branch"][node.pathway], worst)
+                if canonical in pathway.targets:
+                    best[""][node.pathway] = min(best[""][node.pathway], worst)
+                    clean[node.pathway] = min(clean[node.pathway], worst if node.clean and kept else max_k)
+                    if worst == 0 and cost[node.pathway] < 0:
+                        cost[node.pathway] = expansions[node.pathway]
+                    continue
                 # Prune only where neither reading can still improve: a branch too
                 # deep for the exact targets may yet be the cheapest route to one
                 # of the branch-aware ones, and vice versa.
                 if all(worst >= column[node.pathway] for column in best.values()):
-                    continue
-                canonical = canonical_match_smiles(mapped)
-                pathway = pathways[node.pathway]
-                if canonical in pathway.branch_targets:
-                    best["_branch"][node.pathway] = min(
-                        best["_branch"][node.pathway], worst
-                    )
-                if canonical in pathway.targets:
-                    best[""][node.pathway] = min(best[""][node.pathway], worst)
                     continue
                 # A prediction that changes nothing is the mechanism's own
                 # termination signal; it can never reach a target from here.
                 if canonical == node.canonical:
                     continue
                 grown.setdefault(node.pathway, []).append(
-                    _Node(node.pathway, mapped, canonical, worst, node.score + score)
+                    _Node(node.pathway, mapped, canonical, worst, node.score + score, child, node.clean and kept)
                 )
         live = []
         for pathway, nodes in grown.items():
             nodes.sort(key=lambda n: (n.worst, -n.score))
             live.extend(nodes[:WIDTH])
     return {
-        f"pathway_accuracy{suffix}": _curve(column, max_k)
-        for suffix, column in best.items()
+        **{f"pathway_accuracy{suffix}": _curve(column, max_k) for suffix, column in best.items()},
+        "pathway_accuracy_clean": _curve(clean, max_k),
+        "rollout_expansions": expansions,
+        "rollout_flawed_expansions": flawed_expansions,
+        "rollout_cost_top1": cost,
+        "rollout_candidates": counts["candidates"],
+        "rollout_flawed_candidates": counts["flawed"],
     }

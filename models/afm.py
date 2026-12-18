@@ -41,7 +41,9 @@ from __future__ import annotations
 
 import math
 import os
+import random
 from collections import Counter
+from dataclasses import dataclass
 from functools import lru_cache
 from itertools import combinations
 
@@ -103,6 +105,38 @@ DJJ = (0, 2, 1, -1)
 DIJ = (1, -1, -1, 1)
 #: Whether a move type is unchanged by swapping its two atoms.
 SYMMETRIC = (False, False, True, True)
+
+#: Where a move type is offered: on every ordered pair of distinct atoms, on the
+#: upper triangle only (a type unchanged by swapping its atoms), or on the
+#: diagonal only (a type that touches one atom).
+ORDERED, UPPER, DIAGONAL = range(3)
+
+
+@dataclass(frozen=True)
+class Alphabet:
+    """The elementary events of a chain, :data:`NUM_MOVES` types over atom pairs.
+
+    Every event type adds ``dii`` to ``x[i, i]``, ``djj`` to ``x[j, j]`` and ``dij``
+    to ``x[i, j] == x[j, i]``, and is offered on the pairs its ``placement`` names.
+    An event of a type with ``placement`` :data:`DIAGONAL` has ``i == j`` and
+    ``djj == dij == 0``, so it changes ``x[i, i]`` by ``dii`` alone.
+    """
+
+    dii: tuple[int, ...]
+    djj: tuple[int, ...]
+    dij: tuple[int, ...]
+    placement: tuple[int, ...]
+
+
+#: The paper's alphabet, the four moves above, each of which conserves electrons.
+ARROWS = Alphabet(DII, DJJ, DIJ, (ORDERED, ORDERED, UPPER, UPPER))
+#: The ablation's alphabet, a unit change of one matrix entry.  ``LONE_UP`` and
+#: ``LONE_DOWN`` add and remove one lone-pair electron of an atom, ``BOND_UP`` and
+#: ``BOND_DOWN`` raise and lower the order of one bond.  No event conserves
+#: electrons, and each move of :data:`ARROWS` is the sum of three of them.
+LONE_UP, LONE_DOWN, BOND_UP, BOND_DOWN = range(4)
+INCREMENTS = Alphabet((1, -1, 0, 0), (0, 0, 0, 0), (0, 0, 1, -1), (DIAGONAL, DIAGONAL, UPPER, UPPER))
+ALPHABETS = {"arrows": ARROWS, "increments": INCREMENTS}
 
 #: Highest bond order the reconstruction can express (``chem._ELECTRON_TO_BOND``
 #: covers single, double and triple bonds only).
@@ -258,7 +292,7 @@ def local_table() -> np.ndarray:
     return _TABLE
 
 
-def apply_move(x: np.ndarray, kind: int, i: int, j: int) -> None:
+def apply_move(x: np.ndarray, kind: int, i: int, j: int, alphabet: Alphabet = ARROWS) -> None:
     """Apply one move to the bond--electron matrix ``x``, in place.
 
     Parameters
@@ -266,14 +300,16 @@ def apply_move(x: np.ndarray, kind: int, i: int, j: int) -> None:
     x : np.ndarray
         Symmetric ``(N, N)`` bond--electron matrix, modified in place.
     kind : int
-        A move type; see :data:`DII` for the four of them.
+        A move type of ``alphabet``.
     i, j : int
         The move's two atoms.
+    alphabet : Alphabet
+        The alphabet ``kind`` belongs to.
     """
-    x[i, i] += DII[kind]
-    x[j, j] += DJJ[kind]
-    x[i, j] += DIJ[kind]
-    x[j, i] += DIJ[kind]
+    x[i, i] += alphabet.dii[kind]
+    x[j, j] += alphabet.djj[kind]
+    x[i, j] += alphabet.dij[kind]
+    x[j, i] += alphabet.dij[kind]
 
 
 def local_state(x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -296,12 +332,16 @@ def in_sector(x: np.ndarray, atom_ids: np.ndarray) -> bool:
     return bool(local_table()[atom_ids, diag, beta].all())
 
 
-def admissible(x: np.ndarray, diag: np.ndarray, beta: np.ndarray, kind: int, i: int, j: int) -> bool:
+def admissible(
+    x: np.ndarray, diag: np.ndarray, beta: np.ndarray, kind: int, i: int, j: int, alphabet: Alphabet = ARROWS
+) -> bool:
     """Would the move keep the three entries it touches inside their ranges?
 
     This is the same predicate :func:`move_mask` applies on the device, written
     for one move rather than for all of them at once, so the states the bridge
     walks through and the states the sampler may reach are decided by one rule.
+    A move that leaves ``x[i, j]`` unchanged passes its bond test, which is how a
+    move on the diagonal escapes a bond test on a lone-pair entry.
 
     Parameters
     ----------
@@ -312,13 +352,16 @@ def admissible(x: np.ndarray, diag: np.ndarray, beta: np.ndarray, kind: int, i: 
         the test costs O(1) rather than a pass over the matrix.
     kind, i, j : int
         The move.
+    alphabet : Alphabet
+        The alphabet ``kind`` belongs to.
     """
+    dii, djj, dij = alphabet.dii[kind], alphabet.djj[kind], alphabet.dij[kind]
     return (
-        0 <= diag[i] + DII[kind] <= MAX_DIAG
-        and 0 <= diag[j] + DJJ[kind] <= MAX_DIAG
-        and 0 <= x[i, j] + DIJ[kind] <= MAX_BOND
-        and 0 <= beta[i] + DIJ[kind] <= MAX_BETA
-        and 0 <= beta[j] + DIJ[kind] <= MAX_BETA
+        0 <= diag[i] + dii <= MAX_DIAG
+        and 0 <= diag[j] + djj <= MAX_DIAG
+        and (dij == 0 or 0 <= x[i, j] + dij <= MAX_BOND)
+        and 0 <= beta[i] + dij <= MAX_BETA
+        and 0 <= beta[j] + dij <= MAX_BETA
     )
 
 
@@ -420,7 +463,7 @@ def _applied(x: np.ndarray, moves: list[tuple]) -> np.ndarray:
     return out
 
 
-def _order(reactant_be: np.ndarray, moves: list[tuple]) -> list[tuple] | None:
+def _order(reactant_be: np.ndarray, moves: list[tuple], alphabet: Alphabet = ARROWS) -> list[tuple] | None:
     """Order ``moves`` so that every prefix of the path is a representable matrix.
 
     A step's moves are a multiset, not a sequence: the product is their sum
@@ -428,7 +471,8 @@ def _order(reactant_be: np.ndarray, moves: list[tuple]) -> list[tuple] | None:
     an intermediate matrix may carry no negative entry and no bond order the
     parser cannot write, so this greedily takes any move that is admissible at the
     running state.  Greedy suffices because a move blocked now stays available:
-    nothing another move of the same step does can consume its source.
+    nothing another move of the same step does can consume its source.  A
+    sequence whose every prefix is already admissible comes back unchanged.
 
     Returns
     -------
@@ -441,18 +485,54 @@ def _order(reactant_be: np.ndarray, moves: list[tuple]) -> list[tuple] | None:
     ordered: list[tuple] = []
     while remaining:
         usable = next(
-            (p for p, move in enumerate(remaining) if admissible(x, diag, beta, *move)), None
+            (p for p, move in enumerate(remaining) if admissible(x, diag, beta, *move, alphabet)), None
         )
         if usable is None:
             return None
         kind, i, j = remaining.pop(usable)
-        apply_move(x, kind, i, j)
-        diag[i] += DII[kind]
-        diag[j] += DJJ[kind]
-        beta[i] += DIJ[kind]
-        beta[j] += DIJ[kind]
+        apply_move(x, kind, i, j, alphabet)
+        diag[i] += alphabet.dii[kind]
+        diag[j] += alphabet.djj[kind]
+        beta[i] += alphabet.dij[kind]
+        beta[j] += alphabet.dij[kind]
         ordered.append((kind, i, j))
     return ordered
+
+
+def increments(moves) -> list[tuple]:
+    """The events of :data:`INCREMENTS` that make up each move of a path, move by move.
+
+    A move changes ``x[i, i]`` by ``DII``, ``x[j, j]`` by ``DJJ`` and the bond
+    ``i-j`` by ``DIJ``, and each unit of these changes is one event.  The events of
+    a move take its decreases first and its increases after, so every entry runs
+    monotonically from its value before the move to its value after it, and every
+    prefix of the events is admissible wherever the path of moves is.  The events
+    of a path of ``M`` moves are ``3 M``, and they end at the same product.
+
+    Parameters
+    ----------
+    moves : iterable of (kind, i, j)
+        A path of moves of :data:`ARROWS`.
+
+    Returns
+    -------
+    list of (kind, i, j)
+        The path of events of :data:`INCREMENTS`, a bond event on ``(min, max)``
+        of its atoms and a lone-pair event on ``(a, a)``.
+    """
+    events: list[tuple] = []
+    for kind, i, j in moves:
+        changes = sorted(((DII[kind], (LONE_UP, LONE_DOWN), i, i), (DJJ[kind], (LONE_UP, LONE_DOWN), j, j),
+                          (DIJ[kind], (BOND_UP, BOND_DOWN), min(i, j), max(i, j))), key=lambda c: c[0])
+        events += [(types[delta < 0], a, b) for delta, types, a, b in changes for _ in range(abs(delta))]
+    return events
+
+
+#: How a cached ``(M, 3)`` path of moves is written in each alphabet of :data:`ALPHABETS`.
+WRITERS = {
+    "arrows": lambda moves: moves,
+    "increments": lambda moves: np.array(increments(moves), dtype=np.int16).reshape(-1, 3),
+}
 
 
 def decompose(
@@ -511,7 +591,33 @@ class CollateAFM(CollateFlower):
     identical; the only addition is the ordered move sequence
     (:func:`decompose`), which is the target the head is trained against and far
     too expensive to recompute every epoch.
+
+    Parameters
+    ----------
+    eval_mode : bool
+        See :class:`models.utils._Collate`.
+    random_order : bool
+        Whether a training batch orders the cached moves of every step afresh,
+        greedily from a random permutation, so that each step is seen along every
+        admissible order the greedy rule reaches.  The cached order is kept for a
+        step whose permutation the greedy rule cannot order.
+    alphabet : str
+        Key of :data:`ALPHABETS` the batch writes its paths in.  The cached path
+        of moves is written as is under ``"arrows"`` and as its events
+        (:func:`increments`) under ``"increments"``.
     """
+
+    def __init__(self, eval_mode: bool = True, random_order: bool = False, alphabet: str = "arrows"):
+        super().__init__(eval_mode)
+        self.random_order = random_order
+        self.write = WRITERS[alphabet]
+
+    @staticmethod
+    def shuffled(record: dict) -> np.ndarray:
+        """The cached moves of a step in a random admissible order."""
+        moves = [tuple(int(v) for v in m) for m in record["moves"]]
+        ordered = _order(_dense(record["n"], record["rbe"]), random.sample(moves, len(moves)))
+        return np.array(ordered if ordered is not None else moves, dtype=np.int16).reshape(-1, 3)
 
     def featurize(self, step: tuple[str, str, str]) -> dict:
         record = super().featurize(step)
@@ -533,7 +639,7 @@ class CollateAFM(CollateFlower):
 
     def collate(self, records: list[dict]) -> dict:
         batch = super().collate(records)
-        moves = [r["moves"] for r in records]
+        moves = [self.write(self.shuffled(r) if self.random_order else r["moves"]) for r in records]
         # At least one column, so that a batch of purely terminating steps still
         # has a slot for the (unused) move index the loss gathers.
         padded = np.zeros((len(moves), max(1, max(len(m) for m in moves)), 3), dtype=np.int64)
@@ -566,7 +672,12 @@ def _device_table(values: tuple, device: torch.device) -> torch.Tensor:
     return torch.tensor(values, device=device, dtype=torch.long)
 
 
-def move_mask(state: torch.Tensor, node_mask: torch.Tensor) -> torch.Tensor:
+def _real(lengths: torch.Tensor, n: int) -> torch.Tensor:
+    """``(B, N)`` True on the real atoms of rows of ``lengths`` atoms padded to ``n``."""
+    return torch.arange(n, device=lengths.device)[None, :] < lengths[:, None]
+
+
+def move_mask(state: torch.Tensor, node_mask: torch.Tensor, alphabet: Alphabet = ARROWS) -> torch.Tensor:
     """Which moves leave ``state`` a representable bond--electron matrix.
 
     A move is admissible exactly when the three entries it touches stay inside the
@@ -581,6 +692,8 @@ def move_mask(state: torch.Tensor, node_mask: torch.Tensor) -> torch.Tensor:
         ``(B, N, N)`` integer bond--electron matrices.
     node_mask : torch.Tensor
         ``(B, N)`` True on real atoms.
+    alphabet : Alphabet
+        The move types.
 
     Returns
     -------
@@ -588,7 +701,7 @@ def move_mask(state: torch.Tensor, node_mask: torch.Tensor) -> torch.Tensor:
         ``(B, NUM_MOVES, N, N)`` boolean admissibility mask.
     """
     device, shape = state.device, (NUM_MOVES, 1, 1, 1)
-    dii, djj, dij = (_increment(v, device, shape) for v in (DII, DJJ, DIJ))
+    dii, djj, dij = (_increment(v, device, shape) for v in (alphabet.dii, alphabet.djj, alphabet.dij))
     diag = torch.diagonal(state, dim1=-2, dim2=-1)
     beta = state.sum(-1) - diag
 
@@ -599,8 +712,9 @@ def move_mask(state: torch.Tensor, node_mask: torch.Tensor) -> torch.Tensor:
     # per move type.  The bond test is the sole O(B*N^2) one, and is reduced to a
     # choice between two boolean grids -- room to grow, or a pair to give up --
     # so that no integer tensor of that size is ever materialised.
+    # A move that leaves the bond unchanged, one on the diagonal, passes the bond test.
     bond = state - torch.diag_embed(diag)
-    bond_ok = torch.where(dij > 0, (bond <= MAX_BOND - 1)[None], (bond >= 1)[None])
+    bond_ok = torch.where(dij > 0, (bond <= MAX_BOND - 1)[None], (bond >= 1)[None] | (dij == 0))
     ok = (
         ranged(diag[None, :, :, None] + dii, MAX_DIAG)
         & ranged(diag[None, :, None, :] + djj, MAX_DIAG)
@@ -610,9 +724,12 @@ def move_mask(state: torch.Tensor, node_mask: torch.Tensor) -> torch.Tensor:
     )
     index = torch.arange(state.shape[-1], device=device)
     # A symmetric move type is offered on the upper triangle only, so the same
-    # physical move is not two classes of the same softmax.
-    symmetric = torch.tensor(SYMMETRIC, device=device).view(NUM_MOVES, 1, 1, 1)
-    pair = torch.where(symmetric, index[:, None] < index[None, :], index[:, None] != index[None, :])
+    # physical move is not two classes of the same softmax, and a move type on one
+    # atom on the diagonal only.
+    placement = _increment(alphabet.placement, device, shape)
+    pair = torch.where(placement == UPPER, index[:, None] < index[None, :],
+                       torch.where(placement == DIAGONAL, index[:, None] == index[None, :],
+                                   index[:, None] != index[None, :]))
     real = node_mask[:, :, None] & node_mask[:, None, :]
     return (ok & pair & real[None]).permute(1, 0, 2, 3)
 
@@ -650,7 +767,8 @@ def stop_mask(state: torch.Tensor, atom_ids: torch.Tensor, table: torch.Tensor) 
 
 
 def scatter_moves(
-    state: torch.Tensor, kind: torch.Tensor, i: torch.Tensor, j: torch.Tensor, active: torch.Tensor
+    state: torch.Tensor, kind: torch.Tensor, i: torch.Tensor, j: torch.Tensor, active: torch.Tensor,
+    alphabet: Alphabet = ARROWS,
 ) -> None:
     """Apply moves to the rows of ``state``, in place, where ``active``.
 
@@ -667,6 +785,8 @@ def scatter_moves(
         ``active`` is False.
     active : torch.Tensor
         Boolean, of the shape of ``kind``.
+    alphabet : Alphabet
+        The alphabet ``kind`` belongs to.
     """
     device = state.device
     rows = torch.arange(state.shape[0], device=device).view(-1, *[1] * (kind.dim() - 1)).expand_as(kind)
@@ -675,7 +795,8 @@ def scatter_moves(
     # clamping keeps the increment lookup in range without a branch.
     safe = kind.clamp(0, NUM_MOVES - 1)
     dii, djj, dij = (
-        _increment(v, device, (NUM_MOVES,))[safe].to(state.dtype) * gate for v in (DII, DJJ, DIJ)
+        _increment(v, device, (NUM_MOVES,))[safe].to(state.dtype) * gate
+        for v in (alphabet.dii, alphabet.djj, alphabet.dij)
     )
     state.index_put_((rows, i, i), dii, accumulate=True)
     state.index_put_((rows, j, j), djj, accumulate=True)
@@ -805,7 +926,7 @@ class ArrowFlowMatchingEncoder(nn.Module):
             ``(B,)`` logit of the terminating class.
         """
         b, n = atom_ids.shape
-        node_mask = torch.arange(n, device=lengths.device)[None, :] < lengths[:, None]
+        node_mask = _real(lengths, n)
         pad_mask = ~node_mask.unsqueeze(1)
 
         lone_code = torch.diagonal(source, dim1=-2, dim2=-1) * NUM_LONE_VALUES + torch.diagonal(
@@ -914,6 +1035,8 @@ class ArrowFlowMatching(MappedCandidates, BaseMechModel):
     max_moves : int
         Roll-out budget.  Measured over the test split, 99.4% of steps need at
         most ten moves and none needs more than sixteen.
+    alphabet : str
+        Key of :data:`ALPHABETS`, the elementary events of a chain.
     """
 
     def __init__(
@@ -924,10 +1047,12 @@ class ArrowFlowMatching(MappedCandidates, BaseMechModel):
         enc_filter_size: int = 2048,
         dropout: float = 0.0,
         max_moves: int = 12,
+        alphabet: str = "arrows",
         **kwargs,
     ):
         super().__init__(**kwargs)
         self.max_moves = max_moves
+        self.alphabet = ALPHABETS[alphabet]
         self.encoder = ArrowFlowMatchingEncoder(
             emb_dim, enc_num_layers, enc_heads, enc_filter_size, dropout
         )
@@ -949,20 +1074,22 @@ class ArrowFlowMatching(MappedCandidates, BaseMechModel):
         """
         src, lengths = batch["src"], batch["lengths"]
         n = src.shape[1]
-        node_mask = torch.arange(n, device=lengths.device)[None, :] < lengths[:, None]
+        node_mask = _real(lengths, n)
         return src.masked_fill(~(node_mask[:, None] & node_mask[:, :, None]), 0.0).long()
 
-    def _score(self, atom_ids, lengths, state, source, step, atom_emb=None):
-        """Masked log-probabilities over the moves admissible at ``state``, plus stop."""
+    def _score(self, atom_ids, lengths, movable, state, source, step, atom_emb=None):
+        """Masked log-probabilities over the moves admissible at ``state``, plus stop.
+
+        ``movable`` is ``(B, N)``, True on the atoms a move may touch: the real
+        atoms, less any a chemist rules out.
+        """
         move_logits, stop_logit = self.encoder(
             atom_ids, lengths, state, source, step, atom_emb=atom_emb
         )
-        n = state.shape[-1]
-        node_mask = torch.arange(n, device=lengths.device)[None, :] < lengths[:, None]
         return masked_log_probs(
             move_logits,
             stop_logit,
-            move_mask(state, node_mask),
+            move_mask(state, movable, self.alphabet),
             stop_mask(state, atom_ids, self.table),
         )
 
@@ -1019,9 +1146,11 @@ class ArrowFlowMatching(MappedCandidates, BaseMechModel):
         b, n, _ = source.shape
         state = source.clone()
         positions = torch.arange(moves.shape[1], device=source.device)
-        scatter_moves(state, moves[..., 0], moves[..., 1], moves[..., 2], positions[None, :] < taken[:, None])
+        scatter_moves(state, moves[..., 0], moves[..., 1], moves[..., 2], positions[None, :] < taken[:, None],
+                      self.alphabet)
 
-        log_probs = self._score(batch["atom_ids"], batch["lengths"], state, source, taken.float())
+        log_probs = self._score(batch["atom_ids"], batch["lengths"], _real(batch["lengths"], n), state, source,
+                                taken.float())
         rows = torch.arange(b, device=source.device)
         chosen = moves[rows, taken.clamp(max=moves.shape[1] - 1)]
         move_index = (chosen[:, 0] * n + chosen[:, 1]) * n + chosen[:, 2]
@@ -1029,8 +1158,8 @@ class ArrowFlowMatching(MappedCandidates, BaseMechModel):
         return log_probs[rows, torch.where(taken < counts, move_index, stop_index)]
 
     @torch.no_grad()
-    def reference_log_prob(self, batch: dict) -> torch.Tensor:
-        """Exact log-probability of each step's reference trajectory, stop included.
+    def reference_log_probs(self, batch: dict) -> torch.Tensor:
+        """Log-probability of every decision along each step's reference trajectory.
 
         Parameters
         ----------
@@ -1040,17 +1169,28 @@ class ArrowFlowMatching(MappedCandidates, BaseMechModel):
         Returns
         -------
         torch.Tensor
-            ``(B,)`` summed log-probabilities of every decision along the path.
+            ``(B, M + 1)`` log-probabilities of the moves and then the stop, for
+            the longest path ``M`` of the batch, zero past a step's stop.
         """
         counts = batch["move_count"]
-        return sum(
+        return torch.stack([
             torch.where(k <= counts, self.next_log_prob(batch, counts.clamp(max=k)).float(), 0.0)
             for k in range(int(counts.max()) + 1)
-        )
+        ], dim=1)
 
     @torch.no_grad()
-    def _rollout(self, atom_ids, lengths, source, width):
+    def reference_log_prob(self, batch: dict) -> torch.Tensor:
+        """``(B,)`` exact log-probability of each step's reference trajectory, stop included."""
+        return self.reference_log_probs(batch).sum(1)
+
+    @torch.no_grad()
+    def _rollout(self, atom_ids, lengths, source, width, first, forced, frozen):
         """Roll out ``width`` move sequences per row and return their endpoints.
+
+        A row whose ``forced`` flag is set starts every one of its trajectories with
+        the move ``first``, so that a chemist can fix one arrow and the model
+        completes the mechanism from it.  No move touches an atom that ``frozen``
+        marks, so that a chemist can rule out part of a molecule.
 
         Every hypothesis carries its own running matrix.  At each position the
         state is re-encoded and the hypothesis either stops -- which the mask
@@ -1074,9 +1214,13 @@ class ArrowFlowMatching(MappedCandidates, BaseMechModel):
         atom_ids = atom_ids.repeat_interleave(width, dim=0)
         lengths = lengths.repeat_interleave(width, dim=0)
         source = source.repeat_interleave(width, dim=0)
+        first = first.repeat_interleave(width, dim=0)
+        forced = forced.repeat_interleave(width, dim=0)
+        movable = _real(lengths, source.shape[-1]) & ~frozen.repeat_interleave(width, dim=0)
         atom_emb = self.encoder.embed_atoms(atom_ids)
 
         state = source.clone()
+        scatter_moves(state, first[:, 0], first[:, 1], first[:, 2], forced, self.alphabet)
         settled = source.clone()
         # Beam search grows one root into `width` continuations, so its duplicate
         # roots start unreachable and fill up as the first position is expanded;
@@ -1085,12 +1229,18 @@ class ArrowFlowMatching(MappedCandidates, BaseMechModel):
         score[::width] = 0.0
         done = torch.zeros(rows, dtype=torch.bool, device=source.device)
         real = torch.isfinite(score)
-        step = torch.zeros(rows, device=source.device)
+        step = forced.float()
         n = source.shape[-1]
 
         for _ in range(self.max_moves):
-            log_probs = self._score(atom_ids, lengths, state, source, step, atom_emb=atom_emb)
-            settled = torch.where((log_probs[:, -1] > -math.inf)[:, None, None], state, settled)
+            # Only the hypotheses still running are scored.  A finished one takes
+            # no move under either decoder, so its head is left at a certain stop.
+            active = ~done
+            log_probs = torch.full((rows, NUM_MOVES * n * n + 1), -math.inf, device=source.device)
+            log_probs[:, -1] = 0.0
+            log_probs[active] = self._score(atom_ids[active], lengths[active], movable[active], state[active],
+                                            source[active], step[active], atom_emb=atom_emb[active])
+            settled = torch.where((active & (log_probs[:, -1] > -math.inf))[:, None, None], state, settled)
             choice, score, parent = advance(log_probs, score, done, width)
             state, settled, done, step = (t[parent] for t in (state, settled, done, step))
             # A slot whose running score is not finite holds no trajectory at all:
@@ -1100,7 +1250,7 @@ class ArrowFlowMatching(MappedCandidates, BaseMechModel):
             real = torch.isfinite(score)
             kind, rest = choice // (n * n), choice % (n * n)
             live = real & ~(done | (choice == NUM_MOVES * n * n))
-            scatter_moves(state, kind, rest // n, rest % n, live)
+            scatter_moves(state, kind, rest // n, rest % n, live, self.alphabet)
             step = step + live.float()
             done = ~live
             if bool(done.all()):
@@ -1120,7 +1270,10 @@ class ArrowFlowMatching(MappedCandidates, BaseMechModel):
         Parameters
         ----------
         batch : dict
-            Collated on-device batch.
+            Collated on-device batch.  An optional ``forced`` flag per step makes
+            every trajectory of that step start with the first of its ``moves``,
+            and an optional ``(B, N)`` ``frozen`` mask rules out every move that
+            touches a marked atom.
         num_samples : int
             Beams to search, or trajectories to draw.
 
@@ -1132,6 +1285,9 @@ class ArrowFlowMatching(MappedCandidates, BaseMechModel):
         source = self._source(batch)
         lengths = batch["lengths"]
         b, n, _ = source.shape
+        first = batch["moves"][:, 0].to(source.device)
+        forced = batch.get("forced", torch.zeros(b, dtype=torch.bool)).to(source.device)
+        frozen = batch.get("frozen", torch.zeros(b, n, dtype=torch.bool)).to(source.device)
         # The roll-out holds `chunk * num_samples` states and their O(N^2) attention
         # at once, so molecules are processed in groups small enough to bound it.
         chunk = max(1, _SAMPLE_BUDGET // (num_samples * n * n))
@@ -1140,7 +1296,8 @@ class ArrowFlowMatching(MappedCandidates, BaseMechModel):
         for start in range(0, b, chunk):
             stop = min(start + chunk, b)
             state, score, moves = self._rollout(
-                batch["atom_ids"][start:stop], lengths[start:stop], source[start:stop], num_samples
+                batch["atom_ids"][start:stop], lengths[start:stop], source[start:stop], num_samples,
+                first[start:stop], forced[start:stop], frozen[start:stop],
             )
             grid = state.cpu().numpy()
             values = score.float().cpu().numpy()

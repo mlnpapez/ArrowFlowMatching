@@ -37,12 +37,14 @@ import sys
 import numpy as np
 
 from scripts.experiment_g8 import (
-    AFM_CONFIG, LONG_ANY, MASKS_FLAG, MODELS, PAIR, PARTS, REPREDICT_FLAG, SEEDS, SHOTS, SUFFIX, available,
-    averaged, done, predict, predict_job, recipe, seeded, submit_predictions, write_table,
+    AFM_CONFIG, LONG_ANY, MASKS_FLAG, MODELS, PAIR, PARTS, REPREDICT_FLAG, ROWS, SEEDS, SHOTS, SUFFIX, TABLE_SEEDS,
+    TABLE_SHOT, available, averaged, done, keyed, predict, predict_job, recipe, revised, seeded, selection,
+    submit_predictions, write_table,
 )
 from scripts.utils import (
-    ANALYSIS_CPU, ANALYSIS_MEM, DISPLAY_NAMES, GPU, MEM, PAPER_FIGS, PLACES_NOTE, PLOT, REPORT_ONLY_FLAG, ROOT, RUN_FLAG, SIZES,
-    color, load_results, mark, output_dir, ranked_cells, save_body, save_figure, save_results, submit,
+    ANALYSIS_CPU, ANALYSIS_MEM, DISPLAY_NAMES, FILTER, FILTERED_MODELS, GPU, MEM, PAPER_FIGS, PLACES_NOTE, PLOT,
+    REPORT_ONLY_FLAG, ROOT, RUN_FLAG, color, family, legend_name, line, load_results, mark, model_overrides, output_dir,
+    ranked_cells, row_label, run_name, save_body, save_figure, save_results, submit,
 )
 
 NAME = "experiment_g4"
@@ -79,25 +81,26 @@ def train_command(model: str, percent: int, seed: int) -> str:
     The controlled pair runs the recipe of Arrow Flow Matching on one GPU, the
     gradient accumulated to its effective batch.
     """
-    single = f"++model.devices=1 accumulate_grad_batches={AFM_CONFIG.devices}" * (model in PAIR)
-    return (f"python train.py model={model} model_name={run(model + '_nano', percent, seed)} "
-            f"{' '.join(SIZES[model]['nano'])} seed={seed} {' '.join(recipe(model, PERCENT[percent]))} {single} "
+    single = f"++model.devices=1 accumulate_grad_batches={AFM_CONFIG.devices}" * (family(model) in PAIR)
+    return (f"python train.py {model_overrides(model)} model_name={run_name(run(model, percent, seed))} "
+            f"seed={seed} {' '.join(recipe(model, PERCENT[percent]))} {single} "
             f"+data.split={mask_path(percent).relative_to(ROOT)}")
 
 
-def submit_missing() -> None:
-    """Submit every training and prediction whose output is not on disk, for every model and seed, and the report."""
+def submit_missing(models: list[str], seeds: list[int]) -> None:
+    """Submit every training and prediction whose output is not on disk, for the given models and seeds, and the report."""
     made = "" if mask_path(max(PERCENT)).exists() else submit(
         f"{NAME}_masks", ANALYSIS_CPU, ANALYSIS_MEM, f"python -m scripts.{NAME} {MASKS_FLAG}\n")
     jobs = []
-    for model in MODELS:
-        for seed in SEEDS:
+    for model in models:
+        for seed in seeds:
             for percent in PERCENT:
                 key = run(model, percent, seed)
-                trained = "" if done(run(model + "_nano", percent, seed)) else submit(
+                trained = "" if done(run_name(key)) else submit(
                     f"{NAME}_{key}_train", LONG_ANY, MEM, train_command(model, percent, seed) + "\n", gres=GPU,
                     after=made)
-                jobs += [predict_job(NAME, key, trained) for _ in range(not (output_dir(NAME) / f"{key}.pkl").exists())]
+                jobs += [predict_job(NAME, name, trained) for name in (key, key + FILTER)[:1 + (model in FILTERED_MODELS)]
+                         if not (output_dir(NAME) / f"{name}.pkl").exists()]
     report = submit(f"{NAME}_report", PLOT, ANALYSIS_MEM, f"python -m scripts.{NAME} {REPORT_ONLY_FLAG}\n",
                     after=":".join(jobs), kind="afterany")
     print(f"Submitted {len(jobs)} predictions with their trainings, and the report ({report})")
@@ -109,25 +112,25 @@ CONDITIONS = (("all data", "o"), ("10\\% of the data", "square"), ("1\\% of the 
 
 
 def stats(split: dict) -> dict:
-    """Every quantity of :func:`scripts.experiment_g8.summary`, averaged over the seeds, per model and condition.
+    """Every quantity of :func:`scripts.experiment_g8.summary` at the seeds of the tables, per row and condition.
 
     The conditions are ``full`` (the full-data checkpoint), the shares of
     :data:`PERCENT`, ``unseen`` (retrained on the move-signature split) and
     ``k`` for each few-shot budget.  A condition with no run on disk is left out.
     """
     names = lambda m: {
-        "full": ([m], EXPERIMENT_G8), **{p: ([run(m, p, seed) for seed in SEEDS], NAME) for p in PERCENT},
-        "unseen": ([seeded(m + SUFFIX, seed) for seed in SEEDS], EXPERIMENT_G8),
-        **{f"k{k}": ([f"{seeded(m + SUFFIX, seed)}_k{k}" for seed in SEEDS], EXPERIMENT_G8) for k in SHOTS},
+        "full": ([m], EXPERIMENT_G8), **{p: ([keyed(m, f"_g4_{p}", seed) for seed in TABLE_SEEDS], NAME) for p in PERCENT},
+        "unseen": ([keyed(m, SUFFIX, seed) for seed in TABLE_SEEDS], EXPERIMENT_G8),
+        **{f"k{k}": ([keyed(m, SUFFIX, seed, f"_k{k}") for seed in TABLE_SEEDS], EXPERIMENT_G8) for k in SHOTS},
     }
-    return {m: {c: averaged(split, n, e) for c, (n, e) in names(m).items() if available(n, e)} for m in MODELS}
+    return {m: {c: averaged(split, n, e) for c, (n, e) in names(m).items() if available(n, e)} for m in ROWS}
 
 
 def appendix(table: dict) -> None:
     """Top-1, validity and conservation of every model against the share of training data."""
     shares = (*PERCENT, 100)
     key = lambda p: "full" if p == 100 else p
-    ready = {m: [p for p in shares if key(p) in table[m]] for m in MODELS}
+    ready = {m: [p for p in shares if key(p) in table[m]] for m in ROWS}
     lines = "".join(
         rf"\addplot[color={color(m)}, mark={mark(m)}, thick{', densely dashed' if q == 'held-out' else ''}] "
         rf"coordinates {{" + " ".join(f"({p},{table[m][key(p)][f'top1/{q}']:.4f})" for p in ready[m])
@@ -149,7 +152,7 @@ def appendix(table: dict) -> None:
         r"steps with rarer signatures."
     )
     save_figure(output_dir(NAME) / "data_efficiency", body, caption, "10cm")
-    keys = [(m, p) for p in shares for m in MODELS if p in ready[m]]
+    keys = [(m, p) for p in shares for m in ROWS if p in ready[m]]
     point = lambda v: (v, v, v)
     cells = [[point(table[m][key(p)][q]) for q in ("top1/seen", "top1/held-out", "unique/held-out", "valid/seen",
                                                     "electron/seen", "atom/seen", "proton/seen")] for m, p in keys]
@@ -158,8 +161,7 @@ def appendix(table: dict) -> None:
         r"\begin{tabular}{@{}lrccccccc@{}}\toprule & & \multicolumn{3}{c}{top-1} & \multicolumn{4}{c}{seen part} \\ "
         r"\cmidrule(lr){3-5}\cmidrule(l){6-9} model & data (\%) & seen & held-out & one product & valid. & elec. & "
         r"atom & prot. \\ \midrule "
-        + " ".join(f"{DISPLAY_NAMES[m]} & {p} & " + " & ".join(r) + r" \\"
-                   for (m, p), r in zip(keys, rows)) + r" \bottomrule\end{tabular}"
+        + " ".join(revised(m, [row_label(m), str(p), *r]) for (m, p), r in zip(keys, rows)) + r" \bottomrule\end{tabular}"
     )
     caption = (
         r"Top-1, validity and conservation against the share of the training split, averaged over the training "
@@ -181,18 +183,18 @@ def paper_table(table: dict) -> None:
     A model without runs of a shift gets dashes.
     """
     columns = (("unseen", "held-out", ("top1", "valid", "electron", "score")),
-               ("k10", "held-out", ("top1", "valid", "electron", "score")),
+               (f"k{TABLE_SHOT}", "held-out", ("top1", "valid", "electron", "score")),
                (1, "seen", ("top1", "valid", "electron", "score")))
     cells = [[(lambda v: (v, v, v))(table[m][c][f"{q}/{p}"]) if c in table[m] else "--"
-              for c, p, qs in columns for q in qs] for m in MODELS]
-    rows = ranked_cells(cells, [True] * len(MODELS), show=lambda v: f"{v[0]:.3f}")
-    names = [rf"\textbf{{{DISPLAY_NAMES[m]}}}" if m == "afm" else DISPLAY_NAMES[m] for m in MODELS]
+              for c, p, qs in columns for q in qs] for m in ROWS]
+    rows = ranked_cells(cells, [True] * len(ROWS), show=lambda v: f"{v[0]:.3f}")
+    names = [rf"\textbf{{{DISPLAY_NAMES[m]}}}" if m == "afm" else row_label(m) for m in ROWS]
     body = (
         r"\begin{tabular}{@{}l" + "r" * sum(len(qs) for _, _, qs in columns) + r"@{}}" "\n\\toprule\n"
         r"& \multicolumn{4}{c}{unseen combination} & \multicolumn{4}{c}{ten examples} & \multicolumn{4}{c}{1\% of the data} \\"
         "\n" r"\cmidrule(lr){2-5}\cmidrule(lr){6-9}\cmidrule(l){10-13}" "\n"
         r"model & top-1 & valid. & elec. & score & top-1 & valid. & elec. & score & top-1 & valid. & elec. & score \\" "\n\\midrule\n"
-        + "\n".join(f"{n} & " + " & ".join(r) + r" \\" for n, r in zip(names, rows)) + "\n\\bottomrule\n\\end{tabular}\n"
+        + "\n".join(revised(m, [n, *r]) for m, n, r in zip(ROWS, names, rows)) + "\n\\bottomrule\n\\end{tabular}\n"
     )
     write_table("shift_table", body)
 
@@ -203,31 +205,33 @@ def paper_figure(table: dict) -> None:
     (a) The trade-off between top-1 and electron conservation under every shift:
     one point per model and condition.  (b) Top-1 on the held-out part against
     the examples per held-out signature.  (c) The three-pillar score on the seen
-    part against the share of training data.
+    part against the share of training data.  Every row of :data:`ROWS` is drawn in
+    the colour of its model, a filtered model dashed and open, random orders dotted.
     """
     conditions = ("full", 10, 1, "unseen")
     part = lambda c: "held-out" if c == "unseen" else "seen"
     points = "".join(
-        rf"\addplot[only marks, color={color(m)}, mark={shape}, mark size=1.8pt, thick, forget plot] coordinates "
+        rf"\addplot[only marks, color={color(family(m))}, mark={shape}, mark size=1.8pt, thick, forget plot"
+        rf"{', mark options={fill=white}' * (m != family(m))}] coordinates "
         rf"{{({table[m][c][f'top1/{part(c)}']:.4f},{table[m][c][f'electron/{part(c)}']:.4f})}};"
-        for m in MODELS for c, (_, shape) in zip(conditions, CONDITIONS) if c in table[m]
+        for m in ROWS for c, (_, shape) in zip(conditions, CONDITIONS) if c in table[m]
     )
-    key = "".join(rf"\addlegendimage{{color={color(m)}, mark={mark(m)}, thick}}\addlegendentry{{{DISPLAY_NAMES[m]}}}"
-                  for m in MODELS) + "".join(
+    key = "".join(rf"\addlegendimage{{{line(m)}, thick}}\addlegendentry{{{legend_name(m)}}}"
+                  for m in ROWS) + "".join(
         rf"\addlegendimage{{only marks, mark={shape}, ink, thick}}\addlegendentry{{{label}}}" for label, shape in CONDITIONS)
     budget = (0, *SHOTS)
     shot = lambda k: "unseen" if k == 0 else f"k{k}"
     shots = "".join(
-        rf"\addplot[color={color(m)}, mark={mark(m)}, thick] coordinates {{"
+        rf"\addplot[{line(m)}, thick] coordinates {{"
         + " ".join(f"({budget.index(k)},{table[m][shot(k)]['top1/held-out']:.4f})" for k in budget if shot(k) in table[m])
-        + "};" for m in MODELS
+        + "};" for m in ROWS
     )
     shares = (*PERCENT, 100)
     share = lambda p: "full" if p == 100 else p
     scores = "".join(
-        rf"\addplot[color={color(m)}, mark={mark(m)}, thick] coordinates {{"
+        rf"\addplot[{line(m)}, thick] coordinates {{"
         + " ".join(f"({p},{table[m][share(p)]['score/seen']:.4f})" for p in shares if share(p) in table[m]) + "};"
-        for m in MODELS
+        for m in ROWS
     )
     body = (
         r"\begin{tikzpicture}\begin{groupplot}[group style={group name=shift, group size=3 by 1, horizontal sep=26pt}, "
@@ -268,7 +272,7 @@ def main() -> None:
         submit_predictions(NAME, [run(m, p, seed) for m in MODELS for p in PERCENT for seed in SEEDS
                                   if (output_dir(NAME) / f"{run(m, p, seed)}.pkl").exists()])
     else:
-        submit_missing()
+        submit_missing(*selection(args))
 
 
 if __name__ == "__main__":

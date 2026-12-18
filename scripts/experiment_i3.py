@@ -20,8 +20,8 @@ for the paper).
 import numpy as np
 
 from scripts.utils import (
-    ANALYSIS_CPU, PAPER_FIGS, ROOT, Scene, bootstrap, changed_atoms, chemist_form, color, experiment, load_dump, load_truth,
-    pmap, prefix_states, random_part, save_body, save_drawing, save_figure, step_matrices, trajectory_tikz,
+    AFM, ANALYSIS_CPU, PAPER_FIGS, VARIANT, Scene, bootstrap, changed_atoms, chemist_form, color, experiment, load_dump, load_truth,
+    pmap, prefix_states, random_part, output_dir, save_body, save_drawing, save_figure, step_matrices, trajectory_tikz,
 )
 
 NAME = "experiment_i3"
@@ -38,7 +38,7 @@ def centre_size(pair: tuple[str, str]) -> tuple[int, int]:
 def compute() -> dict:
     """Entropy and its share on the reaction centre along the chains behind both models' top-1 candidates."""
     truth = load_truth()
-    afm = load_dump("afm")
+    afm = load_dump(AFM)
     discrete = load_dump("flower_discrete")
     keep = [i for i, s in enumerate(truth["steps"]) if random_part(s)]
     rows = []
@@ -136,7 +136,7 @@ def report(results: dict) -> None:
         r"centre, the atoms whose row the recorded step changes. The dashed line is the share of atom pairs that "
         r"touch the centre, the value of uncertainty spread evenly."
     )
-    save_figure(ROOT / "outputs" / NAME / "move_entropy", body, caption, "17cm")
+    save_figure(output_dir(NAME + VARIANT) / "move_entropy", body, caption, "17cm")
     save_body(PAPER_FIGS / "move_entropy", body)
 
     example = results["example"]
@@ -165,7 +165,7 @@ def report(results: dict) -> None:
         r"follow it are nearly certain. Atoms and bonds that change are drawn in orange, a bond that breaks "
         r"is dotted, and grey stubs are bonds to atoms not drawn."
     )
-    save_drawing(ROOT / "outputs" / NAME / "uncertain_arrow",
+    save_drawing(output_dir(NAME + VARIANT) / "uncertain_arrow",
                  r"\begin{tikzpicture}[font=\small]" + drawing + overlay + r"\end{tikzpicture}", caption)
 
 
