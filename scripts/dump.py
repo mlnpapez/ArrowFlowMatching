@@ -1,9 +1,12 @@
-"""The shared prediction dump that the interpretability experiments read.
+"""Shared input: the prediction dump every analysis experiment reads.
+
+It writes no figure or table of the paper.  Experiments 3, 7, 8, 10 and 14 read
+its predictions, and ``experiment_4`` adds the dump of every fine-tuned run.
 
 Every model of the table predicts the analysis subset of the test split
 (:func:`scripts.utils.analysis_subset`): a seeded random sample of test steps,
 plus every step FlowER took from PMechDB and RMechDB.  Each model decodes under
-the protocol of the paper's headline table, ten candidates sampled from the
+the protocol of Table 2 of the paper, ten candidates sampled from the
 model and ranked by how often each product arrived, so that the analyses read
 exactly the predictions the table scores.  Per step the dump keeps the ranked
 canonical products, the same products with the reactant's atom map where the
@@ -28,11 +31,11 @@ protocol, and counts why the training bridge cannot write the steps it cannot.
 
 Run from the repository root::
 
-    python -m scripts.experiment_dump                  # one GPU job per model, then the report
-    python -m scripts.experiment_dump --after 123      # the same, once job 123 has succeeded
-    python -m scripts.experiment_dump --run afm        # one model, inside a job
-    python -m scripts.experiment_dump afm_finetuned_polar  # a fine-tuned run, then the report
-    python -m scripts.experiment_dump --report-only    # the checks
+    python -m scripts.dump                  # one GPU job per model, then the report
+    python -m scripts.dump --after 123      # the same, once job 123 has succeeded
+    python -m scripts.dump --run afm        # one model, inside a job
+    python -m scripts.dump afm_finetuned_polar  # a fine-tuned run, then the report
+    python -m scripts.dump --report-only    # the checks
 """
 import json
 import sys
@@ -55,7 +58,7 @@ from scripts.utils import (
     pmap, random_part, result_record, save_results, submit, top_chain, why_inexpressible,
 )
 
-NAME = "experiment_dump"
+NAME = "dump"
 
 
 def afm_candidates(batch: dict, traces: list[list[dict]]) -> list[list[tuple[str, Score]]]:
@@ -119,7 +122,7 @@ def dump(name: str) -> list[dict]:
     # A filtered FlowER model keeps the chains its filter passes, whose states the analyses of the chains do not read.
     chained = not name.endswith(FILTER)
     steps = analysis_subset()
-    chemist = load_results("experiment_chemist_arrows")["test"]
+    chemist = load_results("chemist_arrows")["test"]
     size = cfg.model.get("eval_batch_size", cfg.eval_batch_size)
     records: list[dict] = [{} for _ in steps]
     with autocast():

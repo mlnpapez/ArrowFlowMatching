@@ -1,4 +1,10 @@
-"""I2. Counterfactual arrows: edit the first arrow and let the model finish.
+"""Counterfactual arrows: edit the first arrow and let the model finish.
+
+Paper outputs
+-------------
+* Figure 29, where a mechanism ends when its first decision is forced to the second or third choice, as
+  ``paper/figs/counterfactual_outcomes.tex``.
+* Figure 30, one original and one edited mechanism drawn, as ``paper/figs/counterfactual_examples.tikz``.
 
 A chemist reading a mechanism may ask what happens if the first arrow is drawn
 differently.  Arrow Flow Matching can answer, because its trajectory is a
@@ -9,7 +15,7 @@ product is compared with the greedy product of the unedited model, with the
 recorded product, with the other products the data record for the same reactant,
 and with the reactant.  No entrywise model offers this: it has no arrow to edit.
 
-Outputs in ``outputs/experiment_i2``: ``counterfactual_outcomes`` (what the edited
+Outputs in ``outputs/experiment_7``: ``counterfactual_outcomes`` (what the edited
 trajectories reach) and ``counterfactual_examples`` (one original and one edited
 trajectory, drawn, with its TikZ source for the paper).
 """
@@ -19,14 +25,14 @@ import numpy as np
 import torch
 
 from chem import canonical_match_smiles
-from scripts.experiment_dump import afm_candidates
+from scripts.dump import afm_candidates
 from scripts.utils import (
     AFM, ANALYSIS_GPU, GPU, PAPER_FIGS, SOURCE_TAGS, VARIANT, STACKED_LABELS, Scene, afm_trace, autocast, batches, bootstrap,
     electro_candidates, experiment, load_model, load_truth, prefix_states, save_body, save_drawing, save_figure,
     output_dir, stacked, stacked_rows, step_matrices, trajectory_tikz,
 )
 
-NAME = "experiment_i2"
+NAME = "experiment_7"
 #: Steps edited.
 STEPS = 5000
 #: Ranks of the forced first move, 0 being the unedited greedy trajectory.

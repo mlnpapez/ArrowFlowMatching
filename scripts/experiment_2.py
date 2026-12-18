@@ -1,5 +1,12 @@
 #!/usr/bin/env python3
-"""The model-size sweep: every model at five parameter budgets, 100 epochs.
+"""The width sweep: every model at five parameter budgets, 100 epochs.
+
+Paper outputs
+-------------
+* Figure 18, the comparison at the smallest width, and Figures 20 to 23 under the other four regimes, laid
+  out from ``model_comparison_nano`` by ``paper/figs/build_figs.sh``.
+* Figure 19 and Figures 24--27, the sweep under each regime, laid out from ``params_vs_metrics_<regime>`` by
+  the same script.
 
 Each model is trained at sizes nano < micro < mini < small < base (base is the
 canonical ~20M config), then evaluated on the full test split.  Runs are named
@@ -9,18 +16,18 @@ defined in :mod:`scripts.utils`.  A model in ``MULTI_GPU`` (Arrow Flow Matching)
 instead trains data-parallel on the four GPUs of one fast-queue node, for the
 epochs its config sets, and is evaluated in separate jobs once it has trained.
 
-The figures of the sweep are drawn into ``outputs/experiment_sizes``: the
+The figures of the sweep are drawn into ``outputs/experiment_2``: the
 parameters-against-metrics figure under each regime a run is evaluated in, and
 the model comparison at each rung of the ladder.
 
 Run from the repository root::
 
-    python -m scripts.experiment_sizes                  # train and evaluate everything
-    python -m scripts.experiment_sizes afm:mini         # one model at one width
-    python -m scripts.experiment_sizes afm --eval-only  # rescore existing checkpoints
-    python -m scripts.experiment_sizes afm:nano --eval-only --after 123   # once job 123 has ended
-    python -m scripts.experiment_sizes --report-only    # redraw every figure
-    python -m scripts.experiment_sizes --param-scan     # parameter count of every rung
+    python -m scripts.experiment_2                  # train and evaluate everything
+    python -m scripts.experiment_2 afm:mini         # one model at one width
+    python -m scripts.experiment_2 afm --eval-only  # rescore existing checkpoints
+    python -m scripts.experiment_2 afm:nano --eval-only --after 123   # once job 123 has ended
+    python -m scripts.experiment_2 --report-only    # redraw every figure
+    python -m scripts.experiment_2 --param-scan     # parameter count of every rung
 """
 import json
 import sys
@@ -44,7 +51,7 @@ from scripts.utils import (
 PARAM_SCAN_FLAG = "--param-scan"
 RUNS_DIR = Path("outputs/runs")
 #: Where the figures of this experiment go.
-NAME = "experiment_sizes"
+NAME = "experiment_2"
 #: The regimes the scaling figure is drawn under: the protocols a run is scored
 #: in, plus the branch-aware reading of the beam one, which shares its metrics
 #: file and differs only in the key suffix it reads.
@@ -242,7 +249,7 @@ SCALING_CEILINGS = {
 
 #: Everything a run must carry to be plottable.  Runs evaluated before a metric
 #: was added to utils.compute_metrics lack the newer keys, so they are skipped
-#: until ``experiment_sizes.py <model> --eval-only`` rewrites their metrics file.
+#: until ``experiment_2.py <model> --eval-only`` rewrites their metrics file.
 def _required(suffix: str) -> list[str]:
     """The metrics keys a run must carry under the ground-truth ``suffix``."""
     return [

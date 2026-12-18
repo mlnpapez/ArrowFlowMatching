@@ -1,5 +1,12 @@
 #!/usr/bin/env python3
-"""The repeated-measurement study behind the headline table, and the table itself.
+"""The comparison of the nine models at the smallest width, over repeated runs.
+
+Paper outputs
+-------------
+* Table 2, the nine models at the smallest width; its accuracy, validity, conservation and score columns are
+  the means written here, and its two cost columns come from ``experiment_9``.
+* Table 33, the same table with the sample standard deviation of every entry, which this script subscripts
+  to each mean.
 
 Every model of the table is trained :data:`TRAIN_SEEDS` times at the ``nano``
 width, each of the resulting checkpoints is evaluated :data:`EVAL_SEEDS` times,
@@ -14,20 +21,20 @@ waits on it, every evaluation job waits on its own training job, and a final
 job waits on all of them and draws the table.  A run that has not finished simply
 is not there, so the table can be drawn at any point and says, per model, how
 many repetitions it rests on.  The columns, the row order and the colouring of
-the three best entries per column follow the paper's table exactly.
+the three best entries per column follow Table 2 of the paper exactly.
 
 Everything the study writes lives under :data:`OUTPUTS`, so it neither reads nor
 overwrites anything belonging to the size sweep in ``outputs/runs``.
 
 Run from the repository root::
 
-    python -m scripts.experiment_table                  # the whole study
-    python -m scripts.experiment_table afm electro      # only these models
-    python -m scripts.experiment_table afm:3            # one training seed
-    python -m scripts.experiment_table :3               # that seed for every model
-    python -m scripts.experiment_table afm:3 --eval-only
-    python -m scripts.experiment_table --report-only    # redraw the table
-    python -m scripts.experiment_table --prep           # build the featurisation caches
+    python -m scripts.experiment_1                  # the whole study
+    python -m scripts.experiment_1 afm electro      # only these models
+    python -m scripts.experiment_1 afm:3            # one training seed
+    python -m scripts.experiment_1 :3               # that seed for every model
+    python -m scripts.experiment_1 afm:3 --eval-only
+    python -m scripts.experiment_1 --report-only    # redraw the table
+    python -m scripts.experiment_1 --prep           # build the featurisation caches
 
 A resubmitted training seed resumes from its ``last.ckpt``; ``--eval-only`` scores
 an existing checkpoint again without touching it.
@@ -45,7 +52,7 @@ from scripts.utils import (
     REPORT_ONLY_FLAG, TABLE_MODELS, TABLE_RULE, colored, compile_pdf, document,
     model_overrides, places, prep_caches, row_label, submit,
 )
-from scripts.experiment_sizes import train_queue
+from scripts.experiment_2 import train_queue
 
 #: Flag that builds the featurisation caches, the first job of the study.
 PREP_FLAG = "--prep"
@@ -69,7 +76,7 @@ DECODE, RANKING = "sample", "frequency"
 ROWS = tuple(row for m in TABLE_MODELS for row in (m, f"{m}{FILTER}")[:1 + (m in FILTERED_MODELS)])
 
 #: Everything this study writes, kept apart from the size sweep's ``outputs/runs``.
-OUTPUTS = "outputs/experiment_table"
+OUTPUTS = "outputs/experiment_1"
 
 #: Host memory of the cache-prep job, which holds a whole split's records.  The
 #: featurisation caches are shared by every run, so they are built once, up
@@ -266,7 +273,7 @@ def submit_study(args: list[str]) -> None:
     # An empty job id stands for "nothing to wait on", which is what lets an
     # evaluation-only submission reuse the chain below unchanged.
     prep = "" if eval_only else submit(
-        "table_prep", PREP, PREP_MEM, f"python -m scripts.experiment_table {PREP_FLAG}\n",
+        "table_prep", PREP, PREP_MEM, f"python -m scripts.experiment_1 {PREP_FLAG}\n",
     )
     print(f"Cache prep: job {prep or '-'}")
 
@@ -308,7 +315,7 @@ def submit_study(args: list[str]) -> None:
     # repetitions each of its entries rests on, rather than being cancelled
     # outright because one run of one model failed.
     plot = submit(
-        "table_plot", PLOT, PLOT_MEM, f"python -m scripts.experiment_table {REPORT_ONLY_FLAG}\n",
+        "table_plot", PLOT, PLOT_MEM, f"python -m scripts.experiment_1 {REPORT_ONLY_FLAG}\n",
         after=":".join(eval_ids), kind="afterany", cpus=FEW_CPUS,
     )
     print(f"Submitted table plot as job {plot} after {len(eval_ids)} evaluation jobs")

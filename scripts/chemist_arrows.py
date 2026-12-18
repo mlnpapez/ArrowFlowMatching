@@ -1,4 +1,7 @@
-"""The chemist-arrow set: FlowER steps paired with the arrows a curator drew.
+"""Shared input: the chemist-arrow set, FlowER steps paired with the arrows a curator drew.
+
+It writes no figure or table of the paper.  The kept steps are the test set of Tables 3 and 17 and of
+Figure 17, all of which ``experiment_3`` writes, and the curated columns of Table 18.
 
 FlowER stores every step as a reactant and a product only.  The steps it took
 from PMechDB (tag ``PM``) and RMechDB (tags ``RS`` and ``RC``) were drawn with
@@ -21,8 +24,8 @@ The kept steps are the chemist-arrow set that I1 and I4 read.
 
 Run from the repository root::
 
-    python -m scripts.experiment_chemist_arrows                # submit
-    python -m scripts.experiment_chemist_arrows --report-only  # redraw the table
+    python -m scripts.chemist_arrows                # submit
+    python -m scripts.chemist_arrows --report-only  # redraw the table
 """
 import os
 from collections import Counter, defaultdict
@@ -35,7 +38,7 @@ from scripts.utils import (
     save_figure, step_matrices,
 )
 
-NAME = "experiment_chemist_arrows"
+NAME = "chemist_arrows"
 PMECHDB = ROOT / "data" / "pmechdb_elem"
 RMECHDB = ROOT / "data" / "rmechdb_data" / "all.csv"
 #: The database each FlowER tag is matched against.

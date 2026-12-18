@@ -1,6 +1,13 @@
 """Fine-tuning the four arrow-reading models on curated training steps.
 
-The chemist-arrow experiment (I1) compares the models' own arrows with the
+Paper outputs
+-------------
+* Table 18, top-1 step accuracy before and after fine-tuning, on the random and on the curated test steps.
+
+The fine-tuned checkpoints are also the ``yes`` columns of Table 3, which
+``experiment_3`` reads.
+
+The chemist-arrow experiment (``experiment_3``) compares the models' own arrows with the
 arrows PMechDB and RMechDB curators drew.  The curated steps are under 1% of the
 training split, so a model sees them rarely.  Fine-tuning shows how much of the
 gap to the curators is this rarity.  Each model whose own process gives arrows
@@ -13,7 +20,7 @@ from :data:`RATES`, since the four models were trained at different rates.  A
 seeded tenth of the curated steps, in whole mechanisms, is held out, and the
 checkpoint and the rate with the best top-1 accuracy on all of it are kept, so
 no test step is used.  The fine-tuned runs are dumped like the others
-(``experiment_dump``) and enter the chemist-arrow experiments beside the runs
+(``dump``) and enter the chemist-arrow experiments beside the runs
 they started from.
 
 The report lists the top-1 accuracy of each run on the random part of the
@@ -22,13 +29,13 @@ it gains), and draws the trade-off between the two.
 
 Run from the repository root::
 
-    python -m scripts.experiment_finetune                          # fine-tune, dump and report every run
-    python -m scripts.experiment_finetune polar_replay --after 1   # some runs, once job 1 has ended
-    python -m scripts.experiment_finetune curated_replay s1 s2      # those runs with seeds 1 and 2
-    python -m scripts.experiment_finetune --select afm_finetuned_polar  # keep the best rate of one run
-    python -m scripts.experiment_finetune --report-only            # the table and the figure
+    python -m scripts.experiment_4                          # fine-tune, dump and report every run
+    python -m scripts.experiment_4 polar_replay --after 1   # some runs, once job 1 has ended
+    python -m scripts.experiment_4 curated_replay s1 s2      # those runs with seeds 1 and 2
+    python -m scripts.experiment_4 --select afm_finetuned_polar  # keep the best rate of one run
+    python -m scripts.experiment_4 --report-only            # the table
 
-Outputs in ``outputs/experiment_finetune``: ``finetune_accuracy`` and ``finetune_tradeoff``.
+Outputs in ``outputs/experiment_4``: ``finetune_accuracy``.
 """
 import re
 import sys
@@ -37,13 +44,13 @@ import numpy as np
 import torch
 
 from scripts.utils import (
-    AFTER_FLAG, ANALYSIS_CPU, ANALYSIS_GPU, ANALYSIS_MEM, FINETUNE_LABELS, FINETUNE_MODELS,
-    FINETUNE_SETS, FINETUNE_STYLES, FINETUNED, GPU, NATIVE_RUNS, PLACES_NOTE, REPLAY, REPORT_ONLY_FLAG, ROOT,
-    base_model, bootstrap, colored, finetuned, group_rule, interval, load_dump, load_truth, output_dir,
-    model_overrides, places, random_part, run_name, save_figure, save_results, seeded, split_seed, submit, table_label,
+    AFTER_FLAG, ANALYSIS_CPU, ANALYSIS_GPU, ANALYSIS_MEM, FINETUNE_MODELS, FINETUNE_SETS, FINETUNED, GPU,
+    NATIVE_RUNS, PLACES_NOTE, REPLAY, REPORT_ONLY_FLAG, ROOT, base_model, bootstrap, colored, finetuned, group_rule,
+    interval, load_dump, load_truth, model_overrides, output_dir, places, random_part, run_name, save_figure,
+    save_results, seeded, split_seed, submit, table_label,
 )
 
-NAME = "experiment_finetune"
+NAME = "experiment_4"
 #: The learning rates tried for every run, the one with the best held-out top-1 kept.
 RATES = (1.0e-4,)
 #: The flag that keeps the best rate of one run.
@@ -130,48 +137,6 @@ def report() -> None:
         r"checkpoint. " + PLACES_NOTE
     )
     save_figure(output_dir(NAME) / "finetune_accuracy", body, caption, "16cm")
-    tradeoff(stats)
-
-
-def tradeoff(stats: dict) -> None:
-    """One panel per model: from the model as trained to each fine-tuned run, kept accuracy against gained.
-
-    Every panel spans the same range, the extent of all runs with a margin, so
-    that the panels compare at a glance.
-    """
-    keys = [key for model in FINETUNE_MODELS for key in [model] + [finetuned(model, v) for v in FINETUNE_STYLES]]
-    xs, ys = [stats[key][0][0] for key in keys], [stats[key][-1][0] for key in keys]
-    limits = (f"xmin={min(xs) - 0.02:.3f}, xmax={max(xs) + 0.02:.3f}, "
-              f"ymin={min(ys) - 0.04:.3f}, ymax={max(ys) + 0.04:.3f}, ")
-    panels = ""
-    for k, model in enumerate(FINETUNE_MODELS):
-        x0, y0 = stats[model][0][0], stats[model][-1][0]
-        runs = "".join(
-            rf"\draw[-{{Stealth[length=4pt]}}, {color}!70, thick] (axis cs:{x0:.4f},{y0:.4f}) -- "
-            rf"(axis cs:{stats[key][0][0]:.4f},{stats[key][-1][0]:.4f});"
-            rf"\addplot[only marks, mark={mark}, color={color}, mark size=2.4pt] coordinates "
-            rf"{{({stats[key][0][0]:.4f},{stats[key][-1][0]:.4f})}};"
-            + (rf"\addlegendentry{{{FINETUNE_LABELS[v].removeprefix('fine-tuned on ')}}}" if k == 0 else "")
-            for v, (color, mark) in FINETUNE_STYLES.items() for key in [finetuned(model, v)]
-        )
-        panels += (rf"\nextgroupplot[title={{{NATIVE_RUNS[model]}}}]"
-                   rf"\addplot[only marks, mark=*, color=ink, mark size=2.4pt] coordinates {{({x0:.4f},{y0:.4f})}};"
-                   + (r"\addlegendentry{as trained}" if k == 0 else "") + runs)
-    body = (
-        r"\begin{tikzpicture}\begin{groupplot}[group style={group size=4 by 1, horizontal sep=34pt}, width=5.2cm, "
-        r"height=5cm, xlabel={top-1, random part}, ylabel={top-1, curated steps}, label style={font=\small}, "
-        r"tick label style={font=\scriptsize}, title style={font=\small}, grid=major, grid style={dashed,opacity=0.3}, "
-        r"legend style={font=\scriptsize, draw=none, legend columns=5, at={(2.35,1.18)}, anchor=south}, "
-        + limits + r"scaled ticks=false, tick label style={/pgf/number format/fixed}]" + panels
-        + r"\end{groupplot}\end{tikzpicture}"
-    )
-    caption = (
-        r"What fine-tuning keeps and what it gains. Each panel is one model. The black point is the model as "
-        r"trained, and each arrow leads to one fine-tuned run: top-1 accuracy on the random part of the analysis "
-        r"subset (kept, horizontal) against top-1 accuracy on its curated steps, polar and radical together "
-        r"(gained, vertical). Replay mixes untagged training steps into the fine-tuning steps."
-    )
-    save_figure(output_dir(NAME) / "finetune_tradeoff", body, caption, "16cm")
 
 
 def main() -> None:
@@ -192,8 +157,8 @@ def main() -> None:
                          after=after, kind="afterany") for rate in RATES]
         chosen = submit(f"{NAME}_{key}_select", ANALYSIS_CPU, ANALYSIS_MEM,
                         f"python -m scripts.{NAME} {SELECT_FLAG} {key}\n", after=":".join(trials))
-        dumps.append(submit(f"experiment_dump_{key}", ANALYSIS_GPU, ANALYSIS_MEM,
-                            f"python -m scripts.experiment_dump --run {key}\n", gres=GPU, after=chosen))
+        dumps.append(submit(f"dump_{key}", ANALYSIS_GPU, ANALYSIS_MEM,
+                            f"python -m scripts.dump --run {key}\n", gres=GPU, after=chosen))
         print(f"Submitted the fine-tuning of {key} ({' '.join(trials)}), its selection ({chosen}) "
               f"and its dump ({dumps[-1]})")
     last = submit(f"{NAME}_report", ANALYSIS_CPU, ANALYSIS_MEM, f"python -m scripts.{NAME} {REPORT_ONLY_FLAG}\n",

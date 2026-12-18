@@ -1,4 +1,10 @@
-"""I3. Move-level uncertainty: where along a trajectory is the model unsure?
+"""Move-level uncertainty: where along a trajectory is the model unsure?
+
+Paper outputs
+-------------
+* Figure 31, the entropy along the chain behind the top-1 candidate, as ``paper/figs/move_entropy.tex``.
+* Figure 32, one branching step drawn with its alternative first arrows and their probabilities, as
+  ``paper/figs/uncertain_arrow.tikz``.
 
 Before every decision the move head of Arrow Flow Matching is a distribution over
 the admissible moves and the stop.  Its entropy says how unsure the model is about
@@ -12,7 +18,7 @@ FlowER, which shares the network and changes entries instead of moving arrows, t
 analogue is the summed entropy of its per-entry heads at every Euler step: its
 uncertainty cannot be pinned on one arrow.
 
-Outputs in ``outputs/experiment_i3``: ``move_entropy`` (entropy against the
+Outputs in ``outputs/experiment_8``: ``move_entropy`` (entropy against the
 position in the trajectory) and ``uncertain_arrow`` (one branching step drawn
 with its alternative first arrows and their probabilities, and its TikZ source
 for the paper).
@@ -24,7 +30,7 @@ from scripts.utils import (
     pmap, prefix_states, random_part, output_dir, save_body, save_drawing, save_figure, step_matrices, trajectory_tikz,
 )
 
-NAME = "experiment_i3"
+NAME = "experiment_8"
 #: Decisions shown on the position axis.
 POSITIONS = 6
 

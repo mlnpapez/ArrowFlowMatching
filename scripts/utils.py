@@ -41,6 +41,7 @@ import torch
 from hydra import compose, initialize
 from pylatex import Document, NoEscape
 from rdkit import Chem, RDLogger
+from scipy.stats import rankdata
 from rdkit.Chem import rdDepictor
 from torch.utils.data import DataLoader
 
@@ -249,7 +250,7 @@ def submit_multi_gpu(job: str, command: str, devices: int, after: str = "", logs
 # ---------------------------------------------------------------------------
 
 #: Per-model, per-size Hydra overrides (width knobs), pinned from the parameter
-#: scan of ``python -m scripts.experiment_sizes --param-scan`` to span ~1-6M (nano) .. ~20M
+#: scan of ``python -m scripts.experiment_2 --param-scan`` to span ~1-6M (nano) .. ~20M
 #: (base).  Every model's ``base`` is scaled to ~20M for an equal-budget
 #: comparison; the weight-shared electro/reactron_faithful (tiny at their faithful
 #: default width) are widened to match.  The x-axis uses the measured
@@ -435,7 +436,7 @@ ORDER = "_order"
 #: The flag that points an analysis experiment at the random-order run of Arrow Flow Matching.
 ORDER_FLAG = "--order"
 #: Suffix of a key of Arrow Flow Matching, and of its run directory, for a run whose chain takes the unit changes
-#: of one matrix entry (:data:`models.afm.INCREMENTS`), the ablation of ``experiment_alphabet``.  A move is three
+#: of one matrix entry (:data:`models.afm.INCREMENTS`), the ablation of ``experiment_16``.  A move is three
 #: such events, so the roll-out budget is three times the 40 moves of ``configs/model/afm.yaml``.
 INCREMENT = "_increments"
 INCREMENT_OVERRIDES = ("model.alphabet=increments", "model.max_moves=120")
@@ -451,7 +452,7 @@ FILTER_DRAWS = 30
 
 #: The models whose own process can be read as curly arrows, and how each is read:
 #: Arrow Flow Matching's move sequence, ELECTRO's electron path, and the chain of
-#: states of each FlowER model.  Their fine-tuned runs (``experiment_finetune``)
+#: states of each FlowER model.  Their fine-tuned runs (``experiment_4``)
 #: are read the same way (:data:`NATIVE_RUNS`).
 NATIVE_SOURCES = {
     "electro": "ELECTRO",
@@ -817,11 +818,6 @@ def pmap(fn: Callable, items: list, chunksize: int = 64) -> list:
         return pool.map(fn, items, chunksize=chunksize)
 
 
-def paired_difference(first: list[float], second: list[float], draws: int = 2000, seed: int = 0) -> tuple[float, float, float]:
-    """Mean of ``first - second`` over the same steps, with its 95% paired-bootstrap interval."""
-    return bootstrap([a - b for a, b in zip(first, second)], draws, seed)
-
-
 def bootstrap(values: list[float], draws: int = 2000, seed: int = 0) -> tuple[float, float, float]:
     """Mean of ``values`` with its 95% percentile-bootstrap interval.
 
@@ -933,7 +929,7 @@ PAPER_PROTOCOL = ("model.decode=sample", "model.ranking=frequency")
 
 
 #: Suffix of a model key, and of its run directory, for a run fine-tuned on
-#: curated training steps (``scripts.experiment_finetune``), followed by the name
+#: curated training steps (``scripts.experiment_4``), followed by the name
 #: of the run.
 FINETUNED = "_finetuned"
 #: Untagged training steps replayed with the curated steps of a replay run, so that
@@ -948,9 +944,6 @@ FINETUNE_SETS = {"polar": ("[PM]", 0), "polar_replay": ("[PM]", REPLAY),
 FINETUNE_LABELS = {"polar": "fine-tuned on polar steps", "polar_replay": "fine-tuned on polar steps, with replay",
                    "curated": "fine-tuned on polar and radical steps",
                    "curated_replay": "fine-tuned on polar and radical steps, with replay"}
-#: How figures draw each fine-tuning run: its colour and its mark, open for a replay run.
-FINETUNE_STYLES = {"polar": ("elec", "square*"), "polar_replay": ("elec", "square"), "curated": ("okc", "*"),
-                   "curated_replay": ("okc", "o")}
 #: The seeds the interpretability table is averaged over: each repeats the
 #: fine-tuning, the decoding and the sampling of mechanisms, from the one trained
 #: checkpoint of every model.
@@ -1032,8 +1025,6 @@ def line(key: str) -> str:
     """The pgfplots style of a key's line: its model's colour and marker, the pattern of its variant."""
     pattern = next((v for k, v in VARIANT_LINES.items() if k in key), "solid")
     return f"color={color(family(key))}, mark={mark(family(key))}, {pattern}"
-
-
 
 
 def run_name(key: str, size: str = ANALYSIS_SIZE) -> str:
@@ -1161,8 +1152,8 @@ def result_record(result, reactant: str) -> dict:
 
 
 def load_dump(model: str) -> list[dict]:
-    """The prediction dump of one model on the analysis subset (``experiment_dump``)."""
-    return load_results("experiment_dump", f"{model}.pkl")
+    """The prediction dump of one model on the analysis subset (``dump``)."""
+    return load_results("dump", f"{model}.pkl")
 
 
 def load_truth() -> dict:
@@ -1176,9 +1167,9 @@ def load_truth() -> dict:
         the step's reactant) and ``reference`` (the move decomposition of each
         step, None where the training bridge cannot write it).
     """
-    path = output_dir("experiment_dump") / "truth.pkl"
+    path = output_dir("dump") / "truth.pkl"
     if path.exists():
-        return load_results("experiment_dump", "truth.pkl")
+        return load_results("dump", "truth.pkl")
     steps = analysis_subset()
     wanted = {r for r, _, _ in steps}
     recorded: dict[str, set] = {}
@@ -1192,7 +1183,7 @@ def load_truth() -> dict:
         "branches": [frozenset(canon[p] for p in recorded[r]) for r, _, _ in steps],
         "reference": pmap(reference_moves, [(r, p) for r, p, _ in steps]),
     }
-    save_results("experiment_dump", truth, "truth.pkl")
+    save_results("dump", truth, "truth.pkl")
     return truth
 
 
@@ -1558,6 +1549,113 @@ def chain_uncertainty(model, batch: dict, paths: torch.Tensor) -> tuple[np.ndarr
         entropy.append(total.cpu().numpy())
         share.append((on_centre / total.clamp(min=1e-12)).cpu().numpy())
     return np.stack(entropy, 1), np.stack(share, 1)
+
+
+# ---------------------------------------------------------------------------
+# The probability a model gives a candidate
+# ---------------------------------------------------------------------------
+
+#: Equal-width bins of the expected calibration error.
+CALIBRATION_BINS = 10
+
+
+def decomposable(pair: tuple[str, str]) -> bool:
+    """Whether the change from a reactant to a mapped candidate splits into moves."""
+    ids, rbe, pbe = step_matrices(*pair)
+    return decompose(ids.astype(np.int64), rbe, pbe) is not None
+
+
+@torch.no_grad()
+def trajectories(network, collate, pairs: list[tuple], size: int) -> tuple[list[np.ndarray], list[np.ndarray]]:
+    """The reference moves of each ``(reactant, mapped product, tag)`` and the log-probability of every decision.
+
+    Arrow Flow Matching scores the moves of the product's decomposition, in the
+    order it is trained on, and then the stop.  A product whose change does not
+    split into moves has no trajectory, an empty one with log-probability
+    ``-inf``.
+
+    Returns
+    -------
+    tuple of list
+        Per pair, the ``(M, 3)`` moves and the ``(M + 1,)`` log-probabilities.
+    """
+    usable = pmap(decomposable, [p[:2] for p in pairs], 64)
+    moves = [np.zeros((0, 3), dtype=int)] * len(pairs)
+    logp = [np.array([-np.inf])] * len(pairs)
+    rows = [i for i, u in enumerate(usable) if u]
+    with autocast():
+        for group, batch in batches([pairs[i] for i in rows], collate, size):
+            decisions = network.reference_log_probs(batch).cpu().numpy()
+            for k, g in enumerate(group):
+                count = int(batch["move_count"][k])
+                moves[rows[g]] = batch["moves"][k, :count].cpu().numpy()
+                logp[rows[g]] = decisions[k, :count + 1]
+    return moves, logp
+
+
+@torch.no_grad()
+def denoised(network, batch: dict, paths: list[list[torch.Tensor]], ends: list[torch.Tensor]) -> list[tuple]:
+    """How the last head of each chain of Discrete FlowER scores some end matrices of its step.
+
+    Parameters
+    ----------
+    network : DiscreteFlowER
+        The model that drew the chains.
+    batch : dict
+        Collated on-device batch.
+    paths : list of list of torch.Tensor
+        Per step and chain, the states of :meth:`models.flower_discrete.DiscreteFlowER.sample_chains`.
+    ends : list of torch.Tensor
+        Per step, ``(J, N, N)`` end matrices padded to the batch.
+
+    Returns
+    -------
+    list of tuple
+        Per step, the ``(chains, J)`` log-probability each chain's last head gives
+        each end matrix, and the ``(J, N, N)`` log of the probability of each of its
+        entries averaged over the chains, lone electrons on the diagonal.
+    """
+    source, node_mask, _, off_mask = network._integer_matrices(batch)
+    b, n, _ = source.shape
+    out = []
+    for s in range(b):
+        # A filtered step keeps its passing chains, so the number of chains is read per step, and a step
+        # whose chains all fail gives every end matrix probability zero.
+        chains = len(paths[s])
+        if not chains:
+            out.append((np.full((1, len(ends[s])), -np.inf), np.full((len(ends[s]), n, n), -np.inf)))
+            continue
+        t = torch.full((chains,), 1.0 - 1.0 / network.flow_steps, device=source.device)
+        before = torch.stack([p[-2] for p in paths[s]]).long()
+        rows = torch.full((chains,), s, device=source.device)
+        bond, lone = network.encoder(batch["atom_ids"][rows], batch["lengths"][rows], before, source[rows], t)
+        bond, lone = bond.float().log_softmax(1), lone.float().log_softmax(1)
+        end = ends[s].long()
+        # The diagonal holds lone electrons, which the bond head has no class for.
+        on_bond = bond[:, None].expand(-1, len(end), -1, -1, -1).gather(
+            2, end.masked_fill(~off_mask[s], 0)[None, :, None].expand(chains, -1, -1, -1, -1)).squeeze(2)
+        diag = torch.diagonal(end, dim1=-2, dim2=-1)
+        on_lone = lone[:, None].expand(-1, len(end), -1, -1).gather(
+            2, diag[None, :, None].expand(chains, -1, -1, -1)).squeeze(2)
+        entries = on_bond.masked_fill(~off_mask[s], 0.0) + torch.diag_embed(on_lone * node_mask[s])
+        joint = 0.5 * (on_bond * off_mask[s]).sum((2, 3)) + (on_lone * node_mask[s]).sum(2)
+        mean = entries.logsumexp(0) - math.log(chains)
+        out.append((joint.cpu().numpy(), mean.cpu().numpy()))
+    return out
+
+
+def auroc(score: np.ndarray, right: np.ndarray) -> float:
+    """The probability that a right alternative outscores a wrong one, ties counting half."""
+    r = rankdata(score)
+    n1, n0 = right.sum(), (~right).sum()
+    return float((r[right].sum() - n1 * (n1 + 1) / 2) / (n1 * n0))
+
+
+def ece(confidence: np.ndarray, right: np.ndarray) -> float:
+    """Expected calibration error over :data:`CALIBRATION_BINS` equal bins of the confidence."""
+    bins = np.minimum((confidence * CALIBRATION_BINS).astype(int), CALIBRATION_BINS - 1)
+    return float(sum(abs(confidence[bins == b].mean() - right[bins == b].mean()) * (bins == b).mean()
+                     for b in np.unique(bins)))
 
 
 def top_chain(candidates: list[tuple[str, object]], top: str) -> int:
@@ -2257,8 +2355,26 @@ def stacked_rows(rows: list[tuple[str, str, float]], spacing: float = 0.6) -> st
 
 
 def save_drawing(path: Path, picture: str, caption: str) -> None:
-    """Compile a captioned drawing to ``path.pdf`` and write its TikZ to ``path.tikz`` for the paper."""
+    """Compile a captioned drawing to ``path.pdf`` and write its TikZ beside it and into the paper.
+
+    The paper inputs the drawing under its own caption, so the same TikZ goes to
+    :data:`PAPER_FIGS`.  A drawing of a variant of Arrow Flow Matching
+    (:data:`VARIANT`) stays in the experiment's folder, since the paper draws the
+    model of its table.
+
+    Parameters
+    ----------
+    path : Path
+        Output path without extension, inside the experiment's folder.
+    picture : str
+        The ``tikzpicture``.
+    caption : str
+        What the reader should see in it, set below the compiled drawing.
+    """
     path.with_suffix(".tikz").write_text(picture + "\n")
+    if not VARIANT:
+        (PAPER_FIGS / f"{path.name}.tikz").write_text(picture + "\n")
+        print(f"Saved {PAPER_FIGS / path.name}.tikz")
     save_figure(path, picture, caption)
 
 

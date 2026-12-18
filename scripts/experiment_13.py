@@ -1,4 +1,10 @@
-"""R3. Pathway search: what a candidate that breaks conservation costs a recursive roll-out.
+"""Pathway search: what a candidate that breaks conservation costs a recursive roll-out.
+
+Paper outputs
+-------------
+* Table 14, the recursive pathway search on 3000 test pathways, with the expansions, evaluations and time of
+  every run.
+* The ``pathways within 10 expansions / evaluations each`` row of Table 5.
 
 Every run repeats the recursive pathway metric of the paper (:func:`utils.rollout_accuracy`)
 on the same :data:`PATHWAYS` test pathways the evaluation draws, with the counters
@@ -22,11 +28,11 @@ in :data:`PART` and its shard, and the report merges them and sums their times.
 
 Run from the repository root::
 
-    python -m scripts.experiment_search                     # every missing run, then the report
-    python -m scripts.experiment_search --run afm           # one run (inside a job)
-    python -m scripts.experiment_search --report-only       # the tables
+    python -m scripts.experiment_13                     # every missing run, then the report
+    python -m scripts.experiment_13 --run afm           # one run (inside a job)
+    python -m scripts.experiment_13 --report-only       # the tables
 
-Outputs in ``outputs/experiment_search``: one pickle per run and ``tables.md``.
+Outputs in ``outputs/experiment_13``: one pickle per run and ``tables.md``.
 """
 import os
 import sys
@@ -44,7 +50,7 @@ from scripts.utils import (
 )
 from utils import build_pathways, rollout_accuracy
 
-NAME = "experiment_search"
+NAME = "experiment_13"
 #: Pathways and seed of the subsample, as ``configs/default_eval.yaml`` sets them.
 PATHWAYS = 3000
 SEED = 0

@@ -1,11 +1,21 @@
-"""R1. The filter baseline, the cost of a candidate, and where the entrywise head leaves the sheet.
+"""The filter, the cost of a candidate, and where the entrywise head leaves the sheet.
 
-Three questions of the reviews share one set of samples.
+Paper outputs
+-------------
+* Table 19, the filter in distribution.
+* Table 20, the two models at equal evaluations per step.
+* Table 25, one training order against random orders.
+* Table 30, the chains of Discrete FlowER grouped by the probability its last head gives the matrix it
+  emits.
+* Table 35, the filter under the shifts and on longer steps.
+* The ``evaluations per step`` and ``time per step`` columns of Table 2, from the timing jobs.
+
+Three questions share one set of samples.
 
 1. Does Discrete FlowER, or Continuous FlowER, with its candidates filtered for
    validity and conservation, match Arrow Flow Matching?  Each FlowER model draws
    :data:`POOL` independent chains per step.  The first :data:`BUDGET` of them are
-   the paper's protocol.  *Filtered* keeps those of them that are valid and keep the
+   the protocol of Table 2.  *Filtered* keeps those of them that are valid and keep the
    reactant's electron, heavy-atom and proton counts.  *Resampled* keeps drawing
    from the pool until :data:`BUDGET` chains pass, which is rejection sampling with
    a cap of :data:`POOL` draws, and records how many draws it took.  Every variant
@@ -20,30 +30,27 @@ Three questions of the reviews share one set of samples.
    :data:`TIMING_BATCH` steps, after a warm-up pass.  It records the wall-clock time
    of the generation, the states the network evaluated, the rounds of the backbone
    it ran one after another, and the time the filter's check takes per candidate.
-   One scaling job per condition times Arrow Flow Matching and Discrete FlowER the
-   same way at every batch of :data:`SCALING_BATCHES` steps, from the latency of one
-   step to the throughput of a full GPU.
-3. Theorem 1 says that an entrywise head leaves the conservation sheet only where
+3. Theorem 1 of the paper says that an entrywise head leaves the conservation sheet only where
    it spreads its mass.  Every chain of Discrete FlowER is binned by the
    probability its last head gives to the emitted candidate, and the share of
    chains that break conservation is read per bin.
 
-The conditions are those of the paper's shift table: the random part of the
+The conditions are those of Table 4: the random part of the
 analysis subset for the checkpoints trained on all data, the held-out part of
 the move-signature split for the checkpoints trained without those signatures
 and fine-tuned on ten examples of each, and its seen part for the checkpoints
 trained on 1% of the data.  A fifth condition, :data:`LENGTH`, holds the test
 steps longer than any training step, for the pair retrained on the short steps
-(``experiment_length``).  The keys of :data:`ORDERS` are Arrow Flow Matching
-trained with a random admissible ordering (``experiment_order``), one per seed.
+(``extra_runs``).  The keys of :data:`ORDERS` are Arrow Flow Matching
+trained with a random admissible ordering (``extra_runs``), one per seed.
 
 Run from the repository root::
 
-    python -m scripts.experiment_budget                 # every missing job, then the report
-    python -m scripts.experiment_budget --run afm_g8    # one job (inside a job)
-    python -m scripts.experiment_budget --report-only   # the tables
+    python -m scripts.experiment_9                 # every missing job, then the report
+    python -m scripts.experiment_9 --run afm_g8    # one job (inside a job)
+    python -m scripts.experiment_9 --report-only   # the tables
 
-Outputs in ``outputs/experiment_budget``: one pickle per job and ``tables.md``.
+Outputs in ``outputs/experiment_9``: one pickle per job and ``tables.md``.
 """
 import math
 import sys
@@ -54,14 +61,14 @@ import torch
 
 from models.base import Score, rank_candidates
 from models.recon import MappedCandidates, canonicalize
-from scripts.experiment_g8 import AFM_CONFIG, FAST_ANY
+from scripts.experiment_5 import AFM_CONFIG, FAST_ANY
 from scripts.utils import (
-    ANALYSIS_MEM, BUDGET, GPU, PAPER_PROTOCOL, REPORT_ONLY_FLAG, RUN_FLAG, TABLE_MODELS, TIMED, autocast,
-    batches, candidate_flags, count_rows, family, lewis_table, load_model, load_results, load_truth, markdown, output_dir,
-    pmap, queued, random_part, save_markdown, save_results, submit,
+    ANALYSIS_MEM, BUDGET, DISPLAY_NAMES, GPU, PAPER_PROTOCOL, REPORT_ONLY_FLAG, RUN_FLAG, TABLE_MODELS, TIMED,
+    autocast, batches, candidate_flags, count_rows, family, lewis_table, load_model, load_results, load_truth,
+    markdown, output_dir, pmap, queued, random_part, save_markdown, save_results, submit,
 )
 
-NAME = "experiment_budget"
+NAME = "experiment_9"
 #: Chains each FlowER model draws per step, the cap of the resampled variant.
 POOL = 30
 #: Euler updates of Discrete FlowER besides the paper's ten.
@@ -78,16 +85,12 @@ MATCHED_STEPS = (2, 3, 5, 10)
 TIMING_STEPS = 2000
 TIMING_BATCH = 32
 TIMING = "timing"
-#: Steps per batch of a scaling job, and its decoders.
-SCALING_BATCHES = (1, 32, 256)
-SCALING = "scaling"
-SCALED = ("afm", "flower_discrete")
-#: Suffix of the checkpoints trained on the short steps (``experiment_length``), and that experiment.
+#: Suffix of the checkpoints trained on the short steps (``extra_runs``), and that experiment.
 LENGTH = "_len"
 #: Suffix of a job of Arrow Flow Matching that decodes by beam search and ranks its products by marginal probability.
 BEAM = "_beam"
 BEAM_PROTOCOL = ("model.decode=beam", "model.ranking=marginal")
-LENGTH_EXPERIMENT = "experiment_length"
+LENGTH_EXPERIMENT = "extra_runs"
 #: The jobs per condition, each a checkpoint key, and the condition's label.
 CONDITIONS = {
     "": "all data",
@@ -136,7 +139,7 @@ def steps_of(key: str) -> tuple[list, list[str]]:
     if suffix == LENGTH:
         split = load_results(LENGTH_EXPERIMENT, "split.pkl")
         return split["test"], split["product"]
-    split = load_results("experiment_g8", "split.pkl")
+    split = load_results("experiment_5", "split.pkl")
     seen = len(split["parts"]["seen"])
     part = slice(0, seen) if suffix == "_g4_1" else slice(seen, None)
     return split["test"][part], split["product"][part]
@@ -179,7 +182,7 @@ def generate(key: str) -> dict:
     }
 
 
-#: The run each row of the paper's table reports where its key names another, the Reactron of the
+#: The run each row of Table 2 reports where its key names another, the Reactron of the
 #: published arrow model at the smallest width.
 TABLE_RUNS = {"reactron": "reactron_faithful"}
 
@@ -265,22 +268,15 @@ def order_timing(suffix: str) -> dict:
 
 
 def table_timing(suffix: str) -> dict:
-    """Wall-clock time and network evaluations per step of the models of the paper's table that :func:`timing`
+    """Wall-clock time and network evaluations per step of the models of Table 2 that :func:`timing`
     leaves out, as :func:`timing`."""
     steps = steps_of(f"afm{suffix}")[0][:TIMING_STEPS]
     return clock_all(steps, [m for m in TABLE_MODELS if m not in FAMILIES])
 
 
 def repeat_timing(_: str) -> dict:
-    """One of :data:`REPEATS` timings of every decoder of the paper's table in distribution, as :func:`clock_all`."""
+    """One of :data:`REPEATS` timings of every decoder of Table 2 in distribution, as :func:`clock_all`."""
     return clock_all(steps_of("afm")[0][:TIMING_STEPS], [*TABLE_MODELS, *ORDERS])
-
-
-def scaling(suffix: str) -> dict:
-    """Time, evaluations and rounds per step of the decoders of :data:`SCALED` at every batch of :data:`SCALING_BATCHES`."""
-    steps = steps_of(f"afm{suffix}")[0][:TIMING_STEPS]
-    return {"gpu": torch.cuda.get_device_name(),
-            "decoders": {f"{m}{suffix}": clock(f"{m}{suffix}", steps, SCALING_BATCHES)[0] for m in SCALED}}
 
 
 def updates(key: str) -> int:
@@ -392,27 +388,48 @@ def timing_key(suffix: str) -> str:
 
 #: The job of each kind that times decoders, by the prefix of its key.
 BEAM_TIMING = "beamtiming"
-#: The timing job of the models of the paper's table besides the flow models, in distribution only.
+#: The timing job of the models of Table 2 besides the flow models, in distribution only.
 TABLE_TIMING = "tabletiming"
 #: The timing job of Arrow Flow Matching trained along random orders, under the shifts it is trained for.
 ORDER_TIMING = "ordertiming"
 ORDER_CONDITIONS = ("_g8", "_g8_k10", "_g4_1")
-#: The timing jobs of every decoder of the paper's table, one per repeat, each key ending in its repeat.
+#: The timing jobs of every decoder of Table 2, one per repeat, each key ending in its repeat.
 REPEAT_TIMING = "repeattiming"
 REPEATS = 10
-CLOCKS = {TIMING: timing, SCALING: scaling, BEAM_TIMING: beam_timing, TABLE_TIMING: table_timing,
+CLOCKS = {TIMING: timing, BEAM_TIMING: beam_timing, TABLE_TIMING: table_timing,
           ORDER_TIMING: order_timing, REPEAT_TIMING: repeat_timing}
 
 
-def scaling_table(clocks: dict) -> str:
-    """Per condition, decoder and batch size, the time per step, the rounds per batch and the time per round."""
-    rows = [[CONDITIONS[suffix], label(key), str(size), f(v["ms"], 2), f(v["rows"], 1),
-             f(v["calls"] * TIMING_STEPS / v["batches"], 1), f(v["rows"] / v["calls"], 0), f(v["ms"] / v["calls"], 3)]
-            for suffix, clock in clocks.items() for key, times in clock["decoders"].items()
-            for size, v in times.items()]
-    return "\n### Time against the steps per batch\n\n" + markdown(
-        ["condition", "decoder", "steps/batch", "ms/step", "evaluations/step", "rounds/batch", "states/round",
-         "ms/round"], rows)
+def cost_table(folder) -> str:
+    """The evaluations and the time per step of every model of Table 2, over the repeats.
+
+    Each repeat times every decoder of the table on the same steps, one after
+    another on one H200, so a row is the mean over :data:`REPEATS` passes with
+    their standard deviation.  A model the repeats leave out is read from the
+    timing job of the table.
+
+    Parameters
+    ----------
+    folder : Path
+        The experiment's output folder.
+
+    Returns
+    -------
+    str
+        The Markdown table, empty when no timing job has finished.
+    """
+    clocks = [load_results(NAME, path.name) for path in sorted(folder.glob(f"{REPEAT_TIMING}_*.pkl"))]
+    spare = load_results(NAME, f"{TABLE_TIMING}.pkl") if (folder / f"{TABLE_TIMING}.pkl").exists() else {"decoders": {}}
+    if not clocks:
+        clocks = [spare]
+    timed = {key: [clock["decoders"][key] for clock in clocks if key in clock["decoders"]]
+             for key in dict.fromkeys(key for clock in clocks for key in clock["decoders"])}
+    timed |= {key: [value] for key, value in spare["decoders"].items() if key not in timed}
+    rows = [[LABELS.get(key, DISPLAY_NAMES[family(key)]), str(len(values)), f(np.mean([v["rows"] for v in values]), 1),
+             f(np.mean([v["ms"] for v in values]), 2), f(np.std([v["ms"] for v in values]), 2)]
+            for key, values in timed.items()]
+    return (f"\n### The cost columns of Table 2, over the repeats on {clocks[0]['gpu']}\n\n"
+            + markdown(["model", "repeats", "evaluations per step", "ms per step", "spread of ms per step"], rows))
 
 
 def report() -> None:
@@ -442,8 +459,7 @@ def report() -> None:
         text += "\n" + markdown(["timed decoder", "network rows/step", "ms/step"],
                                 [[label(k), f(v["rows"], 1), f(v["ms"], 1)] for k, v in clock["decoders"].items()])
         text += f"\nCheck of one candidate by the filter: {f(clock['check_ms'], 3)} ms.\n"
-    text += scaling_table({c: load_results(NAME, f"{SCALING}{c}.pkl") for c in CONDITIONS
-                           if (folder / f"{SCALING}{c}.pkl").exists()})
+    text += cost_table(folder)
     for key in [k for k in done if family(k) == "flower_discrete" and not parse(k)[1]]:
         raw = variants(done[key], key)["raw"]
         text += (f"\n### Theorem 1, {CONDITIONS[condition(key)]}: chains of Discrete FlowER by the probability its "
@@ -458,7 +474,7 @@ def report() -> None:
 def submit_missing() -> None:
     """Submit every job whose pickle is missing, the timing jobs on an H200 and the rest on any fast GPU.
 
-    The jobs of :data:`LENGTH` wait on their trainings, so ``experiment_length`` submits them.
+    The jobs of :data:`LENGTH` wait on their trainings, so ``extra_runs`` submits them.
     """
     folder = output_dir(NAME)
     waiting = queued()

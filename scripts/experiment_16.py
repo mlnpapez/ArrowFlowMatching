@@ -1,4 +1,9 @@
-"""R17. What conservation itself buys: Arrow Flow Matching over an alphabet that does not conserve electrons.
+"""What conservation itself buys: Arrow Flow Matching over an alphabet that does not conserve electrons.
+
+Paper outputs
+-------------
+* Table 31, the two alphabets on the whole test split.
+* Table 32, their recursive pathway search.
 
 The ablation keeps everything of the paper's nano model and changes its elementary
 event alone.  The chain takes unit changes of one matrix entry
@@ -16,20 +21,20 @@ FlowER models need.
 Three rows are measured, the paper's checkpoint ``afm``, the ablation
 :data:`KEY`, and the ablation with the filter and resampling of Table 2.
 
-1. Accuracy, validity and conservation over the seeds of :data:`EVAL_SEEDS`, as ``experiment_table``
+1. Accuracy, validity and conservation over the seeds of :data:`EVAL_SEEDS`, as ``experiment_1``
    measures them, on the whole test split.
-2. Network evaluations and time per step on an H200, as ``experiment_budget``
+2. Network evaluations and time per step on an H200, as ``experiment_9``
    measures them, in one job for both alphabets.  The filtered row costs the chains
    a sequential sampler draws until ten pass, as in Table 2.
-3. The recursive pathway search of ``experiment_search`` with its counters, on a V100.
+3. The recursive pathway search of ``experiment_13`` with its counters, on a V100.
 
 Run from the repository root::
 
-    python -m scripts.experiment_alphabet                 # every missing job
-    python -m scripts.experiment_alphabet --run timing    # the timing job (inside a job)
-    python -m scripts.experiment_alphabet --report-only   # the table
+    python -m scripts.experiment_16                 # every missing job
+    python -m scripts.experiment_16 --run timing    # the timing job (inside a job)
+    python -m scripts.experiment_16 --report-only   # the table
 
-Outputs in ``outputs/experiment_alphabet``: one run directory per evaluation pass,
+Outputs in ``outputs/experiment_16``: one run directory per evaluation pass,
 ``timing.pkl`` and ``tables.md``.
 """
 import json
@@ -40,16 +45,16 @@ import numpy as np
 import torch
 
 from models.recon import passes
-from scripts.experiment_budget import POOL, TIMING_BATCH, TIMING_STEPS, clock, steps_of
-from scripts.experiment_g8 import AFM_CONFIG
-from scripts.experiment_search import NAME as SEARCH_NAME, jobs, merged
+from scripts.experiment_9 import POOL, TIMING_BATCH, TIMING_STEPS, clock, steps_of
+from scripts.experiment_5 import AFM_CONFIG
+from scripts.experiment_13 import NAME as SEARCH_NAME, jobs, merged
 from scripts.utils import (
     ANALYSIS_MEM, BUDGET, EVAL, FILTER, FILTER_DRAWS, GPU, INCREMENT, MEM, PAPER_PROTOCOL, REPORT_ONLY_FLAG, ROOT,
     RUN_FLAG, SEARCH, TIMED, autocast, batches, load_model, load_results, markdown, model_overrides, output_dir,
     queued, run_name, save_markdown, save_results, submit, submit_multi_gpu,
 )
 
-NAME = "experiment_alphabet"
+NAME = "experiment_16"
 #: The ablation's key, its run directory ``outputs/runs/afm_nano_increments``.
 KEY = f"afm{INCREMENT}"
 #: The rows, the paper's model first.
@@ -62,7 +67,7 @@ EVAL_SEEDS = {"afm": (0, 1, 2), KEY: (0, 1, 2), f"{KEY}{FILTER}": (0,)}
 OUTPUTS = f"outputs/{NAME}"
 #: The name of the timing job.
 TIMING = "timing"
-#: Columns of the accuracy table, read from one pass's metrics as in ``experiment_table``.
+#: Columns of the accuracy table, read from one pass's metrics as in ``experiment_1``.
 COLUMNS = (
     ("top-1", lambda m: m["step_accuracy"][0]),
     ("top-3", lambda m: m["step_accuracy"][2]),
@@ -93,7 +98,7 @@ def evaluation(key: str, seed: int) -> str:
 def timing() -> dict:
     """Evaluations and time per step of both alphabets, and the draws and checks the filter of the ablation needs.
 
-    The ablation draws :data:`scripts.experiment_budget.POOL` chains per step, and
+    The ablation draws :data:`scripts.experiment_9.POOL` chains per step, and
     a sequential sampler would have drawn them until ``BUDGET`` pass the checks of
     the paper's metrics, all of them where fewer pass.
     """

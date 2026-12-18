@@ -431,7 +431,7 @@ class MechDataModule(pl.LightningDataModule):
             # file it already has.
             cache_seed = self.cfg.seed * (subsample is not None)
             # A held-out split (``data.split``, such as the move-signature split of
-            # ``scripts.experiment_g8``) is a pair of per-step masks over the full
+            # ``scripts.experiment_5``) is a pair of per-step masks over the full
             # train and validation files, so it reuses their caches.
             split = self.cfg.data.get("split")
             masks = np.load(split) if split else {"train": None, "val": None}

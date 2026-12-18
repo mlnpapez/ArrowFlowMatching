@@ -1,4 +1,11 @@
-"""G4. Data efficiency: the four models whose process reads as curly arrows, trained on a small share of the data.
+"""Data efficiency, and the paper's table and figure of the three shifts.
+
+Paper outputs
+-------------
+* Table 4 and Figure 15, the four models under the three shifts, as ``paper/figs/shift_table.tex`` and
+  ``paper/figs/shift.tex``. Both combine the move-signature split and its few-shot adaptation
+  (``experiment_5``) with the runs trained on a share of the data below.
+* Table 34, the models trained on 1%, 10% and all of the training split, as ``paper/figs/g4_table.tex``.
 
 Arrow Flow Matching conserves electrons and emits valid molecules by
 construction, while the other models have to learn both from data.  Every model
@@ -12,31 +19,31 @@ its whole budget without early stopping, and the lowest validation loss picks th
 checkpoint, so that a noisy loss cannot end one model's run sooner than another's.
 
 Every model predicts the two parts of the test split of the move-signature split
-(``experiment_g8``) under the protocol of the paper's table.  The seen part is a
+(``experiment_5``) under the protocol of Table 2.  The seen part is a
 random sample of the test steps with at least one move and a common signature,
 and the held-out part are steps with rarer signatures.  The runs on the full
 training split are the nano checkpoints.
 
-The report also writes the table and the two-panel figure of the paper's
-generalisation question, which combine G8, its few-shot adaptation and G4, all
-averaged over the training seeds.
+The report also writes Table 4 and the three-panel figure of the paper's
+generalisation question, which combine the move-signature split, its few-shot
+adaptation and these runs, all averaged over the training seeds.
 
 Run from the repository root::
 
-    python -m scripts.experiment_g4                    # every missing stage, for every model and seed
-    python -m scripts.experiment_g4 --masks            # the training masks (inside a job)
-    python -m scripts.experiment_g4 --run afm_g4_1_s1  # one checkpoint predicts both parts (inside a job)
-    python -m scripts.experiment_g4 --repredict        # rerun the predictions of the trained checkpoints
-    python -m scripts.experiment_g4 --report-only      # the figures and the tables
+    python -m scripts.experiment_6                    # every missing stage, for every model and seed
+    python -m scripts.experiment_6 --masks            # the training masks (inside a job)
+    python -m scripts.experiment_6 --run afm_g4_1_s1  # one checkpoint predicts both parts (inside a job)
+    python -m scripts.experiment_6 --repredict        # rerun the predictions of the trained checkpoints
+    python -m scripts.experiment_6 --report-only      # the figures and the tables
 
-Outputs in ``outputs/experiment_g4``: ``data_efficiency`` and ``data_efficiency_table``;
+Outputs in ``outputs/experiment_6``: ``data_efficiency`` and ``data_efficiency_table``;
 in ``paper/figs``: ``shift.tex`` and ``shift_table.tex``.
 """
 import sys
 
 import numpy as np
 
-from scripts.experiment_g8 import (
+from scripts.experiment_5 import (
     AFM_CONFIG, LONG_ANY, MASKS_FLAG, MODELS, PAIR, PARTS, REPREDICT_FLAG, ROWS, SEEDS, SHOTS, SUFFIX, TABLE_SEEDS,
     TABLE_SHOT, available, averaged, done, keyed, predict, predict_job, recipe, revised, seeded, selection,
     submit_predictions, write_table,
@@ -47,10 +54,10 @@ from scripts.utils import (
     ranked_cells, row_label, run_name, save_body, save_figure, save_results, submit,
 )
 
-NAME = "experiment_g4"
+NAME = "experiment_6"
 #: Percent of the training split kept, and the epochs a run of that size trains for.
 PERCENT = {1: 300, 10: 100}
-EXPERIMENT_G8 = "experiment_g8"
+EXPERIMENT_G8 = "experiment_5"
 
 
 def mask_path(percent: int):
@@ -112,7 +119,7 @@ CONDITIONS = (("all data", "o"), ("10\\% of the data", "square"), ("1\\% of the 
 
 
 def stats(split: dict) -> dict:
-    """Every quantity of :func:`scripts.experiment_g8.summary` at the seeds of the tables, per row and condition.
+    """Every quantity of :func:`scripts.experiment_5.summary` at the seeds of the tables, per row and condition.
 
     The conditions are ``full`` (the full-data checkpoint), the shares of
     :data:`PERCENT`, ``unseen`` (retrained on the move-signature split) and
@@ -252,7 +259,7 @@ def paper_figure(table: dict) -> None:
 
 
 def report() -> None:
-    """The appendix figure and table of G4, and the paper's table and figure of the generalisation question."""
+    """The data-efficiency figure and Table 34, and Table 4 and Figure 15 of the three shifts."""
     split = load_results(EXPERIMENT_G8, "split.pkl")
     table = stats(split)
     appendix(table)

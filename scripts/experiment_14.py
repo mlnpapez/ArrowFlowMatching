@@ -1,35 +1,60 @@
-"""The dataset measurements behind the qualitative statements of the paper's appendix.
+"""Measurements of the data, and the states the move bridge passes through.
 
-Every statement of the appendix that rests on a count of the data is measured
-here, and each count is taken on one of two sets only.
+Paper outputs
+-------------
+* Table 26, the intermediate states of the random test steps with two moves or more, from the *states*
+  stage.
+* The counts the appendix quotes, from the *counts* stage. They are the moves per step (``\\nMovesMean``),
+  the steps the alphabet expresses, the non-conserving candidates of an untrained roll-out under the naive
+  and under the enumerated table (Appendix G.3), and the candidates the stale aromatic flags would lose
+  (Appendix K.2). All of them are written to ``measure_table.pdf``, which the paper quotes and does not
+  include.
 
-1. The whole test split, for every count that needs no model.  Per step:
-   whether the matrices are integral and their largest bond order, the implicit
-   hydrogens of the reactant, identity steps, the number of moves of the
-   decomposition, odd diagonal entries and odd diagonal changes (and which
-   element pair a single-electron step joins), the largest total pair count of
-   every element, whether the arrows of the step admit an order whose every
-   prefix passes the table, whether its moves do, whether the unordered moves
-   pass through a bond of order four, whether the greedy ordering fails, and
-   whether the product reads back with and without the stale aromatic flags of
-   the reconstruction template.
-2. The random part of the analysis subset (:func:`scripts.utils.analysis_subset`),
-   for the three counts that need a roll-out of Arrow Flow Matching (nano): the
-   non-conserving candidates of the untrained network under the naive table (one
-   splitting of single bonds, parse only) and under the enumerated table, the
-   candidates of the latter that the stale aromatic flags would fail to read
-   back, and the beam slots of the trained network that hold no trajectory, which the
-   decoder before its fix filled with masked moves.
+*States*.  Every step of the random part is written as the ordered moves of the
+training bridge (:func:`models.afm.decompose`), and the states between the
+reactant and the product are read twice.  *Moves* takes every prefix of the
+ordered moves, the states the network is trained on and the sampler visits.
+*Arrows* merges the moves into the arrows a chemist draws
+(:func:`scripts.utils.chemist_form`), which joins the two halves of a bond
+migration, and applies them one at a time in the order of their first move.  A
+state is a valid molecule when every atom has a local state the table accepts,
+the condition under which the chain may stop.
+
+*Counts*.  Every statement of the appendix that rests on a count of the data is
+measured here, on one of two sets only.
+
+1. The whole test split, for every count that needs no model.  Per step: whether
+   the matrices are integral and their largest bond order, the implicit hydrogens
+   of the reactant, identity steps, the number of moves of the decomposition, odd
+   diagonal entries and odd diagonal changes (and which element pair a
+   single-electron step joins), the largest total pair count of every element,
+   whether the arrows of the step admit an order whose every prefix passes the
+   table, whether its moves do, whether the unordered moves pass through a bond of
+   order four, whether the greedy ordering fails, and whether the product reads
+   back with and without the stale aromatic flags of the reconstruction template.
+2. The random part of the analysis subset
+   (:func:`scripts.utils.analysis_subset`), for the three counts that need a
+   roll-out of Arrow Flow Matching (nano): the non-conserving candidates of the
+   untrained network under the naive table (one splitting of single bonds, parse
+   only) and under the enumerated table, the candidates of the latter that the
+   stale aromatic flags would fail to read back, and the beam slots of the trained
+   network that hold no trajectory, which the decoder before its fix filled with
+   masked moves.
 
 Every network runs on the CPU cores of the job, with ``torch.compile`` off.
 
 Run from the repository root::
 
-    python -m scripts.experiment_measure                # submit one CPU job
-    python -m scripts.experiment_measure --report-only  # redraw the table
+    python -m scripts.experiment_14                  # both missing stages
+    python -m scripts.experiment_14 --run states     # one stage (inside a job)
+    python -m scripts.experiment_14 --report-only    # the table and the counts
+
+Outputs in ``outputs/experiment_14``: ``states.pkl`` with ``tables.md``, and
+``counts.pkl`` with ``measure_table.pdf``.
 """
 import math
 import os
+import sys
 from collections import Counter
 
 import numpy as np
@@ -42,21 +67,28 @@ from chem import (
 )
 from data import read_steps
 from models.afm import (
-    MAX_BETA, MAX_BOND, MAX_DIAG, apply_move, decompose, in_sector, local_state, local_table, pair_moves,
-    probe_smiles, radical_moves,
+    BOND_TO_LONE, COLLIGATION, HOMOLYSIS, LONE_TO_BOND, MAX_BETA, MAX_BOND, MAX_DIAG, apply_move, decompose, in_sector,
+    local_state, local_table, pair_moves, probe_smiles, radical_moves,
 )
 from scripts.utils import (
-    BUDGET, DATA_ROOT, ROOT, analysis_subset, autocast, batches, experiment, load_model, pmap, random_part,
-    save_figure, step_matrices,
+    ANALYSIS_CPU, ANALYSIS_MEM, BB, BUDGET, DATA_ROOT, REPORT_ONLY_FLAG, RUN_FLAG, _EXPANSION, analysis_subset,
+    apply_arrows, autocast, batches, chemist_form, load_model, load_results, load_truth, markdown, output_dir, pmap,
+    prefix_states, queued, random_part, save_figure, save_markdown, save_results, step_matrices, submit,
 )
 from utils import composition
 
-NAME = "experiment_measure"
-#: The queue of the job: a full CPU node for up to a day.
-QUEUE = ("amd", "23:00:00")
-#: Cores of the job, shared by the RDKit pool and the CPU networks.
-CORES = 96
+NAME = "experiment_14"
+#: The two stages, each a key of :data:`STAGES`, with the queue and the cores of its job.
+STATES, COUNTS = "states", "counts"
+#: The counts stage reads the whole test split and runs the networks on the CPU, so it takes a full node for a day.
+COUNTS_QUEUE = ("amd", "23:00:00")
+COUNTS_CORES = 96
+STATES_CORES = 32
 
+
+# ---------------------------------------------------------------------------
+# Counts of the data and of an untrained roll-out
+# ---------------------------------------------------------------------------
 
 def _gate(x: np.ndarray, ids: np.ndarray) -> bool:
     """Is ``x`` inside the state space with every atom in a local state the table accepts?"""
@@ -200,9 +232,9 @@ def _nonconserving(steps: list, candidates: list[list[tuple]]) -> int:
     )
 
 
-def compute() -> dict:
+def compute_counts() -> dict:
     """Aggregate the per-step counts of the test split and the three roll-out counts."""
-    torch.set_num_threads(CORES)
+    torch.set_num_threads(COUNTS_CORES)
     torch._dynamo.config.disable = True
     records = pmap(_step, read_steps(os.path.join(DATA_ROOT, "test.txt")))
     subset = [s for s in analysis_subset() if random_part(s)]
@@ -222,7 +254,7 @@ def compute() -> dict:
     return {"records": records, "rollouts": rollouts, "subset": len(subset)}
 
 
-def report(results: dict) -> None:
+def report_counts(results: dict) -> None:
     """Write the table of measurements."""
     records, rollouts = results["records"], results["rollouts"]
     total = len(records)
@@ -277,10 +309,96 @@ def report(results: dict) -> None:
         r"Model-free counts over the whole test split and roll-out counts of Arrow Flow Matching (nano) over the "
         r"random part of the analysis subset, ten candidates per step."
     )
-    save_figure(ROOT / "outputs" / NAME / "measure_table", body, caption, "17.5cm")
+    save_figure(output_dir(NAME) / "measure_table", body, caption, "17.5cm")
     for q, v in rows:
         print(f"{q}: {v}", flush=True)
 
 
+# ---------------------------------------------------------------------------
+# The states the bridge passes through
+# ---------------------------------------------------------------------------
+
+def position(arrow: tuple, moves: list[tuple]) -> int:
+    """Where the first move of an arrow stands in the ordered moves, the atoms of a single-electron move unordered."""
+    kind, i, j = _EXPANSION[arrow[0]](*arrow[1:])[0]
+    return next(k for k, m in enumerate(moves)
+                if m == (kind, i, j) or (kind in (HOMOLYSIS, COLLIGATION) and m == (kind, j, i)))
+
+
+def read(task: tuple) -> dict:
+    """Whether each intermediate state of one step lies in the sector, by moves and by arrows."""
+    (reactant, product, _), moves = task
+    ids, rbe, _ = step_matrices(reactant, product)
+    arrows = sorted(chemist_form(moves).elements(), key=lambda a: position(a, moves))
+    by_arrows = [apply_arrows(rbe, Counter(arrows[:k])) for k in range(1, len(arrows))]
+    return {"moves": [in_sector(x, ids) for x in prefix_states(rbe, moves)[1:-1]],
+            "arrows": [in_sector(x, ids) for x in by_arrows],
+            "migrations": sum(a[0] == BB for a in arrows), "pair_moves": sum(m[0] in (BOND_TO_LONE, LONE_TO_BOND)
+                                                                            for m in moves)}
+
+
+def compute_states() -> list[dict]:
+    """The reading of every step of the random part whose bridge has an intermediate state."""
+    truth = load_truth()
+    tasks = [(s, m) for s, m in zip(truth["steps"], truth["reference"]) if random_part(s) and m and len(m) > 1]
+    return pmap(read, tasks, 16)
+
+
+def report_states(results: list[dict]) -> None:
+    """Share of intermediate states, and of steps, whose every atom the table accepts."""
+    rows = []
+    for level in ("moves", "arrows"):
+        states = [v for r in results for v in r[level]]
+        stepped = [r[level] for r in results if r[level]]
+        rows.append([level, str(len(stepped)), str(len(states)), f"{np.mean(states):.4f}",
+                     f"{np.mean([all(s) for s in stepped]):.4f}"])
+    text = ("### Intermediate states of the move bridge, random test steps with two moves or more\n\n"
+            + markdown(["read by", "steps with an intermediate state", "intermediate states", "states valid",
+                        "steps with every state valid"], rows)
+            + f"\nSteps: {len(results)}. Bond migrations among their arrows: "
+              f"{sum(r['migrations'] for r in results)}, pair moves: {sum(r['pair_moves'] for r in results)}.\n")
+    save_markdown(NAME, "tables.md", text)
+    print(text)
+
+
+# ---------------------------------------------------------------------------
+# The two stages under one command line
+# ---------------------------------------------------------------------------
+
+#: Per stage, what computes it, what reports it, and the queue and cores of its job.
+STAGES = {
+    STATES: (compute_states, report_states, ANALYSIS_CPU, STATES_CORES),
+    COUNTS: (compute_counts, report_counts, COUNTS_QUEUE, COUNTS_CORES),
+}
+
+
+def report() -> None:
+    """Redraw whichever stages are on disk."""
+    for stage, (_, draw, _, _) in STAGES.items():
+        if (output_dir(NAME) / f"{stage}.pkl").exists():
+            draw(load_results(NAME, f"{stage}.pkl"))
+
+
+def main() -> None:
+    flag = sys.argv[1] if len(sys.argv) > 1 else ""
+    if flag == REPORT_ONLY_FLAG:
+        report()
+        return
+    if flag == RUN_FLAG:
+        stage = sys.argv[2]
+        compute, draw = STAGES[stage][:2]
+        results = compute()
+        save_results(NAME, results, f"{stage}.pkl")
+        draw(results)
+        return
+    waiting = queued()
+    for stage, (_, _, queue, cores) in STAGES.items():
+        if (output_dir(NAME) / f"{stage}.pkl").exists() or f"{NAME}_{stage}" in waiting:
+            continue
+        job = submit(f"{NAME}_{stage}", queue, ANALYSIS_MEM, f"python -m scripts.{NAME} {RUN_FLAG} {stage}\n",
+                     cpus=cores)
+        print(f"Submitted {stage} as job {job} on {queue[0]}")
+
+
 if __name__ == "__main__":
-    experiment(NAME, compute, report, QUEUE, cpus=CORES)
+    main()

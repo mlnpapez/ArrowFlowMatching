@@ -1,12 +1,17 @@
-"""R19. Does the model's probability of a recorded step flag a combination of arrows it never saw?
+"""Does the model's probability of a recorded step flag a combination of arrows it never saw?
 
-The checkpoints of ``experiment_g8`` are trained without a tenth of the move
+Paper outputs
+-------------
+* Table 24, the AUROC with which a low probability separates held-out from seen test steps.
+* The ``novelty AUROC`` row of Table 5.
+
+The checkpoints of ``experiment_5`` are trained without a tenth of the move
 signatures, with the training seeds of :data:`SEEDS`.  Each scores the 10,000 seen
 and the 10,000 held-out test steps of that split by its own probability of the
 recorded step: Arrow Flow Matching by the exact probability of the recorded
 mechanism along the order it is trained on, and Discrete FlowER by the
 probability the last head of its chains gives the recorded product, averaged over
-:data:`scripts.utils.BUDGET` chains, as in ``experiment_alternatives``.  A lower
+:data:`scripts.utils.BUDGET` chains, as in ``experiment_11``.  A lower
 probability should mark a held-out step.  The score is read whole and per
 decision, divided by the moves of the recorded mechanism and its stop, so that a
 longer mechanism is not marked for its length alone.  The report reads the AUROC
@@ -16,26 +21,25 @@ signature.
 
 Run from the repository root::
 
-    python -m scripts.experiment_novelty                    # every missing job
-    python -m scripts.experiment_novelty --run afm_g8_s1    # one checkpoint (inside a job)
-    python -m scripts.experiment_novelty --report-only      # the table
+    python -m scripts.experiment_12                    # every missing job
+    python -m scripts.experiment_12 --run afm_g8_s1    # one checkpoint (inside a job)
+    python -m scripts.experiment_12 --report-only      # the table
 
-Outputs in ``outputs/experiment_novelty``: ``steps.pkl``, one pickle per checkpoint and ``tables.md``.
+Outputs in ``outputs/experiment_12``: ``steps.pkl``, one pickle per checkpoint and ``tables.md``.
 """
 import sys
 
 import numpy as np
 from sklearn.metrics import roc_auc_score
 
-from scripts.experiment_alternatives import flower_scores
-from scripts.experiment_calibration import trajectories
-from scripts.experiment_g8 import FAST_ANY, SEEDS, done, seeded
+from scripts.experiment_11 import flower_scores
+from scripts.experiment_5 import FAST_ANY, SEEDS, done, seeded
 from scripts.utils import (
     ANALYSIS_MEM, GPU, ORDER, PAPER_PROTOCOL, REPORT_ONLY_FLAG, RUN_FLAG, family, load_model, load_results, markdown,
-    output_dir, queued, run_name, save_markdown, save_results, submit,
+    output_dir, queued, run_name, save_markdown, save_results, submit, trajectories,
 )
 
-NAME = "experiment_novelty"
+NAME = "experiment_12"
 MODELS = ("afm", f"afm{ORDER}", "flower_discrete")
 #: Every checkpoint scored: each training seed on the split, and the one trained on all data.
 KEYS = tuple(k for m in MODELS for k in (*(seeded(f"{m}_g8", s) for s in SEEDS), m))
@@ -44,7 +48,7 @@ DRAWS = 2000
 
 def steps() -> tuple[list, np.ndarray]:
     """The test steps of the split, seen and then held-out, and which are held out."""
-    split = load_results("experiment_g8", "split.pkl")
+    split = load_results("experiment_5", "split.pkl")
     seen = len(split["parts"]["seen"])
     return split["test"], np.arange(len(split["test"])) >= seen
 

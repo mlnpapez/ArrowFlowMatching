@@ -1,4 +1,15 @@
-"""G8. Move-signature split: steps whose combination of arrows never occurs in training.
+"""The move-signature split: steps whose combination of arrows never occurs in training.
+
+Paper outputs
+-------------
+* Figure 16 and Table 15, why the split is meaningful, as ``paper/figs/g8_split.tex`` and
+  ``paper/figs/g8_split_table.tex``.
+* Table 16, the retrained models against their full-data counterparts, as ``paper/figs/g8_table.tex``.
+* Figure 28, top-1 after fine-tuning on k examples of each held-out signature, as
+  ``paper/figs/g8_fewshot.tex``.
+
+Its predictions are also one of the three shifts of Table 4 and
+Figure 15, which ``experiment_6`` writes.
 
 The *move signature* of a step is the sorted multiset of ``(move type, element
 of atom i, element of atom j)`` over the moves of its decomposition
@@ -17,8 +28,7 @@ only in the head.  ELECTRO and Continuous FlowER train with their own settings
 for the same number of epochs.  Each retrained model is then fine-tuned on a few
 training steps of each held-out signature (few-shot adaptation).
 
-Every model predicts two parts of the test split under the protocol of the
-paper's table: a random sample of the steps with a kept signature (the *seen*
+Every model predicts two parts of the test split under the protocol of Table 2: a random sample of the steps with a kept signature (the *seen*
 part) and a random sample of the steps with a held-out signature (the *held-out*
 part).  The nano checkpoint of the same model trained on the full training split
 predicts the same steps.  It measures how hard the held-out steps are when their
@@ -27,13 +37,13 @@ the drop the steps cause by themselves.
 
 Run from the repository root::
 
-    python -m scripts.experiment_g8                  # every missing stage, for every model and seed
-    python -m scripts.experiment_g8 --split          # build the split and its figure (inside a job)
-    python -m scripts.experiment_g8 --run afm_g8_s1  # one checkpoint predicts both parts (inside a job)
-    python -m scripts.experiment_g8 --repredict      # rerun every prediction of the trained checkpoints
-    python -m scripts.experiment_g8 --report-only    # the split figure and the result figures
+    python -m scripts.experiment_5                  # every missing stage, for every model and seed
+    python -m scripts.experiment_5 --split          # build the split and its figure (inside a job)
+    python -m scripts.experiment_5 --run afm_g8_s1  # one checkpoint predicts both parts (inside a job)
+    python -m scripts.experiment_5 --repredict      # rerun every prediction of the trained checkpoints
+    python -m scripts.experiment_5 --report-only    # the split figure and the result figures
 
-Outputs in ``outputs/experiment_g8``: ``split.npz`` (the masks the trainings read
+Outputs in ``outputs/experiment_5``: ``split.npz`` (the masks the trainings read
 through ``data.split``), ``split_figure`` and ``split_table`` (why the split is
 meaningful), ``generalisation`` and ``generalisation_table`` (the result).
 """
@@ -44,7 +54,6 @@ from collections import Counter
 
 import numpy as np
 import scipy.sparse as sparse
-import torch
 from omegaconf import OmegaConf
 from rdkit import Chem, DataStructs
 from rdkit.Chem import rdFingerprintGenerator
@@ -52,7 +61,6 @@ from rdkit.Chem import rdFingerprintGenerator
 from chem import ELEM_LIST, canonical_match_smiles
 from data import read_steps
 from models.afm import SYMMETRIC, decompose
-from models.recon import rank_mapped
 from scripts.utils import (
     ANALYSIS_CPU, ANALYSIS_MEM, BUDGET, DATA_ROOT, DISPLAY_NAMES, FILTER, FILTERED_MODELS, GPU, MEM, ORDER, PAPER_FIGS,
     PAPER_PROTOCOL, PLACES_NOTE, PLOT, REPORT_ONLY_FLAG, ROOT, RUN_FLAG, autocast, batches, color, family, load_model,
@@ -60,7 +68,7 @@ from scripts.utils import (
     save_figure, save_results, step_matrices, submit, submit_multi_gpu,
 )
 
-NAME = "experiment_g8"
+NAME = "experiment_5"
 SPLIT_FLAG = "--split"
 SPLITS = ("train", "val", "test")
 #: The split models, the four whose process can be read as curly arrows, in the
@@ -73,7 +81,7 @@ SEEDS = (0, 1, 2)
 ROWS = (*(r for m in MODELS for r in (m, m + FILTER)[:1 + (m in FILTERED_MODELS)]), "afm" + ORDER)
 #: The training seed of the tables, the one seed every model is retrained with.
 TABLE_SEEDS = (0,)
-#: The examples per held-out signature of the paper's table, the only budget the filtered rows are predicted for.
+#: The examples per held-out signature of Table 4, the only budget the filtered rows are predicted for.
 TABLE_SHOT = 10
 #: Suffix of a model key and of its run directory for the run trained on the split.
 SUFFIX = "_g8"
@@ -104,10 +112,7 @@ FEWSHOT = ("++model.lr=1.0e-4", "++model.warmup_steps=100", "++model.min_lr_rati
 REPLAY = 20000
 #: The controlled pair: one network, one data and one recipe, two heads.
 PAIR = ("flower_discrete", "afm")
-#: The flow models whose held-out predictions are diagnosed.
-FLOW = ("flower", "flower_discrete", "afm")
 MASKS_FLAG = "--masks"
-DIAGNOSE_FLAG = "--diagnose"
 REPREDICT_FLAG = "--repredict"
 #: The training recipe Discrete FlowER takes from Arrow Flow Matching.
 RECIPE = ("devices", "max_epochs", "lr", "warmup_steps", "batch_size")
@@ -332,7 +337,7 @@ def predict(name: str) -> list[dict]:
 
 
 # ---------------------------------------------------------------------------
-# Follow-up: few-shot adaptation and the diagnosis of the held-out errors
+# Follow-up: few-shot adaptation on the held-out signatures
 # ---------------------------------------------------------------------------
 
 def shots_path(k: int):
@@ -371,35 +376,6 @@ def finetune_overrides(model: str, k: int, seed: int) -> str:
             f"+data.split={shots_path(k).relative_to(ROOT)} {' '.join(FEWSHOT)}")
 
 
-@torch.no_grad()
-def diagnose(name: str) -> list[dict]:
-    """The mapped top-1 of every held-out step and, for Arrow Flow Matching, the likelihood of the reference.
-
-    Returns
-    -------
-    list of dict
-        Per held-out step, ``top1`` (mapped top-1 product, empty when there is
-        none), ``best`` (log-probability of the most likely sampled trajectory)
-        and ``reference`` (exact log-probability of the reference trajectory,
-        NaN for a model without one).
-    """
-    network, collate, cfg = load_model(name, overrides=PAPER_PROTOCOL)
-    split = load_results(NAME, "split.pkl")
-    steps = split["test"][len(split["parts"]["seen"]):]
-    likelihood = name.startswith("afm")
-    records: list[dict] = [{} for _ in steps]
-    with autocast():
-        for group, batch in batches(steps, collate, cfg.model.get("eval_batch_size", cfg.eval_batch_size)):
-            candidates = network.mapped_candidates(batch, BUDGET)
-            ranked = rank_mapped(candidates, network.aggregate, network.hparams.rank_length_penalty)
-            reference = network.reference_log_prob(batch).cpu().numpy() if likelihood else np.full(len(group), np.nan)
-            for k, i in enumerate(group):
-                records[i] = {"top1": ranked[k][0][0] if ranked[k] else "",
-                              "best": max(score.logp for _, score in candidates[k]), "reference": float(reference[k])}
-            print(f"{name}: {sum(bool(r) for r in records)}/{len(steps)}", flush=True)
-    return records
-
-
 def selection(args: list[str]) -> tuple[list[str], list[int]]:
     """The models and training seeds a submission is restricted to, every one of each when none is named.
 
@@ -416,7 +392,7 @@ def selection(args: list[str]) -> tuple[list[str], list[int]]:
 def submit_missing(models: list[str], seeds: list[int]) -> None:
     """Submit every stage of G8 whose output is not on disk, for the given models and seeds, and the report.
 
-    The stages are the split, the full-data predictions, the diagnosis, the
+    The stages are the split, the full-data predictions, the
     training on the split, its prediction, the few-shot masks, and each few-shot
     fine-tuning with its prediction.  A stage waits for the stages it reads.
     """
@@ -444,13 +420,9 @@ def submit_missing(models: list[str], seeds: list[int]) -> None:
                     f"python train.py {model_overrides(model)} model_name={run}_k{k} seed={seed} "
                     f"{finetune_overrides(model, k, seed)}\n", gres=GPU, after=":".join(filter(None, (trained, masks))))
                 jobs += [predict_job(NAME, f"{key}_k{k}", tuned) for _ in range(not have(f"{key}_k{k}"))]
-    diagnosed = (*(m + SUFFIX for m in models if family(m) in FLOW), *(m for m in models if family(m) == "afm"))
-    jobs += [submit(f"{NAME}_diagnose_{name}", FAST_ANY, ANALYSIS_MEM, f"python -m scripts.{NAME} {DIAGNOSE_FLAG} {name}\n",
-                    gres=GPU, after=":".join(filter(None, (split, trainings.get(name, "")))))
-             for name in diagnosed if not have(f"{name}_diagnosis")]
     report = submit(f"{NAME}_report", PLOT, ANALYSIS_MEM, f"python -m scripts.{NAME} {REPORT_ONLY_FLAG}\n",
                     after=":".join(jobs), kind="afterany")
-    print(f"Submitted {len(jobs)} predictions and diagnoses with their trainings, and the report ({report})")
+    print(f"Submitted {len(jobs)} predictions with their trainings, and the report ({report})")
 
 
 def submit_predictions(experiment: str, names: list[str]) -> None:
@@ -701,89 +673,6 @@ def result_report(split: dict) -> None:
     write_table("g8_table", table)
 
 
-def predicted_signature(pair: tuple[str, str]) -> tuple | None:
-    """The signature of a predicted step, None when there is no candidate or no decomposition."""
-    return signature(pair) if pair[1] else None
-
-
-def contains(first: tuple, second: tuple) -> bool:
-    """Whether the move multiset ``first`` contains the move multiset ``second``."""
-    return not Counter(second) - Counter(first)
-
-
-#: The kinds of held-out error, in table order, with the test that picks each.
-#: A seen signature is compared with the reference signature as a multiset.
-ERRORS = (
-    ("the reactant", lambda p, t, seen, held: p == ()),
-    ("no candidate, or not writable as moves", lambda p, t, seen, held: p is None),
-    ("the right signature on other atoms", lambda p, t, seen, held: p == t),
-    ("a seen signature with every reference move and more", lambda p, t, seen, held: p in seen and contains(p, t)),
-    ("a seen signature with only some reference moves", lambda p, t, seen, held: p in seen and contains(t, p)),
-    ("a seen signature sharing some moves", lambda p, t, seen, held: p in seen and bool(Counter(p) & Counter(t))),
-    ("a seen signature sharing no move", lambda p, t, seen, held: p in seen),
-    ("another held-out signature", lambda p, t, seen, held: p in held),
-    ("a signature absent from training", lambda p, t, seen, held: True),
-)
-
-
-def error_kind(predicted: tuple | None, truth: tuple, seen: set, held: set) -> str:
-    """The first kind of :data:`ERRORS` a wrong prediction falls into."""
-    return next(name for name, test in ERRORS if test(predicted, truth, seen, held))
-
-
-def diagnosis_report(split: dict) -> None:
-    """What the flow models predict when they miss a held-out step, and how likely Arrow Flow Matching finds the reference."""
-    names = [n for n in (*(m + SUFFIX for m in FLOW), "afm") if (output_dir(NAME) / f"{n}_diagnosis.pkl").exists()]
-    if not names:
-        return
-    first = len(split["parts"]["seen"])
-    steps, truth = split["test"][first:], split["signature"]["held-out"]
-    products = split["product"][first:]
-    held = split["held"]
-    seen = {s for s in split["counts"] if s not in held}
-    columns, likelihood = {}, {}
-    for name in names:
-        records = load_results(NAME, f"{name}_diagnosis.pkl")
-        top = pmap(canonical_match_smiles, [r["top1"] for r in records], 64)
-        right = np.array([t == g for t, g in zip(top, products)])
-        other = np.array([t in b for t, b in zip(top, recorded(split)[first:])]) & ~right
-        wrong = np.nonzero(~right)[0]
-        predicted = pmap(predicted_signature, [(steps[i][0], records[i]["top1"]) for i in wrong], 64)
-        kinds = Counter(error_kind(p, truth[i], seen, held) for p, i in zip(predicted, wrong))
-        columns[name] = (right.mean(), {kind: kinds[kind] / len(steps) for kind, _ in ERRORS}, other.mean())
-        gap = np.array([r["reference"] - r["best"] for r in records])
-        likelihood[name] = (gap, right)
-    label = lambda n: DISPLAY_NAMES[max((m for m in MODELS if n.startswith(m)), key=len)] + (
-        "" if n.endswith(SUFFIX) else ", full training split")
-    rows = ["correct top-1 & " + " & ".join(f"{100 * columns[n][0]:.1f}" for n in names) + r" \\",
-            "wrong top-1 that is another product recorded for the reactant & "
-            + " & ".join(f"{100 * columns[n][2]:.1f}" for n in names) + r" \\ \midrule"]
-    rows += [f"{kind} & " + " & ".join(f"{100 * columns[n][1][kind]:.1f}" for n in names) + r" \\"
-             for kind, _ in ERRORS]
-    tuned = [n for n in names if n.startswith("afm")]
-    rows += [r"\midrule \multicolumn{" + str(len(names) + 1) + r"}{@{}l}{Arrow Flow Matching, reference trajectory} \\"]
-    rows += [rf"{text} & " + " & ".join(value(*likelihood[n]) if n in tuned else "" for n in names) + r" \\"
-             for text, value in (
-                 ("median log-likelihood gap, correct steps", lambda g, r: f"{np.median(g[r]):.2f}"),
-                 ("median log-likelihood gap, wrong steps", lambda g, r: f"{np.median(g[~r]):.2f}"),
-                 (r"wrong steps with a gap above $-\log 10$", lambda g, r: f"{100 * np.mean(g[~r] > -np.log(10)):.1f}"),
-                 ("wrong steps with a gap above zero", lambda g, r: f"{100 * np.mean(g[~r] > 0):.1f}"),
-             )]
-    table = (r"\begin{tabular}{@{}l" + "r" * len(names) + r"@{}}\toprule share of held-out steps (\%) & "
-             + " & ".join(rf"\rotatebox{{60}}{{{label(n)}}}" for n in names) + r" \\ \midrule "
-             + " ".join(rows) + r" \bottomrule\end{tabular}")
-    caption = (
-        rf"What the flow models predict on the {len(steps):,} held-out test steps of the move-signature split, by the "
-        r"signature of their top-1 candidate. A wrong top-1 falls into the first kind that fits it. A seen signature "
-        r"occurs in training, and it is compared with the reference signature move by move. "
-        r"The last rows compare, for Arrow Flow Matching, the exact log-likelihood of the reference trajectory with "
-        r"that of the most likely of the ten sampled trajectories. A gap above zero means that the model gives the "
-        r"reference more probability than anything it sampled. The top-1 is drawn anew here, so its accuracy can "
-        r"differ slightly from the main table."
-    )
-    save_figure(output_dir(NAME) / "diagnosis_table", table, caption, "14cm")
-
-
 def fewshot_report(split: dict) -> None:
     """Held-out and seen top-1 of every model against the examples per held-out signature, averaged over the seeds.
 
@@ -829,7 +718,6 @@ def report() -> None:
     split = load_results(NAME, "split.pkl")
     split_report(split)
     result_report(split)
-    diagnosis_report(split)
     fewshot_report(split)
 
 
@@ -841,8 +729,6 @@ def main() -> None:
         split_report(split)
     elif args[:1] == [RUN_FLAG]:
         save_results(NAME, predict(args[1]), f"{args[1]}.pkl")
-    elif args[:1] == [DIAGNOSE_FLAG]:
-        save_results(NAME, diagnose(args[1]), f"{args[1]}_diagnosis.pkl")
     elif args[:1] == [MASKS_FLAG]:
         shot_masks()
     elif args[:1] == [REPREDICT_FLAG]:

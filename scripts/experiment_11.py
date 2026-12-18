@@ -1,10 +1,15 @@
-"""R17. Probabilities of alternative mechanisms, each model scoring the same alternatives.
+"""Probabilities of alternative mechanisms, each model scoring the same alternatives.
+
+Paper outputs
+-------------
+* Table 23, the alternatives of a step and the arrows of wrong top-1 mechanisms.
+* The ``first wrong arrow found / calibration error`` row of Table 5.
 
 Both models score the same alternatives with their own probability: Arrow Flow
 Matching the exact probability of the product's trajectory along the order it is
 trained on, and Discrete FlowER the probability the last head of each of its ten
 chains gives the product's matrix, averaged over the chains
-(``experiment_calibration``).  Discrete FlowER + filter + resample, the third
+(:func:`scripts.utils.denoised`).  Discrete FlowER + filter + resample, the third
 model, scores the same alternatives with the first ten of :data:`FILTER_DRAWS`
 chains that pass the filter.  On the random test steps of the analysis subset:
 
@@ -28,11 +33,11 @@ The steps and the reactants are split into :data:`SHARDS` parts, one GPU job eac
 
 Run from the repository root::
 
-    python -m scripts.experiment_alternatives                 # every missing shard
-    python -m scripts.experiment_alternatives --run 2         # one shard (inside a job)
-    python -m scripts.experiment_alternatives --report-only   # the tables
+    python -m scripts.experiment_11                 # every missing shard
+    python -m scripts.experiment_11 --run 2         # one shard (inside a job)
+    python -m scripts.experiment_11 --report-only   # the tables
 
-Outputs in ``outputs/experiment_alternatives``: one pickle per shard and ``tables.md``.
+Outputs in ``outputs/experiment_11``: one pickle per shard and ``tables.md``.
 """
 import os
 import random
@@ -46,16 +51,15 @@ from scipy.special import logsumexp
 from chem import canonical_match_smiles, product_mapped_smiles_from_be
 from data import read_steps
 from models.recon import canonicalize, passes, reconstruct
-from scripts.experiment_budget import ranked, steps_of
-from scripts.experiment_calibration import auroc, denoised, ece, trajectories
-from scripts.experiment_g8 import FAST_ANY
+from scripts.experiment_9 import ranked, steps_of
+from scripts.experiment_5 import FAST_ANY
 from scripts.utils import (
-    AFM, ANALYSIS_MEM, BUDGET, DATA_ROOT, FILTER, FILTER_DRAWS, GPU, ORDER_FLAG, PAPER_PROTOCOL, REPORT_ONLY_FLAG, RUN_FLAG, VARIANT, autocast, batches,
-    candidate_flags, load_model, load_results, markdown, output_dir, pmap, queued, save_markdown, save_results,
-    step_matrices, submit,
+    AFM, ANALYSIS_MEM, BUDGET, DATA_ROOT, FILTER, FILTER_DRAWS, GPU, ORDER_FLAG, PAPER_PROTOCOL, REPORT_ONLY_FLAG,
+    RUN_FLAG, VARIANT, auroc, autocast, batches, candidate_flags, denoised, ece, load_model, load_results, markdown,
+    output_dir, pmap, queued, save_markdown, save_results, step_matrices, submit, trajectories,
 )
 
-NAME = "experiment_alternatives"
+NAME = "experiment_11"
 #: The output folder, :data:`NAME` with the variant of Arrow Flow Matching it reads.
 OUT = NAME + VARIANT
 MODELS = ("afm", "flower_discrete", "flower_discrete" + FILTER)
