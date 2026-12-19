@@ -84,9 +84,10 @@ from scripts.experiment_5 import FAST_ANY
 from scripts.utils import (
     AFM, ANALYSIS_CPU, ANALYSIS_GPU, ANALYSIS_MEM, ARROW_SEEDS, BA, BB, BUDGET, CHEMIST_GROUPS, CO, DEVICE, FILTER,
     FILTER_DRAWS, GPU, HO, LB, NATIVE_RUNS, NATIVE_SOURCES, ORDER_FLAG, PAPER_PROTOCOL, PLACES_NOTE,
-    REPORT_ONLY_FLAG, RUN_FLAG, VARIANT, Scene, afm_trace, autocast, batches, chemist_form, expand, family,
-    finetuned, load_dump, load_model, load_results, load_truth, markdown, native_sources, output_dir,
-    path_arrows, pmap, prefix_states, queued, ranked_cells, save_drawing, save_figure, save_markdown, save_results,
+    REPORT_ONLY_FLAG, RUN_FLAG, VARIANT, Scene, afm_trace, autocast, batches, change_moves, chemist_form,
+    expand, family, finetuned, load_dump, load_model, load_results, load_truth, markdown, native_sources,
+    output_dir, path_arrows, pmap, prefix_states, queued, ranked_cells, save_drawing, save_figure,
+    save_markdown, save_results,
     seeded, stacked_rows, step_matrices, submit, symmetry_classes, top1_mapped, trajectory_tikz, up_to_symmetry,
 )
 

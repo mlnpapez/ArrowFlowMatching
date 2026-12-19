@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://openreview.net/forum?id=XXXXXXXX"><img alt="Paper" src="https://img.shields.io/badge/ICLR%202027-paper-B31B1B?style=flat-square&logo=openreview&logoColor=white"></a>
+  <a href="https://openreview.net/forum?id=4JKZDLeJC2"><img alt="Paper" src="https://img.shields.io/badge/ICLR%202027-paper-B31B1B?style=flat-square&logo=openreview&logoColor=white"></a>
   <a href="https://huggingface.co/mlnpapez"><img alt="Models" src="https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-checkpoints-FFD21E?style=flat-square"></a>
   <a href="https://pytorch.org"><img alt="PyTorch" src="https://img.shields.io/badge/PyTorch-2.10-EE4C2C?style=flat-square&logo=pytorch&logoColor=white"></a>
   <img alt="Python" src="https://img.shields.io/badge/Python-3.12-3776AB?style=flat-square&logo=python&logoColor=white">
@@ -273,7 +273,7 @@ scripts/               Cluster settings, one script per experiment, and the rele
                and \v{S}m\'{i}dl, V\'{a}clav and Pevn\'{y}, Tom\'{a}\v{s}},
   booktitle = {International Conference on Learning Representations},
   year      = {2027},
-  url       = {https://openreview.net/forum?id=XXXXXXXX}
+  url       = {https://openreview.net/forum?id=4JKZDLeJC2}
 }
 ```
 

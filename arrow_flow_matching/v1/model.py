@@ -239,6 +239,7 @@ class ArrowFlowMatchingNet(
     PyTorchModelHubMixin,
     library_name="arrow-flow-matching",
     repo_url="https://github.com/mlnpapez/ArrowFlowMatching",
+    paper_url="https://openreview.net/forum?id=4JKZDLeJC2",
     license="mit",
     tags=["chemistry", "reaction-mechanism", "curly-arrows", "retrosynthesis"],
 ):

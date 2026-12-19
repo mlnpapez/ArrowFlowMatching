@@ -49,7 +49,7 @@ CITATION = r"""@inproceedings{papez2027arrow,
                and \v{S}m\'{i}dl, V\'{a}clav and Pevn\'{y}, Tom\'{a}\v{s}},
   booktitle = {International Conference on Learning Representations},
   year      = {2027},
-  url       = {https://openreview.net/forum?id=XXXXXXXX}
+  url       = {https://openreview.net/forum?id=4JKZDLeJC2}
 }"""
 
 CARD = """---
@@ -139,6 +139,8 @@ products for the same reactant often enough that no deterministic model can pass
 * **Built with.** `arrow-flow-matching` {package}, PyTorch {torch}, RDKit {rdkit}.
   The validity table travels inside `model.safetensors`, so the stop rule does
   not depend on the RDKit a reader happens to have.
+* **Paper.** [Arrow Flow Matching for Reaction Mechanisms](https://openreview.net/forum?id=4JKZDLeJC2),
+  ICLR 2027.
 * **Code and full results.** <https://github.com/mlnpapez/ArrowFlowMatching>
 
 ## Citation
