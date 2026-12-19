@@ -8,6 +8,7 @@ is uploaded.
     python -m scripts.release                  # every width, into outputs/release
     python -m scripts.release nano base        # only some
     python -m scripts.release --push           # upload, after `hf auth login`
+    python -m scripts.release --push --private # upload to repositories only you can see
 
 The script needs no GPU and reads nothing but the checkpoints and the metrics
 already in ``outputs/runs``.
@@ -108,6 +109,33 @@ leaving as a lone pair on carbon 6, the pair closing the double bond to carbon 7
 and the bond from carbon 7 to bromine 8 leaving with the bromide.  The numbers are
 atom map numbers of the reactant you passed in.
 
+## What to feed it
+
+**Give it every atom the step needs.**  The model redistributes electrons over the
+atoms you hand it and can neither add one nor remove one, so a proton source, a
+counterion or a solvent molecule that takes part has to be in the reactant.  Leave
+the water out of a hydrolysis and the model cannot write the step that uses it.
+
+Atoms carry map numbers 1..N with every hydrogen explicit, which is the form the
+training data uses and the form `remap_smiles` produces from any SMILES.  The
+arrows come back numbered in that same map.
+
+The model loads on the CPU.  Move it with `model.to("cuda")` for anything past a
+handful of molecules, and pass a whole list at once, since one call over 64
+reactants costs far less than 64 calls over one.
+
+Molecules are built from the 64 elements of
+`arrow_flow_matching.chem.ELEM_LIST`, and one outside that set stops at
+featurisation.
+
+## Intended use and limits
+
+This model proposes one elementary step of a mechanism, with the arrows that
+produced it, and it is trained on a single mechanistic dataset of organic and
+organometallic chemistry.  Conservation and validity hold for every candidate by
+construction.  Whether a step is the one a flask would take is a question for the
+reader, so treat what comes back as a proposal for a chemist to check.
+
 ## This checkpoint
 
 {params} parameters, trained for {epochs} epochs on the mechanistic dataset of
@@ -132,6 +160,8 @@ products for the same reactant often enough that no deterministic model can pass
 * **Input format.** Atom-mapped SMILES with every hydrogen explicit and map
   numbers 1..N, which is what the training data uses.  `remap_smiles` puts any
   SMILES into that form.
+* **Sampling.** `decode="sample"` draws from the model, so two runs differ unless
+  you seed `torch` yourself.  `decode="beam"` is deterministic.
 * **Architecture version.** `{version}`, recorded in `config.json`.  The package
   keeps every version it has ever released, so this checkpoint keeps loading.
 * **Data.** The mechanistic dataset released with FlowER (Joung et al., *Nature*
@@ -211,13 +241,25 @@ def write(size: str, counts: dict[str, int]) -> Path:
     return folder
 
 
-def push(folder: Path, size: str) -> None:
-    """Upload one release folder to its Hub repository."""
+def push(folder: Path, size: str, private: bool) -> None:
+    """Upload one release folder to its Hub repository.
+
+    Parameters
+    ----------
+    folder : Path
+        The folder :func:`write` produced.
+    size : str
+        The width, which names the repository.
+    private : bool
+        Whether a repository this call creates is visible to its owner alone.
+        The visibility of a repository that already exists is left as it is, so
+        a staged release is made public on the Hub and not from here.
+    """
     from huggingface_hub import HfApi
 
     repo = REPO.format(size=size)
     api = HfApi()
-    api.create_repo(repo, repo_type="model", exist_ok=True)
+    api.create_repo(repo, repo_type="model", exist_ok=True, private=private)
     api.upload_folder(folder_path=str(folder), repo_id=repo, repo_type="model")
     print(f"       pushed to https://huggingface.co/{repo}", flush=True)
 
@@ -225,6 +267,7 @@ def push(folder: Path, size: str) -> None:
 def main(args: list[str]) -> None:
     """Write, and optionally upload, the release folder of each requested width."""
     uploading = "--push" in args
+    private = "--private" in args
     sizes = [a for a in args if a in SIZES["afm"]] or list(SIZES["afm"])
     # Every card carries the whole ladder, so every width's parameter count is
     # read off the metrics the evaluation already recorded.
@@ -232,7 +275,7 @@ def main(args: list[str]) -> None:
     for size in sizes:
         folder = write(size, counts)
         if uploading:
-            push(folder, size)
+            push(folder, size, private)
 
 
 if __name__ == "__main__":
