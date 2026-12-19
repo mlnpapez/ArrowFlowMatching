@@ -91,10 +91,14 @@ def polygon(points, fill=INK):
 
 
 def wrap(body: str, width: float, size: float) -> list[str]:
-    """Greedily break ``body`` into lines no wider than ``width`` at ``size``."""
+    """Greedily break ``body`` into lines no wider than ``width`` at ``size``.
+
+    Only a plain space breaks a line, so a no-break space (``\u00a0``) keeps two
+    words on one line and spares the reader a last line holding one short word.
+    """
     per = size * 0.515
     lines, current = [], ""
-    for word in body.split():
+    for word in body.split(" "):
         trial = f"{current} {word}".strip()
         if len(trial) * per <= width:
             current = trial
@@ -279,10 +283,28 @@ MOVES = [("lone \u2192 bond", "O\u2192H", "(\u22122,  0, +1)"),
          ("bond \u2192 lone", "C\u2192Br", "( 0, +2, \u22121)")]
 
 #: The whole alphabet, for the panel that lists it.
-ALPHABET = [("lone \u2192 bond", "(\u22122,  0, +1)", INDIGO),
-            ("bond \u2192 lone", "( 0, +2, \u22121)", INDIGO),
-            ("homolysis", "(+1, +1, \u22121)", CYAN),
-            ("colligation", "(\u22121, \u22121, +1)", CYAN)]
+ALPHABET = [("lone \u2192 bond", ("\u22122", "0", "+1"), INDIGO),
+            ("bond \u2192 lone", ("0", "+2", "\u22121"), INDIGO),
+            ("homolysis", ("+1", "+1", "\u22121"), CYAN),
+            ("colligation", ("\u22121", "\u22121", "+1"), CYAN)]
+
+
+def triple(right, y, values, size=10.5, fill=MUTED, cell=20):
+    """One row of increments, each number right-aligned in its own cell.
+
+    The cells are set by position, so the numbers, the commas and the brackets
+    line up down the panel whichever font the reader's machine has.
+    """
+    width = 6 + 3 * (cell + 5)
+    x = right - width
+    body = [text(x, y, "(", size, 500, fill)]
+    edge = x + 6
+    for i, value in enumerate(values):
+        edge += cell
+        body.append(text(edge, y, value, size, 500, fill, "end", MONO))
+        body.append(text(edge + 1, y, "," if i < 2 else ")", size, 500, fill))
+        edge += 5
+    return body
 
 
 def seat(cx, cy, key, angle, pad):
@@ -399,8 +421,8 @@ def abstract() -> str:
     body += card(48, 550, 262, 172, "The alphabet is four moves.", INDIGO, size=13.5)
     for i, (name, increments, colour) in enumerate(ALPHABET):
         y = 620 + i * 19
-        body += [text(48 + PAD, y, name, 11.5, 700, colour),
-                 text(48 + 262 - PAD, y, increments, 10.5, 500, MUTED, "end", MONO)]
+        body += [text(48 + PAD, y, name, 11.5, 700, colour)]
+        body += triple(48 + 262 - PAD, y, increments)
     body += paragraph(48 + PAD, 710, "Each move is undone by another.", 262 - 2 * PAD, 10.5, FAINT, 13)
 
     body += card(330, 550, 262, 172, "Every move cancels in electrons.", TEAL, size=13.5)
@@ -413,7 +435,7 @@ def abstract() -> str:
     body += card(612, 550, 262, 172, "A chain stops only at a molecule.", AMBER, size=13.5)
     body += paragraph(612 + PAD, 620, "An atom may stop with the lone pairs and bonds that 9,580 "
                       "enumerated (element, lone pairs, bonds) triples allow. Until every atom "
-                      "does, the stop class carries no probability at all.", 262 - 2 * PAD, 11,
+                      "does, the stop class carries no probability at\u00a0all.", 262 - 2 * PAD, 11,
                       MUTED, 14)
 
     body += card(894, 550, 258, 172, "Measured on the test split.", ROSE, size=13.5)
@@ -423,8 +445,6 @@ def abstract() -> str:
         y = 620 + i * 19
         body += [text(894 + PAD, y, label, 10.5, 500, MUTED),
                  text(894 + 258 - PAD, y, value, 11, 700, TEAL, "end", MONO)]
-    body += paragraph(894 + PAD, 706, "All five widths, within 0.004 of the best top-1.",
-                      258 - 2 * PAD, 10.5, FAINT, 13)
 
     return svg(w, h, body, "Arrow Flow Matching. One elementary step written as four curly arrows "
                "and as the four bond-electron matrices they move through, with the four-move "
