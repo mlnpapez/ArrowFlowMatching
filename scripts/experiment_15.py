@@ -63,9 +63,9 @@ import torch
 from openbabel import openbabel as ob
 from rdkit import Chem
 
-from chem import canonical_match_smiles
+from arrow_flow_matching.chem import canonical_match_smiles
 from data import read_steps
-from models.recon import canonicalize
+from arrow_flow_matching.recon import canonicalize
 from scripts.dump import afm_candidates
 from scripts.experiment_5 import LONG_ANY
 from scripts.experiment_9 import variants

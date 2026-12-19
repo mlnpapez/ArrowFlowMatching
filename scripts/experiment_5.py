@@ -58,7 +58,7 @@ from omegaconf import OmegaConf
 from rdkit import Chem, DataStructs
 from rdkit.Chem import rdFingerprintGenerator
 
-from chem import ELEM_LIST, canonical_match_smiles
+from arrow_flow_matching.chem import ELEM_LIST, canonical_match_smiles
 from data import read_steps
 from models.afm import SYMMETRIC, decompose
 from scripts.utils import (

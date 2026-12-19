@@ -43,23 +43,21 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from chem import ELEM_LIST, product_mapped_smiles_from_be
-from models.base import BaseMechModel, Score
-from models.flower import _SAMPLE_BUDGET, RelAttentionLayer, timestep_embedding
-from models.recon import MappedCandidates, reconstruct
+from arrow_flow_matching.attention import (
+    NUM_BOND_CODES,
+    NUM_BOND_VALUES,
+    NUM_LONE_CODES,
+    NUM_LONE_VALUES,
+    RelAttentionLayer,
+    _SAMPLE_BUDGET,
+    timestep_embedding,
+)
+from arrow_flow_matching.chem import ELEM_LIST, product_mapped_smiles_from_be
+from arrow_flow_matching.recon import reconstruct
+from arrow_flow_matching.ranking import Score
+from models.base import BaseMechModel
+from models.recon import MappedCandidates
 
-#: Bond-order alphabet of an off-diagonal entry: 0 (no bond) .. 3 (triple).
-NUM_BOND_VALUES = 4
-#: Lone-pair electron alphabet of a diagonal entry: 0 .. 14 electrons (the widest
-#: range the dataset uses; the off-diagonal alphabet above is likewise exact).
-NUM_LONE_VALUES = 15
-#: Joint (reactant, current) code of an off-diagonal entry, which is what the
-#: pairwise input of the network carries.  It gives the encoder both where the
-#: bridge stands and where it started, so it can see which entries it has
-#: already flipped.
-NUM_BOND_CODES = NUM_BOND_VALUES * NUM_BOND_VALUES
-#: The same joint code for a diagonal entry.
-NUM_LONE_CODES = NUM_LONE_VALUES * NUM_LONE_VALUES
 #: Logit given at initialisation to "the endpoint equals the current value".
 #:
 #: Under a bridge whose source is the reactant, the endpoint of all but a handful

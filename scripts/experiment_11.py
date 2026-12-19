@@ -48,9 +48,9 @@ import numpy as np
 import torch
 from scipy.special import logsumexp
 
-from chem import canonical_match_smiles, product_mapped_smiles_from_be
+from arrow_flow_matching.chem import canonical_match_smiles, product_mapped_smiles_from_be
 from data import read_steps
-from models.recon import canonicalize, passes, reconstruct
+from arrow_flow_matching.recon import canonicalize, passes, reconstruct
 from scripts.experiment_9 import ranked, steps_of
 from scripts.experiment_5 import FAST_ANY
 from scripts.utils import (

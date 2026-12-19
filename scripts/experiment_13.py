@@ -42,7 +42,7 @@ import numpy as np
 import torch
 
 from data import read_steps
-from models.recon import passes, rank_mapped
+from arrow_flow_matching.recon import passes, rank_mapped
 from scripts.utils import (
     ANALYSIS_MEM, DATA_ROOT, FILTER, GPU, INCREMENT, ORDER, PAPER_PROTOCOL, REPORT_ONLY_FLAG, RUN_FLAG, SEARCH,
     count_rows, family,

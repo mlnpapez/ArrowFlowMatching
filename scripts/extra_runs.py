@@ -30,7 +30,7 @@ import sys
 
 import numpy as np
 
-from chem import canonical_match_smiles
+from arrow_flow_matching.chem import canonical_match_smiles
 from data import read_steps
 from scripts.experiment_9 import EULER, LENGTH, MATCHED, MATCHED_STEPS, NAME as COST, ORDERS, TIMING
 from scripts.experiment_5 import AFM_CONFIG, FAST_ANY, MASKS_FLAG, PAIR, PART_STEPS, SPLITS, done, recipe, signature

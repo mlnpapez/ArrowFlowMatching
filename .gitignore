@@ -15,4 +15,4 @@ CLAUDE.md
 
 paper
 docs
-models/local_table.npy
+.ruff_cache

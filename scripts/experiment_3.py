@@ -67,9 +67,18 @@ import numpy as np
 import pandas as pd
 import torch
 
-from chem import apply_changes, canonical_match_smiles, electro_path_to_changes
-from models.afm import BOND_TO_LONE, COLLIGATION, HOMOLYSIS, LONE_TO_BOND, NUM_MOVES, _order, _real, scatter_moves
-from models.recon import passes
+from arrow_flow_matching.chem import apply_changes, canonical_match_smiles, electro_path_to_changes
+from models.afm import (
+    BOND_TO_LONE,
+    COLLIGATION,
+    HOMOLYSIS,
+    LONE_TO_BOND,
+    NUM_MOVES,
+    _real,
+    order_moves,
+    scatter_moves,
+)
+from arrow_flow_matching.recon import passes
 from scripts.chemist_arrows import NAME as CHEMIST, PMECHDB
 from scripts.experiment_5 import FAST_ANY
 from scripts.utils import (
@@ -169,13 +178,14 @@ def afm_routes(key: str, steps: list, drawn: list[Counter], classes: list[np.nda
     distinct mechanisms it considers, each with its best trajectory score.
     """
     network, collate, _ = load_model(key, overrides=PAPER_PROTOCOL)
-    # Many small batches of varying size: the uncompiled encoder avoids a
-    # recompilation per shape and runs the same on a GPU or on a CPU node.
-    network.encoder = network.encoder._orig_mod
+    # Many small batches of varying size: an analysis script leaves the encoder
+    # uncompiled, which avoids a recompilation per shape and runs the same on a
+    # GPU or on a CPU node.
     out = [{} for _ in steps]
     with autocast():
         for group, batch in batches(steps, collate, 8):
-            ordered = [_order(step_matrices(*steps[i][:2])[1], list(expand(drawn[i]).elements())) for i in group]
+            ordered = [order_moves(step_matrices(*steps[i][:2])[1], list(expand(drawn[i]).elements()))
+                       for i in group]
             routes = [r or [] for r in ordered]
             counts = torch.as_tensor([len(r) for r in routes], device=DEVICE)
             padded = np.zeros((len(routes), max(1, int(counts.max())), 3), dtype=np.int64)

@@ -46,8 +46,8 @@ from rdkit.Chem import rdDepictor
 from torch.utils.data import DataLoader
 
 import models  # noqa: F401  registers all model classes
-from utils import _flags, composition
-from chem import (
+from arrow_flow_matching.chem import composition, conservation_flags
+from arrow_flow_matching.chem import (
     ELEM_LIST, atom_types_and_be, canonical_match_smiles, extract_changes, mol_from_mapped_smiles,
     electro_path_to_changes, product_mapped_smiles_from_be, round_be_matrix,
 )
@@ -57,7 +57,7 @@ from models.afm import (
     _beam_step, _real, apply_move, decompose, in_sector, local_table, odd_moves, pair_moves, scatter_moves,
 )
 from models.flower import _SAMPLE_BUDGET
-from models.recon import reconstruct
+from arrow_flow_matching.recon import reconstruct
 from models.utils import CollateElectro, CollateReactronFaithful
 
 RDLogger.DisableLog("rdApp.*")
@@ -1141,7 +1141,7 @@ def result_record(result, reactant: str) -> dict:
         :func:`utils.compute_metrics` counts them).
     """
     source = composition(reactant)
-    flags = np.array([_flags(source, composition(a) if a else None) for a in result.attempts], dtype=float)
+    flags = np.array([conservation_flags(source, composition(a) if a else None) for a in result.attempts], dtype=float)
     return {
         "ranked": [s for s, _ in result.ranked], "mapped": None,
         "scores": [float(v) for _, v in result.ranked],
@@ -1354,7 +1354,7 @@ def _entropy(log_probs: torch.Tensor) -> torch.Tensor:
 def afm_trace(model, batch: dict, width: int, forced: int = 0) -> list[list[dict]]:
     """Beam search of Arrow Flow Matching that keeps every hypothesis' trajectory.
 
-    The search is :meth:`models.afm.ArrowFlowMatching._rollout`, step for step,
+    The search is :meth:`arrow_flow_matching.v1.ArrowFlowMatchingNet.rollout`, step for step,
     with one addition: at every position it records the chosen class, the row it
     was expanded from, the entropy and the three most probable classes of the
     masked head, and whether stopping was admissible.  Back-tracking the parents
@@ -2399,7 +2399,7 @@ def candidate_flags(task: tuple[str, list[str]]) -> list[tuple[bool, bool, bool,
     """
     reactant, candidates = task
     source = composition(reactant)
-    return [_flags(source, composition(c) if c else None) for c in candidates]
+    return [conservation_flags(source, composition(c) if c else None) for c in candidates]
 
 
 #: The largest shell of hydrogen and of the second period, in electrons.

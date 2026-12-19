@@ -21,7 +21,12 @@ import torch
 from lightning.pytorch.callbacks import EarlyStopping, ModelCheckpoint, TQDMProgressBar
 from rdkit import Chem
 
-from chem import canonical_match_smiles
+from arrow_flow_matching.chem import (
+    FAILED_FLAGS,
+    canonical_match_smiles,
+    composition,
+    conservation_flags,
+)
 
 
 def ignore_warnings() -> None:
@@ -183,32 +188,6 @@ def pathway_ids(evals: list[StepEval]) -> list[tuple]:
     return [union.find((ev.seq_idx, canonical[ev.reactant])) for ev in evals]
 
 
-def composition(smiles: str) -> tuple[Counter, Counter, int] | None:
-    """Return ``(heavy_counter, all_atom_counter, electron_count)`` for a SMILES.
-
-    Parameters
-    ----------
-    smiles : str
-        Any SMILES string.
-
-    Returns
-    -------
-    tuple or None
-        Heavy-atom multiset, all-atom multiset and total valence electrons, or
-        ``None`` if ``smiles`` is unparseable.
-    """
-    mol = Chem.MolFromSmiles(smiles)
-    if mol is None:
-        return None
-    for atom in mol.GetAtoms():
-        atom.SetAtomMapNum(0)
-    with_h = Chem.AddHs(mol)
-    heavy = Counter(atom.GetSymbol() for atom in with_h.GetAtoms() if atom.GetAtomicNum() > 1)
-    all_atoms = Counter(atom.GetSymbol() for atom in with_h.GetAtoms())
-    valence = sum(_PERIODIC_TABLE.GetNOuterElecs(atom.GetAtomicNum()) for atom in with_h.GetAtoms())
-    charge = sum(atom.GetFormalCharge() for atom in with_h.GetAtoms())
-    return heavy, all_atoms, valence - charge
-
 
 #: Rank returned for a target the model never produced.  Larger than any ``k``
 #: the curves are read at, so it fails every one of them.
@@ -331,30 +310,6 @@ AGGREGATIONS = ("micro", "macro")
 #: Which of a step's predictions are scored: all of them, or the reported one.
 SELECTIONS = ("meank", "top1")
 
-_FAILED = (False, False, False, False)
-
-
-def _flags(reactant: tuple, product: tuple | None) -> tuple[bool, bool, bool, bool]:
-    """Score one prediction as ``(validity, electron, heavy_atom, proton)`` flags.
-
-    Following FlowER's protocol an unparseable prediction fails every metric, which
-    is what keeps the four flags on a common denominator.
-
-    Parameters
-    ----------
-    reactant : tuple
-        Reactant composition from :func:`composition`.
-    product : tuple or None
-        Predicted product composition, ``None`` when unparseable.
-
-    Returns
-    -------
-    tuple of bool
-        One flag per entry of :data:`METRICS`.
-    """
-    return _FAILED if product is None else (
-        True, reactant[2] == product[2], reactant[0] == product[0], reactant[1] == product[1]
-    )
 
 
 def _pool(groups: list[list[tuple]]) -> dict[str, list[float]]:
@@ -501,8 +456,8 @@ def compute_metrics(evals: list[StepEval], max_k: int = 10) -> dict:
     top1: list[list[tuple]] = []
     for ev in evals:
         reactant = _comp(ev.reactant)
-        meank.append([_flags(reactant, _comp(smiles)) for smiles in ev.attempts])
-        top1.append([_flags(reactant, _comp(ev.ranked[0])) if ev.ranked else _FAILED])
+        meank.append([conservation_flags(reactant, _comp(smiles)) for smiles in ev.attempts])
+        top1.append([conservation_flags(reactant, _comp(ev.ranked[0])) if ev.ranked else FAILED_FLAGS])
 
     pooled = {"meank": _pool(meank), "top1": _pool(top1)}
     return {
@@ -854,7 +809,7 @@ def rollout_accuracy(model, collate, pathways: list[Pathway], max_k: int = 10) -
             for rank, (mapped, score) in enumerate(candidates[:max_k]):
                 canonical = canonical_match_smiles(mapped)
                 child = _composition(canonical)
-                kept = all(_flags(node.composition, child))
+                kept = all(conservation_flags(node.composition, child))
                 counts["candidates"] += 1
                 counts["flawed"] += not kept
                 worst = max(node.worst, rank)

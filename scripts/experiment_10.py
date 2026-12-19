@@ -46,9 +46,9 @@ import sys
 import numpy as np
 import torch
 
-from chem import canonical_match_smiles
+from arrow_flow_matching.chem import canonical_match_smiles
 from models.afm import SYMMETRIC
-from models.recon import canonicalize
+from arrow_flow_matching.recon import canonicalize
 from scripts.experiment_9 import ranked, steps_of
 from scripts.dump import afm_candidates
 from scripts.experiment_5 import FAST_ANY
@@ -157,8 +157,8 @@ def afm_edits(steps: list) -> dict:
     """Per step the recorded move fixed and the free and steered candidates, and the what-if move and product."""
     order, collate, cfg = load_model("afm_order", overrides=(*PAPER_PROTOCOL, "model.collate_fn.random_order=true"))
     paper, plain, _ = load_model(AFM, overrides=PAPER_PROTOCOL)
-    # The traced roll-outs vary in shape, so the uncompiled encoder spares a recompilation per shape, as in experiment_7.
-    paper.encoder = paper.encoder._orig_mod
+    # The traced roll-outs vary in shape, and an analysis script leaves the encoder
+    # uncompiled, which spares a recompilation per shape.
     size = cfg.model.get("eval_batch_size", cfg.eval_batch_size)
     out = {k: [None] * len(steps) for k in ("fixed", "free", "steered", "whatif", "whatif_product")}
     with autocast():

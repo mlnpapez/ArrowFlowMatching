@@ -10,9 +10,10 @@ from __future__ import annotations
 import torch
 from torch import nn
 
-from chem import SmilesVocab, represent
-from models.base import BaseMechModel, Score, StepResult, make_step_result
-from models.recon import canonicalize
+from arrow_flow_matching.chem import SmilesVocab, represent
+from arrow_flow_matching.ranking import Score, StepResult, make_step_result
+from models.base import BaseMechModel
+from arrow_flow_matching.recon import canonicalize
 from models.utils import SmilesDecoder, TokenEmbedding, _pad, cached_beam_search
 
 _EVAL_CHUNK = 64  #: inputs per cached beam-search call; bounds the KV-cache footprint

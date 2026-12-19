@@ -23,7 +23,7 @@ import lightning.pytorch as pl
 from omegaconf import DictConfig
 from torch.utils.data import DataLoader, Dataset, Sampler
 
-from chem import tokenize_smiles
+from arrow_flow_matching.chem import tokenize_smiles
 from models.utils import _loader_kwargs
 
 

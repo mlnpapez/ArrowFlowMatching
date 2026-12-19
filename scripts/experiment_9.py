@@ -59,8 +59,9 @@ import time
 import numpy as np
 import torch
 
-from models.base import Score, rank_candidates
-from models.recon import MappedCandidates, canonicalize
+from arrow_flow_matching.ranking import Score, rank_candidates
+from arrow_flow_matching.recon import canonicalize
+from models.recon import MappedCandidates
 from scripts.experiment_5 import AFM_CONFIG, FAST_ANY
 from scripts.utils import (
     ANALYSIS_MEM, BUDGET, DISPLAY_NAMES, GPU, PAPER_PROTOCOL, REPORT_ONLY_FLAG, RUN_FLAG, TABLE_MODELS, TIMED,

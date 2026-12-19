@@ -61,7 +61,7 @@ import numpy as np
 import torch
 from rdkit import Chem
 
-from chem import (
+from arrow_flow_matching.chem import (
     ELEM_LIST, apply_arrow, electron_arrows, extract_changes, mol_from_be_matrix, mol_from_mapped_smiles,
     product_mapped_smiles_from_be,
 )
@@ -75,7 +75,7 @@ from scripts.utils import (
     apply_arrows, autocast, batches, chemist_form, load_model, load_results, load_truth, markdown, output_dir, pmap,
     prefix_states, queued, random_part, save_figure, save_markdown, save_results, step_matrices, submit,
 )
-from utils import composition
+from arrow_flow_matching.chem import composition
 
 NAME = "experiment_14"
 #: The two stages, each a key of :data:`STAGES`, with the queue and the cores of its job.

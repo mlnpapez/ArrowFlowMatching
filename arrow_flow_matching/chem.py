@@ -1,10 +1,17 @@
-"""Chemistry utilities: BE matrix, electron arrows, SMILES handling, graph featurization.
+"""Bond--electron matrices, RDKit reconstruction and the composition checks.
+
+Frozen interface.  The element ordering of :data:`ELEM_LIST` fixes the atom-type
+indices every released checkpoint was trained with, and the bond--electron
+conventions fix what its matrices mean, so an edit here changes the meaning of
+weights already published.  Anything a future model version needs to change
+belongs in that version's own package.
 """
 
 from __future__ import annotations
 
 import itertools
 import re
+from collections import Counter
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -1328,3 +1335,55 @@ def pad_stack_matrix(matrices: list[np.ndarray], pad_value: float = 0.0) -> np.n
     for k, mat in enumerate(matrices):
         out[k, : mat.shape[0], : mat.shape[0]] = mat
     return out
+
+
+def composition(smiles: str) -> tuple[Counter, Counter, int] | None:
+    """Return ``(heavy_counter, all_atom_counter, electron_count)`` for a SMILES.
+
+    Parameters
+    ----------
+    smiles : str
+        Any SMILES string.
+
+    Returns
+    -------
+    tuple or None
+        Heavy-atom multiset, all-atom multiset and total valence electrons, or
+        ``None`` if ``smiles`` is unparseable.
+    """
+    mol = Chem.MolFromSmiles(smiles)
+    if mol is None:
+        return None
+    for atom in mol.GetAtoms():
+        atom.SetAtomMapNum(0)
+    with_h = Chem.AddHs(mol)
+    heavy = Counter(atom.GetSymbol() for atom in with_h.GetAtoms() if atom.GetAtomicNum() > 1)
+    all_atoms = Counter(atom.GetSymbol() for atom in with_h.GetAtoms())
+    valence = sum(_PERIODIC_TABLE.GetNOuterElecs(atom.GetAtomicNum()) for atom in with_h.GetAtoms())
+    charge = sum(atom.GetFormalCharge() for atom in with_h.GetAtoms())
+    return heavy, all_atoms, valence - charge
+
+FAILED_FLAGS = (False, False, False, False)
+
+
+def conservation_flags(reactant: tuple, product: tuple | None) -> tuple[bool, bool, bool, bool]:
+    """Score one prediction as ``(validity, electron, heavy_atom, proton)`` flags.
+
+    Following FlowER's protocol an unparseable prediction fails every metric, which
+    is what keeps the four flags on a common denominator.
+
+    Parameters
+    ----------
+    reactant : tuple
+        Reactant composition from :func:`composition`.
+    product : tuple or None
+        Predicted product composition, ``None`` when unparseable.
+
+    Returns
+    -------
+    tuple of bool
+        One flag per entry of :data:`METRICS`.
+    """
+    return FAILED_FLAGS if product is None else (
+        True, reactant[2] == product[2], reactant[0] == product[0], reactant[1] == product[1]
+    )

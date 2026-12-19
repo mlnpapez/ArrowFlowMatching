@@ -29,7 +29,7 @@ from __future__ import annotations
 import torch
 from torch import nn
 
-from chem import (
+from arrow_flow_matching.chem import (
     ELEM_LIST,
     NUM_ATOM_SCALARS,
     Changes,
@@ -37,8 +37,10 @@ from chem import (
     electro_path_to_changes,
     product_mapped_smiles_from_be,
 )
-from models.base import BaseMechModel, Score
-from models.recon import MappedCandidates, reconstruct, select_hypotheses
+from arrow_flow_matching.ranking import Score
+from models.base import BaseMechModel
+from arrow_flow_matching.recon import reconstruct
+from models.recon import MappedCandidates, select_hypotheses
 
 STOP = -1  #: Sentinel appended to every target path to mark termination.
 _NEG = -1e9  #: Masked-logit fill value.

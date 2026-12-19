@@ -45,10 +45,10 @@ import numpy as np
 import torch
 from pylatex import NoEscape
 
-from chem import canonical_match_smiles, product_mapped_smiles_from_be
+from arrow_flow_matching.chem import canonical_match_smiles, product_mapped_smiles_from_be
 from models.afm import _emit
-from models.base import Score
-from models.recon import rank_mapped, reconstruct
+from arrow_flow_matching.ranking import Score
+from arrow_flow_matching.recon import rank_mapped, reconstruct
 from scripts.utils import (
     AFTER_FLAG, ANALYSIS_CPU, ANALYSIS_GPU, ANALYSIS_MEM, ANALYSIS_SIZE, BUDGET, DISPLAY_NAMES,
     FILTER, GPU, MAPPED_MODELS, PAPER_PROTOCOL, REPORT_ONLY_FLAG, ROOT, RUN_FLAG, TABLE_MODELS,

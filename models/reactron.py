@@ -26,7 +26,7 @@ import numpy as np
 import torch
 from torch import nn
 
-from chem import (
+from arrow_flow_matching.chem import (
     ELEM_LIST,
     NUM_ATOM_SCALARS,
     Changes,
@@ -34,8 +34,10 @@ from chem import (
     apply_changes,
     product_mapped_smiles_from_be,
 )
-from models.base import BaseMechModel, Score
-from models.recon import MappedCandidates, reconstruct, select_hypotheses
+from arrow_flow_matching.ranking import Score
+from models.base import BaseMechModel
+from arrow_flow_matching.recon import reconstruct
+from models.recon import MappedCandidates, select_hypotheses
 
 _DELTA_RANGE = 2  #: Bond-order changes span [-2, +2] -> 5 classes.
 _NUM_CLASSES = 2 * _DELTA_RANGE + 1

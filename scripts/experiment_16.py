@@ -44,7 +44,7 @@ import time
 import numpy as np
 import torch
 
-from models.recon import passes
+from arrow_flow_matching.recon import passes
 from scripts.experiment_9 import POOL, TIMING_BATCH, TIMING_STEPS, clock, steps_of
 from scripts.experiment_5 import AFM_CONFIG
 from scripts.experiment_13 import NAME as SEARCH_NAME, jobs, merged

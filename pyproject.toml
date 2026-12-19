@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "arrow-flow-matching"
+version = "1.0.0"
+description = "Elementary reaction steps predicted as curly arrows, with conservation and validity by construction."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+authors = [{ name = "Milan Papez" }]
+keywords = ["chemistry", "reaction mechanism", "curly arrows", "generative model"]
+dependencies = [
+    "numpy>=1.26",
+    "rdkit>=2023.9",
+    "safetensors>=0.4",
+    "scipy>=1.11",
+    "torch>=2.4",
+    "huggingface_hub>=0.24",
+]
+
+[project.urls]
+Repository = "https://github.com/mlnpapez/ArrowFlowMatching"
+
+[tool.setuptools]
+packages = ["arrow_flow_matching", "arrow_flow_matching.v1"]
+
+[tool.setuptools.package-data]
+"arrow_flow_matching.v1" = ["local_table.npy"]

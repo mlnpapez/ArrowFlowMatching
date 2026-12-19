@@ -24,7 +24,7 @@ import random
 import numpy as np
 import torch
 
-from chem import canonical_match_smiles
+from arrow_flow_matching.chem import canonical_match_smiles
 from scripts.dump import afm_candidates
 from scripts.utils import (
     AFM, ANALYSIS_GPU, GPU, PAPER_FIGS, SOURCE_TAGS, VARIANT, STACKED_LABELS, Scene, afm_trace, autocast, batches, bootstrap,
@@ -56,9 +56,9 @@ def compute() -> dict:
     chosen = random.Random(0).sample(pool, STEPS)
     steps = [truth["steps"][i] for i in chosen]
     network, collate, _ = load_model(AFM)
-    # Many short greedy roll-outs of varying size: the uncompiled encoder avoids a
-    # recompilation per shape and runs the same on a GPU or on the cores of a CPU node.
-    network.encoder = network.encoder._orig_mod
+    # Many short greedy roll-outs of varying size: an analysis script leaves the
+    # encoder uncompiled, which avoids a recompilation per shape and runs the same
+    # on a GPU or on the cores of a CPU node.
     runs = {k: [None] * STEPS for k in RANKS}
     with autocast():
         for group, batch in batches(steps, collate, 16):
